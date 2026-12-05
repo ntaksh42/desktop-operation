@@ -62,7 +62,7 @@ pub struct TypeParams {
     pub text: String,
     /// Target coordinates `[x, y]`. Provide either `loc` or `label`.
     pub loc: Option<ListOrString<i32>>,
-    /// UI element id from the most recent Snapshot. Provide either
+    /// UI element id from a retained Snapshot. Provide either
     /// `loc` or `label`.
     pub label: Option<i64>,
     /// Clear existing text (Ctrl+A, Backspace) before typing. Defaults to
@@ -132,7 +132,9 @@ pub(crate) fn set_value_report(
     edit: crate::semantic::ValueEdit,
 ) -> Result<String, String> {
     let shown = |value: &str| -> String { value.chars().take(120).collect() };
-    Ok(match semantic::set_value(node, text, edit)? {
+    let written = semantic::set_value(node, text, edit)?;
+    crate::delivery::observed(matches!(written, WrittenValue::Confirmed(_)));
+    Ok(match written {
         WrittenValue::Confirmed(value) => format!("Field now holds {:?}.", shown(&value)),
         WrittenValue::Different(value) => format!(
             "Input warning: the field reports {:?}, which is not the text that was set.",

@@ -1,8 +1,6 @@
 #![cfg(target_os = "windows")]
 
-#[allow(dead_code)]
-#[path = "../src/input_sim.rs"]
-mod input_sim;
+use desktop_operation::input_sim;
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};

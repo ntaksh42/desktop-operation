@@ -100,6 +100,20 @@ impl App {
             held,
             watcher: Some(watcher),
         };
+        // WaitFor matches titles fuzzily. Another running fixture can show
+        // "ready" before this process has created its own window.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !window::list_current_windows()
+            .iter()
+            .any(|window| window.pid == pid && window.title == app.title)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "window {:?} did not open",
+                app.title
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         app.wait("ready");
         app
     }
@@ -460,7 +474,17 @@ fn printed_id(text: &str, kind: &str, name: &str) -> u64 {
 
 fn snapshot_over_mcp(server: &mut McpServer, id: u64, app: &App) -> String {
     let response = server.call_tool(id, "Snapshot", json!({"window": app.title}));
-    result_text(&response)
+    let text = result_text(&response);
+    assert!(
+        text.contains(&format!("window \"{}\"", app.title)),
+        "Snapshot did not capture {:?}: {text}",
+        app.title
+    );
+    text
+}
+
+fn disposition(response: &Value) -> &Value {
+    &response["result"]["structuredContent"]["disposition"]
 }
 
 #[test]
@@ -542,6 +566,11 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
     assert_eq!(data["waits"][0]["met"], json!(false), "{late}");
     assert_eq!(steps(&late), [(json!("yes"), json!(false))]);
     assert!(result_text(&late).contains("sent=yes"), "{late}");
+    assert_eq!(disposition(&late), "delivered_unverified", "{late}");
+    assert!(
+        result_text(&late).starts_with("disposition: delivered_unverified (retry: unsafe)\n"),
+        "{late}"
+    );
     app.wait("pressed 1");
 
     // A tree item cannot be pressed, so the batch stops there.
@@ -556,9 +585,10 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
     );
     let sent: Vec<Value> = steps(&stopped).into_iter().map(|step| step.0).collect();
     assert_eq!(sent, ["yes", "no", "no"], "{stopped}");
+    assert_eq!(disposition(&stopped), "partially_delivered", "{stopped}");
     app.wait("pressed 2");
 
-    for (id, sent) in [(5, "yes"), (6, "no")] {
+    for (id, sent, outcome) in [(5, "yes", "delivered_verified"), (6, "no", "not_delivered")] {
         let checked = server.call_tool(
             id,
             "InvokeElement",
@@ -566,7 +596,11 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
         );
         assert_eq!(steps(&checked), [(json!(sent), json!(true))], "{checked}");
         let data = &checked["result"]["structuredContent"];
-        assert_eq!(data["message"], json!(result_text(&checked)));
+        assert_eq!(disposition(&checked), outcome, "{checked}");
+        let text = result_text(&checked);
+        let (line, message) = text.split_once('\n').expect("a disposition line");
+        assert!(line.starts_with("disposition: "), "{text}");
+        assert_eq!(data["message"], json!(message));
         assert_eq!(data["elements"][0]["state"], "checked", "{checked}");
     }
 
@@ -593,6 +627,26 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
         stale["result"]["structuredContent"]["outcome"], "refused",
         "{stale}"
     );
+    assert_eq!(disposition(&stale), "not_delivered", "{stale}");
+
+    // The other action tools say the same: read back, not read back, refused.
+    let text = snapshot_over_mcp(&mut server, 10, &app);
+    for (call, name, outcome) in [
+        (11, "One", "delivered_verified"),
+        (12, "Secret", "delivered_unverified"),
+        (13, "Fixed", "not_delivered"),
+    ] {
+        let typed = server.call_tool(
+            call,
+            "Type",
+            json!({"label": printed_id(&text, "edit", name), "text": "x", "clear": true}),
+        );
+        assert_eq!(disposition(&typed), outcome, "{typed}");
+        assert!(
+            result_text(&typed).starts_with(&format!("disposition: {outcome} ")),
+            "{typed}"
+        );
+    }
     app.assert_stayed_behind(Duration::ZERO);
 }
 
@@ -701,6 +755,43 @@ fn element_wait_observes_a_button_enabled_after_it_starts() {
     assert_eq!(enabled["result"]["isError"], json!(false), "{enabled}");
     assert!(result_text(&enabled).contains("enabled element 'Late target' found"));
     app.assert_stayed_behind(Duration::ZERO);
+}
+
+/// A Snapshot of one window leaves the ids of another window's Snapshot
+/// usable, so that two callers sharing the server can work side by side. A
+/// newer Snapshot of the same window replaces its ids.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn snapshots_of_two_windows_keep_both_sets_of_ids() {
+    let _desktop = desktop_lock();
+    let first = App::launch("Focus Free First");
+    let second = App::launch("Focus Free Second");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let text = snapshot_over_mcp(&mut server, 2, &first);
+    let first_press = printed_id(&text, "button", "Press");
+    let text = snapshot_over_mcp(&mut server, 3, &second);
+    let second_press = printed_id(&text, "button", "Press");
+
+    let pressed = server.call_tool(4, "InvokeElement", json!({"element_id": first_press}));
+    assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
+    first.wait("pressed 1");
+    let pressed = server.call_tool(5, "InvokeElement", json!({"element_id": second_press}));
+    assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
+    second.wait("pressed 1");
+
+    snapshot_over_mcp(&mut server, 6, &first);
+    let stale = server.call_tool(7, "InvokeElement", json!({"element_id": first_press}));
+    assert!(result_text(&stale).contains("is stale"), "{stale}");
+    assert_eq!(
+        stale["result"]["structuredContent"]["disposition"],
+        "not_delivered"
+    );
+    let pressed = server.call_tool(8, "InvokeElement", json!({"element_id": second_press}));
+    assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
+    second.wait("pressed 2");
+    first.assert_stayed_behind(Duration::ZERO);
+    second.assert_stayed_behind(Duration::ZERO);
 }
 
 /// Prints what the usual round costs a client: look, press, see the result.

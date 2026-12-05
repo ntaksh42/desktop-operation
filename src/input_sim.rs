@@ -153,6 +153,7 @@ const CURSOR_RETRY_DELAY: Duration = Duration::from_millis(40);
 /// unavailability that [`set_cursor_pos`] guards against. `what` names the
 /// event for the error message.
 fn send_one_input(input: INPUT, what: &str) -> Result<(), String> {
+    crate::delivery::attempt();
     let mut last_error = None;
     for attempt in 0..CURSOR_RETRY_ATTEMPTS {
         if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 1 {
@@ -178,6 +179,7 @@ fn send_one_input(input: INPUT, what: &str) -> Result<(), String> {
 /// observed reporting "この操作を正しく終了しました。 (0x00000000)", success
 /// dressed as a failure. Asking where the cursor ended up settles it.
 pub fn set_cursor_pos(x: i32, y: i32) -> Result<(), String> {
+    crate::delivery::attempt();
     let mut last_error = None;
     for attempt in 0..CURSOR_RETRY_ATTEMPTS {
         let call = unsafe { SetCursorPos(x, y) };

@@ -9,6 +9,7 @@
 pub mod apps;
 pub mod background;
 pub mod capture;
+pub mod delivery;
 pub mod display;
 pub mod foreground;
 pub mod fuzzy;

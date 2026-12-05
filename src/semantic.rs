@@ -344,6 +344,7 @@ fn send_watched(
 
 /// Gets the element's application ready to be acted on.
 fn begin(identity: &ElementNode) {
+    crate::delivery::attempt();
     let process = window::process_id(identity.owner_handle);
     wait_for_observers(Some(process));
     FrontGuard::watch_process(process);
