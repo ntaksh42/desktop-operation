@@ -306,6 +306,29 @@ fn text_is_entered_as_an_edit_and_read_back() {
 
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_slider_is_listed_with_its_range_and_set_by_number() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Slider");
+    let text = app.snapshot();
+    assert!(text.contains("value=\"0 (0-10)\""), "{text}");
+
+    let volume = app.id("slider", "Volume");
+    let message = type_text(volume, "7", false).unwrap();
+    assert!(message.contains("now holds \"7 (0-10)\""), "{message}");
+    app.wait("volume 7");
+
+    let error = type_text(volume, "loud", true).unwrap_err();
+    assert!(error.contains("takes a number"), "{error}");
+    let error = type_text(volume, "11", true).unwrap_err();
+    assert!(error.contains("from 0 to 10"), "{error}");
+
+    let text = app.snapshot();
+    assert!(text.contains("value=\"7 (0-10)\""), "{text}");
+    app.assert_stayed_behind(Duration::ZERO);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn lists_and_combo_boxes_are_selected_and_scrolled() {
     let _desktop = desktop_lock();
     let app = App::launch("Focus Free Lists");

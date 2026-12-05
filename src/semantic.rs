@@ -759,6 +759,13 @@ pub fn set_value(
     {
         return Ok(picked);
     }
+    if let Some(range) =
+        pattern::<IUIAutomationRangeValuePattern>(&element, UIA_RangeValuePatternId)
+        && (identity.control_type == "slider"
+            || pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId).is_none())
+    {
+        return set_range_value(&range, identity, text);
+    }
     let value =
         pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId).ok_or_else(|| {
             format!(
@@ -816,6 +823,48 @@ pub fn set_value(
         WrittenValue::Confirmed(now)
     } else {
         WrittenValue::Different(now)
+    })
+}
+
+/// Sets a slider's position through `RangeValuePattern`. A position is not
+/// text, so there is nothing to append to: the number always replaces it.
+fn set_range_value(
+    range: &IUIAutomationRangeValuePattern,
+    identity: &ElementNode,
+    text: &str,
+) -> Result<WrittenValue, String> {
+    let label = || format!("Element {} ({:?})", identity.element_id, identity.name);
+    let wanted: f64 = text
+        .trim()
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
+        .ok_or_else(|| format!("{} takes a number, not {text:?}. {NOT_SENT}", label()))?;
+    if unsafe { range.CurrentIsReadOnly() }.map_or(true, |read_only| read_only.as_bool()) {
+        return Err(format!("{} is read-only. {NOT_SENT}", label()));
+    }
+    let minimum = unsafe { range.CurrentMinimum() }.ok();
+    let maximum = unsafe { range.CurrentMaximum() }.ok();
+    if let (Some(minimum), Some(maximum)) = (minimum, maximum)
+        && !(minimum..=maximum).contains(&wanted)
+    {
+        return Err(format!(
+            "{} takes a value from {minimum} to {maximum}. {NOT_SENT}",
+            label()
+        ));
+    }
+    unsafe { range.SetValue(wanted) }
+        .map_err(|error| format!("SetValue failed: {}. {MAYBE_SENT}", error.message()))?;
+    let mut now = None;
+    let confirmed = poll_until(VERIFY_TIMEOUT, || {
+        now = unsafe { range.CurrentValue() }.ok();
+        now.is_some_and(|now| (now - wanted).abs() < 1e-9)
+    });
+    let shown = now.map_or_else(String::new, |now| uia::format_range(now, minimum, maximum));
+    Ok(if confirmed {
+        WrittenValue::Confirmed(shown)
+    } else {
+        WrittenValue::Different(shown)
     })
 }
 
@@ -1244,13 +1293,13 @@ fn live_node_at(x: i32, y: i32, root: isize, target: PointTarget) -> Result<Elem
                 }
                 PointTarget::Action => !node.supported_actions.is_empty(),
                 PointTarget::Text => {
-                    pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId).is_some_and(
-                        |value| {
-                            value
-                                .CurrentIsReadOnly()
-                                .is_ok_and(|read_only| !read_only.as_bool())
-                        },
-                    )
+                    node.control_type == "slider"
+                        || pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId)
+                            .is_some_and(|value| {
+                                value
+                                    .CurrentIsReadOnly()
+                                    .is_ok_and(|read_only| !read_only.as_bool())
+                            })
                 }
             };
             if found && !node.runtime_id.is_empty() {

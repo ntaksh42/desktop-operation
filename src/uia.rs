@@ -148,7 +148,7 @@ pub fn set_transaction_timeout(automation: &IUIAutomation, timeout: Duration) ->
 
 /// Control-type ids considered "interactive" (docs/SPEC.md §6 item 4):
 /// Button/CheckBox/ComboBox/Edit/Hyperlink/ListItem/MenuItem/RadioButton/
-/// TabItem/TreeItem/SplitButton.
+/// TabItem/TreeItem/SplitButton, and Slider, whose value is set by `Type`.
 pub const INTERACTIVE_CONTROL_TYPES: &[i32] = &[
     UIA_ButtonControlTypeId.0,
     UIA_CheckBoxControlTypeId.0,
@@ -161,6 +161,7 @@ pub const INTERACTIVE_CONTROL_TYPES: &[i32] = &[
     UIA_TabItemControlTypeId.0,
     UIA_TreeItemControlTypeId.0,
     UIA_SplitButtonControlTypeId.0,
+    UIA_SliderControlTypeId.0,
 ];
 
 pub const WINDOW_CONTROL_TYPE: i32 = UIA_WindowControlTypeId.0;
@@ -308,10 +309,14 @@ pub(crate) fn build_cache_request(
                 UIA_AutomationIdPropertyId,
                 UIA_HasKeyboardFocusPropertyId,
                 UIA_ValueValuePropertyId,
+                UIA_RangeValueValuePropertyId,
+                UIA_RangeValueMinimumPropertyId,
+                UIA_RangeValueMaximumPropertyId,
                 UIA_IsPasswordPropertyId,
             ] {
                 cache.AddProperty(property)?;
             }
+            cache.AddPattern(UIA_RangeValuePatternId)?;
         }
         if mode == ReadMode::Snapshot {
             for property in [
@@ -579,10 +584,20 @@ fn needs_clickable_point(control_type: i32, rect: &RECT) -> bool {
     is_container_type || width >= LARGE_EDGE || height >= LARGE_EDGE
 }
 
-/// Reads the cached `ValuePattern.Value`, or an empty string when the
-/// element has none.
+/// Reads the cached `RangeValuePattern` value with its range, or else the
+/// `ValuePattern.Value`, or an empty string when the element has neither.
 unsafe fn cached_value(element: &IUIAutomationElement) -> String {
     unsafe {
+        if let Ok(range) =
+            element.GetCachedPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            && let Ok(value) = range.CachedValue()
+        {
+            return format_range(
+                value,
+                range.CachedMinimum().ok(),
+                range.CachedMaximum().ok(),
+            );
+        }
         let Ok(value) = element.GetCachedPropertyValue(UIA_ValueValuePropertyId) else {
             return String::new();
         };
@@ -596,6 +611,15 @@ unsafe fn cached_value(element: &IUIAutomationElement) -> String {
             .chars()
             .take(MAX_VALUE_CHARS)
             .collect()
+    }
+}
+
+/// How a `RangeValuePattern` value is shown: `5 (0-10)`, so the caller knows
+/// what it may set.
+pub fn format_range(value: f64, minimum: Option<f64>, maximum: Option<f64>) -> String {
+    match (minimum, maximum) {
+        (Some(minimum), Some(maximum)) => format!("{value} ({minimum}-{maximum})"),
+        _ => value.to_string(),
     }
 }
 
