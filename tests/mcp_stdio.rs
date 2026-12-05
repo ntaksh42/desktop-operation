@@ -97,3 +97,42 @@ fn an_app_call_that_did_nothing_is_an_error() {
     );
     assert_tool_error(&resize, "not found");
 }
+
+/// An action tool says whether what it sent reached the application, in its
+/// text and as data, so that the caller knows whether repeating it is safe.
+#[test]
+fn an_action_says_whether_it_reached_the_application() {
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let not_sent = |response: &Value| {
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"disposition": "not_delivered", "retry_safe": true}),
+            "{response}"
+        );
+        let text = result_text(response);
+        assert!(
+            text.starts_with("disposition: not_delivered (retry: safe)\n"),
+            "{text}"
+        );
+    };
+    // Refused before anything went out.
+    let shortcut = server.call_tool(2, "Shortcut", json!({"shortcut": "f24"}));
+    assert_tool_error(&shortcut, "headed=true");
+    not_sent(&shortcut);
+    let resize = server.call_tool(
+        3,
+        "App",
+        json!({"mode": "resize", "name": "NoSuchWindowAnywhereOnThisDesktop"}),
+    );
+    not_sent(&resize);
+    let click = server.call_tool(4, "Click", json!({"loc": [10, 20], "clicks": 9}));
+    not_sent(&click);
+    let invoke = server.call_tool(5, "InvokeElement", json!({}));
+    assert_tool_error(&invoke, "element_id");
+    assert_eq!(
+        invoke["result"]["structuredContent"]["disposition"],
+        json!("not_delivered"),
+        "{invoke}"
+    );
+}
