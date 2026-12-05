@@ -2,7 +2,7 @@
 # other window without activating, and its "Status" label says what happened.
 param([string]$Title)
 
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, PresentationFramework, PresentationCore, WindowsBase, System.Xaml, WindowsFormsIntegration -TypeDefinition @'
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -82,6 +82,13 @@ public class FocusFreeForm : Form {
         rows.Items.Add("row two");
         rows.SelectedIndexChanged += delegate { status.Text = "rows " + rows.SelectedItems.Count; };
         panel.Controls.Add(rows);
+
+        // A WPF slider: WinForms' TrackBar only offers a value its accessibility
+        // object cannot set, where WPF offers RangeValuePattern.
+        System.Windows.Controls.Slider volume = new System.Windows.Controls.Slider { Minimum = 0, Maximum = 10 };
+        System.Windows.Automation.AutomationProperties.SetName(volume, "Volume");
+        volume.ValueChanged += delegate { status.Text = "volume " + volume.Value; };
+        panel.Controls.Add(new System.Windows.Forms.Integration.ElementHost { Child = volume, Size = new Size(160, 30) });
 
         RadioButton left = new RadioButton { Text = "Left", AutoSize = true, Checked = true };
         RadioButton right = new RadioButton { Text = "Right", AutoSize = true };

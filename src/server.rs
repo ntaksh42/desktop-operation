@@ -223,7 +223,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Type",
-        description = "Enters text into the field at coordinates [x, y] or with a Snapshot id (label). Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, and a combo box picks the item with that text; with it, the field is clicked and typed into, which press_enter needs and caret_position 'idle' (where the click lands) and 'end' then tell apart. Provide either loc or label."
+        description = "Enters text into the field at coordinates [x, y] or with a Snapshot id (label). Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; with it, the field is clicked and typed into, which press_enter needs and caret_position 'idle' (where the click lands) and 'end' then tell apart. Provide either loc or label."
     )]
     async fn type_tool(
         &self,
