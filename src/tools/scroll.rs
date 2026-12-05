@@ -56,7 +56,7 @@ pub struct ScrollParams {
     /// Target coordinates `[x, y]`. Optional — defaults to the current
     /// cursor position.
     pub loc: Option<ListOrString<i32>>,
-    /// UI element id from the most recent Snapshot.
+    /// UI element id from a retained Snapshot.
     pub label: Option<i64>,
     /// Scroll axis: `vertical` (default) or `horizontal`.
     #[serde(rename = "type")]
@@ -191,6 +191,7 @@ fn scroll_in_background(
         forward,
         wheel_times * STEPS_PER_NOTCH,
     )?;
+    crate::delivery::observed(scrolled.moved);
     let position = scrolled
         .percent
         .map(|percent| format!(" Now at {percent:.0}%."))

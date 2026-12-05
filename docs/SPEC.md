@@ -8,6 +8,12 @@ Rust 再実装の基準仕様。元実装: E:\Windows-MCP\src\windows_mcp\
 - 期待されるエラー（ファイル未存在など）は整形済み文字列で返す。App と FileSystem では、この文字列にも isError を付ける。想定外の例外は MCP の isError として返す。
 - Rust 版では PostHog テレメトリは実装しない（自分用のため不要）。
 - マウス・キーボード・フォーカスは、呼び出しに `headed: bool=true` があるときだけ使う。対象は InvokeElement / Click / Type / Scroll / Move / Shortcut / MultiSelect / MultiEdit / App。省略時は UI Automation とウィンドウメッセージで背面のウィンドウを操作し、それでは実行できない呼び出しはエラーにする。操作から 3 秒間は `LockSetForegroundWindow` でアプリが前面に出るのを防ぎ（クリック、Alt、Windows キーで解除する）、それでも前面に出た場合は元のウィンドウを前面に戻す。`WINDOWS_MCP_BACKGROUND=1` とロック中のセッションでは `headed=true` も拒否し、`WINDOWS_MCP_BACKGROUND=0` では常に入力を使う。以下の各節にある座標クリックやキー入力の手順は、入力を使う場合のもの。
+- 操作系のツール（InvokeElement / Click / Type / Scroll / Move / Shortcut / MultiSelect / MultiEdit / App）は、送った入力がアプリに届いたかを disposition で返す。表示文の 1 行目に `disposition: <値> (retry: safe|unsafe)` を置き、`structuredContent` に `disposition` と `retry_safe` を入れる。表示文が JSON オブジェクトのとき（App の launch_executable）は、行を足さずにオブジェクトへ同じ 2 つのフィールドを足す。値は次の 5 つで、`retry_safe` が true になるのは `not_delivered` だけ。
+  - `not_delivered`: 何も送っていない。同じ呼び出しをやり直してよい。
+  - `delivered_verified`: 送り、結果を読み返して求めた状態を確かめた（UIA で読み返した値や状態、開いたウィンドウ、前面に出たウィンドウ、指定どおりのウィンドウ位置と大きさ）。
+  - `delivered_unverified`: 送ったが、結果を読み返していないか、読み返した結果が求めたものと違う。マウスとキーボードの入力は常にこれになる。
+  - `partially_delivered`: 複数の操作のうち、前のものを送った後で次の操作が送る前に失敗した。
+  - `delivery_uncertain`: 届いたかどうか分からない。
 - fuzzy マッチ: App/ウィンドウ名は score_cutoff 70、Process 名フィルタは partial_ratio > 60。Rust では rapidfuzz 系クレートで同等に。
 
 ---
@@ -129,10 +135,10 @@ desktop
 ```
 - 1920x1080 キャップ + WINDOWS_MCP_SCREENSHOT_SCALE (0.1–1.0) を乗算、LANCZOS 縮小。
 - interactive_nodes / scrollable_nodes のフラットリストをサーバー状態に保持 → Click 等の label 解決に使う（label は interactive 先、超えた分は scrollable のオフセット）。Snapshot 未実行での label 使用は "Desktop state is empty. Please call Snapshot first."
-- label には Snapshot が表示する `element_id` を渡す。世代が違えばエラーにする。位置番号の label は互換のために受け付けるが、世代は確認できない。
+- `label` には Snapshot が表示する `element_id` を渡す。位置番号の `label` と背面操作の画面座標は、最後に公開した Snapshot を参照する。
 - 各 interactive 要素は Snapshot 世代を含む `element_id`、`parent_id`、所有 HWND、その所有プロセス（PID と開始時刻）、
   RuntimeId、AutomationId、ControlType、bounds、対応 semantic actions を保持する。
-  新しい Snapshot は前世代の element_id を無効化する。
+  サーバーは Snapshot を最大 16 件保持する。新しく走査対象になったウィンドウを含む過去の Snapshot と、上限を超えた最古の Snapshot の `element_id` は `stale` エラーで拒否する。
 - 注釈画像: interactive_nodes の index を番号としてバウンディングボックス描画。
 - ブラウザ (chrome/msedge/firefox) + use_dom: Chromium は UIA の RootWebArea、Firefox は IA2 フォールバック。
 - モーダルダイアログ検出時はそのウィンドウの蓄積ノードをクリア。
@@ -171,7 +177,7 @@ loc/label どちらか必須。応答 `"{Hover|Single|Double} {button} clicked a
 - 要素は所有ウィンドウ内で RuntimeId により再解決する。RuntimeId で見つからない場合は、ControlType・AutomationId・Name の組が取得時も現在もウィンドウ内に 1 つだけのときに限り、それを同じ要素とみなす。
 - 所有ウィンドウの HWND が取得時と別のプロセス（PID または開始時刻が違う）のものになっていれば拒否する。
 - `auto` は Invoke、SelectionItem.Select、Toggle、ExpandCollapse の順で、利用できる UIA パターンを実行する。`check` / `uncheck` / `expand` / `collapse` は、すでにその状態なら何も送らない。
-- 最後の Snapshot から新たに表示された要素名と入力値を最大 15 件報告する。入力値は 200 文字まで。`wait_for` や `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていれば、その結果を再利用する。操作前の要素 id は引き続き使える。
+- 対象ウィンドウの最後の Snapshot から新たに表示された要素名と入力値を最大 15 件報告する。入力値は 200 文字まで。`wait_for` や `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていれば、その結果を再利用する。操作前の要素 id は引き続き使える。
 - 座標クリックは明示指定時だけ許可し、保存された中心が現在の所有ウィンドウと要素 bounds 内にあることを検証する。
 
 応答は表示文に加えて `structuredContent` で返す。
@@ -182,7 +188,8 @@ loc/label どちらか必須。応答 `"{Hover|Single|Double} {button} clicked a
 | elements[] | 要求順に `element_id`、`sent`（`yes` / `no` / `unknown`）、`confirmed`、分かる場合は `action` と `state` |
 | waits[] | `text`、`gone`、`met` |
 | opened_windows[] | 開いたウィンドウのタイトル |
-| message | 表示文 |
+| message | 表示文（disposition の行を除く） |
+| disposition, retry_safe | 全体方針の disposition。要素ごとの `sent` と `confirmed` から決める |
 
 - `confirmed` は、状態を読み戻せた場合、ウィンドウが開いた場合、操作前の状態では成立しない待機が成立した場合に true にする。
 - エラー時は表示文の末尾にも `sent` と `confirmed` を書く。エラーの表示文だけをモデルに渡すクライアントがあるため。

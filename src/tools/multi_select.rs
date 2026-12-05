@@ -19,7 +19,7 @@ const CTRL_KEY_WAIT: Duration = Duration::from_millis(50);
 pub struct MultiSelectParams {
     /// Coordinates to click: `[[x, y], ...]`. Provide `locs` and/or `labels`.
     pub locs: Option<ListOrString<Vec<i32>>>,
-    /// UI element ids from the most recent Snapshot. Provide `locs`
+    /// UI element ids from a retained Snapshot. Provide `locs`
     /// and/or `labels`.
     pub labels: Option<ListOrString<i64>>,
     /// Hold Ctrl while clicking, for multi-selecting items. Defaults to
@@ -136,6 +136,7 @@ fn multi_select_in_background(params: MultiSelectParams) -> Result<String, Strin
         };
         let performed = semantic::perform(node, action)
             .map_err(|error| format!("Completed {index} of {total} selections: {error}"))?;
+        crate::delivery::performed(&performed);
         lines.push(format!("{}.{}", describe_node(node), performed.describe()));
     }
     Ok(format!(

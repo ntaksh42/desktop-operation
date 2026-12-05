@@ -291,6 +291,8 @@ pub struct SnapshotResult {
     pub interactive_nodes: Vec<state::ElementNode>,
     pub scrollable_nodes: Vec<state::ElementNode>,
     pub informative_nodes: Vec<state::ElementNode>,
+    /// Top-level windows targeted by the UI tree scan.
+    pub scanned_windows: Vec<isize>,
     /// Non-empty `ValuePattern` values, as `(owner window, value)` in document
     /// order: what input fields hold, for reporting what an action changed.
     pub value_text: Vec<(isize, String)>,
@@ -344,6 +346,7 @@ fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, Str
         result.map_err(|e| format!("Error capturing desktop state: {e}. Please try again."))?;
     state::set_state(state::DesktopState {
         generation: result.generation,
+        windows: result.scanned_windows,
         interactive_nodes: result.interactive_nodes,
         scrollable_nodes: result.scrollable_nodes,
         informative_nodes: result.informative_nodes,
@@ -1336,9 +1339,9 @@ pub fn capture_for_polling(params: &SnapshotParams) -> Result<SnapshotResult, St
 
 /// A polling capture of the application owning the top-level window `handle`,
 /// for a tool reading back the effect of acting on it. Reads the page or the
-/// whole browser like the last Snapshot did, so the two can be compared.
+/// whole browser like the last Snapshot of that window did.
 pub(crate) fn capture_window_for_polling(handle: isize) -> Result<SnapshotResult, String> {
-    let use_dom = state::last_used_dom();
+    let use_dom = state::last_used_dom(handle);
     let params = SnapshotParams {
         use_dom: Some(BoolOrString::Bool(use_dom)),
         ..Default::default()
@@ -1421,6 +1424,7 @@ fn capture_inner(
     let mut scrollable_nodes: Vec<state::ElementNode> = Vec::new();
     let mut informative_nodes: Vec<state::ElementNode> = Vec::new();
     let mut value_text: Vec<(isize, String)> = Vec::new();
+    let mut scanned_windows: Vec<isize> = Vec::new();
     let mut dom_found = false;
     let mut dom_scroll_percent = 0.0;
     let mut window_trees: Vec<WindowTree> = Vec::new();
@@ -1446,6 +1450,10 @@ fn capture_inner(
         // foreground capture that follows picks the text up.
         let collect_text = scan_options.scope != SnapshotScope::All;
         let ordered = select_scan_targets(&scan_options, foreground.as_ref(), &walk_windows)?;
+        scanned_windows = ordered
+            .iter()
+            .map(|win| window::root_window(win.handle))
+            .collect();
 
         let deadline = Instant::now() + scan_options.timeout;
         let max_retries = if scan_options.scope == SnapshotScope::All {
@@ -2025,6 +2033,7 @@ fn capture_inner(
             interactive_nodes,
             scrollable_nodes,
             informative_nodes,
+            scanned_windows,
             value_text,
             use_dom,
             dom_found,
@@ -2070,6 +2079,7 @@ fn capture_inner(
             interactive_nodes,
             scrollable_nodes,
             informative_nodes,
+            scanned_windows,
             value_text,
             use_dom,
             dom_found,
@@ -2186,6 +2196,7 @@ fn capture_inner(
         interactive_nodes,
         scrollable_nodes,
         informative_nodes,
+        scanned_windows,
         value_text,
         use_dom,
         dom_found,

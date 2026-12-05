@@ -4,6 +4,7 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::delivery::Disposition;
 use crate::params::{BoolOrString, ListOrString, opt_bool};
 use crate::semantic::{self, Delivery, ElementAction, NOT_SENT, OpenedWindows};
 use crate::state::{self, ElementNode, SupportedAction};
@@ -16,9 +17,9 @@ use crate::window;
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct InvokeElementParams {
-    /// Generation-scoped element id from the most recent Snapshot.
+    /// Generation-scoped element id from a retained Snapshot.
     pub element_id: Option<u64>,
-    /// Several element ids from the most recent Snapshot, invoked in order
+    /// Element ids from retained Snapshots, invoked in order
     /// (after `element_id`, when both are given) — e.g. the buttons 8, ×, 9, =.
     pub element_ids: Option<ListOrString<u64>>,
     /// What to do with the elements. Defaults to `auto`: the first of press,
@@ -30,7 +31,7 @@ pub struct InvokeElementParams {
     /// Needs headed=true.
     pub fallback_to_click: Option<BoolOrString>,
     /// Report the text the element's window shows afterwards that it did not
-    /// show at the last Snapshot. By default, check briefly. Set true to poll
+    /// show at that window's last Snapshot. By default, check briefly. Set true to poll
     /// for up to 400 ms when there is no other confirmation, or false to skip.
     pub report_text: Option<BoolOrString>,
     /// After acting, wait until the application shows this text (substring,
@@ -73,6 +74,7 @@ pub struct Outcome {
     pub ok: bool,
     pub message: String,
     pub data: serde_json::Value,
+    pub disposition: Disposition,
 }
 
 impl Outcome {
@@ -82,6 +84,7 @@ impl Outcome {
             ok: false,
             data: json!({"outcome": "refused", "message": message, "elements": []}),
             message,
+            disposition: Disposition::NotDelivered,
         }
     }
 }
@@ -143,6 +146,8 @@ pub struct Acted {
     steps: Vec<Step>,
     /// Why not every element was acted on.
     stopped: Option<String>,
+    /// Whether the action that stopped the batch reached its element.
+    failed: Option<Delivery>,
     /// The windows acted on, the last one last.
     owners: Vec<(isize, u32)>,
     watches: Vec<OpenedWindows>,
@@ -187,10 +192,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         })
         .collect();
     let wait_timeout = wait_for::validate_timeout(params.wait_timeout)?;
-    // Read before acting: the last Snapshot's text is what "changed" is
-    // measured against.
+    // Read before acting: measure changes against the retained Snapshot of
+    // each window being acted on.
     let before = (text_poll_budget.is_some() || !waits.is_empty())
-        .then(state::current_state)
+        .then(state::combined_state)
         .flatten();
 
     // Resolved up front, so a stale id stops the whole batch before it starts.
@@ -204,6 +209,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut watches: Vec<OpenedWindows> = Vec::new();
     let mut titles_before = Vec::new();
     let mut stopped = None;
+    let mut failed = None;
     for element in &elements {
         if stopped.is_some() {
             steps.push(Step::not_sent(element));
@@ -231,8 +237,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                 steps.push(step);
             }
             Err(error) => {
+                let sent = Delivery::of_error(&error);
+                failed = Some(sent);
                 steps.push(Step {
-                    sent: Delivery::of_error(&error),
+                    sent,
                     ..Step::not_sent(element)
                 });
                 stopped = Some(if messages.is_empty() {
@@ -249,6 +257,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         messages,
         steps,
         stopped,
+        failed,
         owners,
         watches,
         before,
@@ -377,7 +386,9 @@ impl Acted {
 
     fn finish(self, outcome: &str, opened: &[String]) -> Outcome {
         let message = self.messages.join("\n");
+        let disposition = disposition(&self.steps, self.failed);
         Outcome {
+            disposition,
             ok: outcome == "completed",
             data: json!({
                 "outcome": outcome,
@@ -388,6 +399,26 @@ impl Acted {
             }),
             message,
         }
+    }
+}
+
+/// What became of a batch, from what became of each element and of the action
+/// that stopped it, if one did.
+fn disposition(steps: &[Step], failed: Option<Delivery>) -> Disposition {
+    let sent: Vec<&Step> = steps
+        .iter()
+        .filter(|step| step.sent == Delivery::Yes)
+        .collect();
+    if steps.iter().any(|step| step.sent == Delivery::Unknown) {
+        Disposition::DeliveryUncertain
+    } else if sent.is_empty() {
+        Disposition::NotDelivered
+    } else if failed == Some(Delivery::No) {
+        Disposition::PartiallyDelivered
+    } else if failed.is_none() && sent.iter().all(|step| step.confirmed) {
+        Disposition::DeliveredVerified
+    } else {
+        Disposition::DeliveredUnverified
     }
 }
 
@@ -440,10 +471,11 @@ const MAX_REPORTED_TEXT: usize = 15;
 /// its text, because it was disabled. Its name is nothing new.
 fn was_usable(before: &state::DesktopState, node: &ElementNode) -> bool {
     node.control_type != "text"
-        && before
-            .interactive_nodes
-            .iter()
-            .any(|known| known.control_type == node.control_type && known.name == node.name)
+        && before.interactive_nodes.iter().any(|known| {
+            known.owner_handle == node.owner_handle
+                && known.control_type == node.control_type
+                && known.name == node.name
+        })
 }
 
 /// Describes the text `owner` shows now that it did not show `before`. `read` is a
@@ -640,5 +672,25 @@ mod tests {
             validate_fallback(&node, (21, 21, 100, 100)).unwrap_err(),
             "Element center is outside the current owner window"
         );
+    }
+
+    #[test]
+    fn an_enabled_control_in_another_window_does_not_hide_new_text() {
+        let known = ElementNode {
+            owner_handle: 1,
+            control_type: "button".into(),
+            name: "Done".into(),
+            ..Default::default()
+        };
+        let shown = ElementNode {
+            owner_handle: 2,
+            ..known.clone()
+        };
+        let before = state::DesktopState {
+            interactive_nodes: vec![known.clone()],
+            ..Default::default()
+        };
+        assert!(was_usable(&before, &known));
+        assert!(!was_usable(&before, &shown));
     }
 }

@@ -38,7 +38,7 @@ impl ClickButton {
 pub struct ClickParams {
     /// Target coordinates `[x, y]`. Provide either `loc` or `label`.
     pub loc: Option<ListOrString<i32>>,
-    /// UI element id from the most recent Snapshot. Provide either
+    /// UI element id from a retained Snapshot. Provide either
     /// `loc` or `label`.
     pub label: Option<i64>,
     /// Mouse button to use. Defaults to `left`.
@@ -63,6 +63,7 @@ pub fn click(params: ClickParams) -> Result<String, String> {
         }
         let node = resolve_node_required(params.loc, params.label, PointTarget::Action)?;
         let performed = semantic::perform(&node, ElementAction::Auto)?;
+        crate::delivery::performed(&performed);
         return Ok(format!(
             "Pressed {} through UI Automation ({}).{}",
             describe_node(&node),
