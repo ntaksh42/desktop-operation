@@ -371,6 +371,12 @@ fn lists_and_combo_boxes_are_selected_and_scrolled() {
     app.wait("combo green");
     app.snapshot();
     act(app.id("combobox", "Combo"), ElementAction::Collapse).unwrap();
+
+    // A combo box with a text field is typed into through the field, so that
+    // the application hears of the new text and not only shows it.
+    let path = app.id("combobox", "Path");
+    type_text(path, r"C:\work\saved.txt", true).unwrap();
+    app.wait(r"path edited C:\work\saved.txt");
     app.assert_stayed_behind(Duration::ZERO);
 }
 

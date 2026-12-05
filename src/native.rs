@@ -94,6 +94,25 @@ impl Control {
         })
     }
 
+    /// The text field of a combo box that has one. Text written there goes
+    /// through the field's own messages, so the dialog that owns the combo box
+    /// hears of it: the file dialogs keep the name to save under from those
+    /// and ignore a text set on the combo box itself.
+    pub fn combo_field(self) -> Option<Self> {
+        if self.kind != Kind::ComboBox || self.is_fixed_list() {
+            return None;
+        }
+        let mut info = COMBOBOXINFO {
+            cbSize: size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetComboBoxInfo(self.window, &mut info) }.ok()?;
+        (!info.hwndItem.0.is_null()).then_some(Self {
+            kind: Kind::Edit,
+            window: info.hwndItem,
+        })
+    }
+
     fn style(self) -> i32 {
         unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) as i32 }
     }
