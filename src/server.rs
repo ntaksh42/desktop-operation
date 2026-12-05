@@ -122,13 +122,39 @@ async fn run_action<T: Send + 'static>(
                 Disposition::DeliveryUncertain,
             )
         });
+    let data = structured(&result, disposition);
     let result = match result {
         Ok(message) => Ok(with_disposition(message, disposition)),
         Err(message) => Err(with_disposition(message, disposition)),
     };
     let mut answer = as_call_result(result, audit)?;
-    answer.structured_content = Some(disposition.data());
+    answer.structured_content = Some(data);
     Ok(answer)
+}
+
+/// The data an action answers with: its disposition and what it reported.
+/// Clients that show `structuredContent` in place of the text would otherwise
+/// see only the disposition. A report that is a JSON object gives its fields;
+/// any other gives `message`.
+fn structured(result: &Result<String, String>, disposition: Disposition) -> serde_json::Value {
+    let message = match result {
+        Ok(message) | Err(message) => message,
+    };
+    let mut data = match serde_json::from_str::<serde_json::Value>(message) {
+        Ok(serde_json::Value::Object(object)) => object,
+        _ => {
+            let mut object = serde_json::Map::new();
+            object.insert(
+                "message".to_string(),
+                serde_json::Value::from(message.as_str()),
+            );
+            object
+        }
+    };
+    if let serde_json::Value::Object(fields) = disposition.data() {
+        data.extend(fields);
+    }
+    serde_json::Value::Object(data)
 }
 
 /// Starts a tool's text with its disposition. A text that is a JSON object
@@ -200,8 +226,13 @@ impl DesktopOperationServer {
                 Ok(result)
             }
             Err((error, disposition)) => {
-                let mut result = as_call_result(Err(with_disposition(error, disposition)), audit)?;
-                result.structured_content = Some(disposition.data());
+                let error = Err(error);
+                let data = structured(&error, disposition);
+                let mut result = as_call_result(
+                    error.map_err(|error| with_disposition(error, disposition)),
+                    audit,
+                )?;
+                result.structured_content = Some(data);
                 Ok(result)
             }
         }
@@ -638,3 +669,39 @@ impl DesktopOperationServer {
                     it. When an error says the action may have taken effect, look before repeating."
 )]
 impl ServerHandler for DesktopOperationServer {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_action_answers_with_its_report_as_data() {
+        let text = structured(
+            &Ok("Typed \"x\".".to_string()),
+            Disposition::DeliveredVerified,
+        );
+        assert_eq!(
+            text,
+            json!({"message": "Typed \"x\".", "disposition": "delivered_verified", "retry_safe": false})
+        );
+        let error = structured(
+            &Err("No such window".to_string()),
+            Disposition::NotDelivered,
+        );
+        assert_eq!(error["message"], json!("No such window"));
+        assert_eq!(error["retry_safe"], json!(true));
+    }
+
+    #[test]
+    fn a_json_report_gives_its_fields() {
+        let data = structured(
+            &Ok(r#"{"outcome": "completed"}"#.to_string()),
+            Disposition::DeliveredUnverified,
+        );
+        assert_eq!(
+            data,
+            json!({"outcome": "completed", "disposition": "delivered_unverified", "retry_safe": false})
+        );
+    }
+}
