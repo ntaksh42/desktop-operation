@@ -82,15 +82,27 @@ impl ScanOptions {
 /// Whether two same-titled windows are two views of one application rather
 /// than two applications.
 ///
-/// The same process is the simple case. The other is a packaged (UWP) app:
+/// The same process is the simple case, unless the two are windows of one
+/// kind with titles of their own that differ: Windows 11 Notepad and File
+/// Explorer show each document or folder in its own window of one process,
+/// and naming one of them means that one. A popup or a dialog is of another
+/// kind and still belongs to its window.
+///
+/// The other case is a packaged (UWP) app:
 /// Windows shows it through an `ApplicationFrameWindow` owned by
 /// `ApplicationFrameHost.exe` with the app's own `CoreWindow` hosted inside,
 /// so the pair carries one title across two processes.
 fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> bool {
     if a.pid == b.pid {
-        return a.class_name != "ApplicationFrameWindow"
-            || b.class_name != "ApplicationFrameWindow"
-            || a.title == b.title;
+        // ApplicationFrameHost frames every packaged app in one process.
+        if a.class_name == "ApplicationFrameWindow" && b.class_name == "ApplicationFrameWindow" {
+            return a.title == b.title;
+        }
+        let separate_documents = a.class_name == b.class_name
+            && !a.title.is_empty()
+            && !b.title.is_empty()
+            && a.title != b.title;
+        return !separate_documents;
     }
     let frame_and_core = |x: &window::SnapshotWindow, y: &window::SnapshotWindow| {
         x.class_name == "ApplicationFrameWindow" && y.class_name.starts_with("Windows.UI.Core")
@@ -2635,6 +2647,27 @@ window \"Calc\"
         assert_eq!(
             selected.iter().map(|w| w.handle).collect::<Vec<_>>(),
             vec![2]
+        );
+    }
+
+    #[test]
+    fn explicit_window_leaves_out_other_documents_of_the_same_process() {
+        let notepad = |handle, title: &str| {
+            window::SnapshotWindow::new(handle, title.to_string(), "Notepad".to_string(), 7)
+        };
+        let windows = vec![
+            notepad(1, "a.txt - Notepad"),
+            notepad(2, "b.txt - Notepad"),
+            window::SnapshotWindow::new(3, "Save As".to_string(), "#32770".to_string(), 7),
+        ];
+        let options = ScanOptions::resolve(None, Some("a.txt".to_string()), None).unwrap();
+        let selected = select_scan_targets(&options, None, &windows).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|window| window.handle)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
         );
     }
 
