@@ -439,7 +439,7 @@ fn an_element_is_waited_for_or_refused_but_never_guessed() {
     press(app.id("button", "Enable late")).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     app.snapshot();
-    press(app.id("button", "Late")).unwrap();
+    press(app.id("button", "Late target")).unwrap();
     app.wait("late pressed");
     app.assert_stayed_behind(Duration::ZERO);
 }
@@ -641,6 +641,66 @@ fn a_wait_holds_up_its_own_application_only() {
     assert!(result_text(&second).contains("pressed 1"), "{second}");
     slow.assert_stayed_behind(Duration::ZERO);
     other.assert_stayed_behind(Duration::ZERO);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn element_wait_matches_partial_names_in_a_background_window() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Element Wait");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+
+    for (id, condition) in [(2, "element_exists"), (3, "element_enabled")] {
+        let reply = server.call_tool(
+            id,
+            "WaitFor",
+            json!({"condition": condition, "window_name": app.title, "text": "uIlT"}),
+        );
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        assert!(
+            result_text(&reply).contains("element 'Rebuilt' found"),
+            "{reply}"
+        );
+    }
+    let reply = server.call_tool(
+        4,
+        "WaitFor",
+        json!({"condition": "element_exists", "window_name": app.title, "text": "ready", "timeout": 0.4}),
+    );
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    assert!(result_text(&reply).contains("Timed out"), "{reply}");
+    app.assert_stayed_behind(Duration::ZERO);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn element_wait_observes_a_button_enabled_after_it_starts() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Delayed Enable");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let snapshot = snapshot_over_mcp(&mut server, 2, &app);
+    let enable = printed_id(&snapshot, "button", "Enable late");
+    let arguments = json!({
+        "condition": "element_enabled", "window_name": app.title, "text": "Late target",
+        "timeout": 0.5,
+    });
+    let disabled = server.call_tool(3, "WaitFor", arguments.clone());
+    assert_eq!(disabled["result"]["isError"], json!(true), "{disabled}");
+
+    let invoked = server.call_tool(
+        4,
+        "InvokeElement",
+        json!({"element_id": enable, "report_text": false}),
+    );
+    assert_eq!(invoked["result"]["isError"], json!(false), "{invoked}");
+    let mut arguments = arguments;
+    arguments["timeout"] = json!(4);
+    let enabled = server.call_tool(5, "WaitFor", arguments);
+    assert_eq!(enabled["result"]["isError"], json!(false), "{enabled}");
+    assert!(result_text(&enabled).contains("enabled element 'Late target' found"));
+    app.assert_stayed_behind(Duration::ZERO);
 }
 
 /// Prints what the usual round costs a client: look, press, see the result.

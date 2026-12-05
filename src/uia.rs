@@ -27,6 +27,8 @@ use windows::Win32::System::Variant::{
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{Interface, Result as WinResult};
 
+pub(crate) mod changes;
+
 /// A UI element read from the UIA cache after a `FindAllBuildCache` call.
 /// Every field here is a `Cached*` read — no COM round trip per field.
 #[derive(Debug, Clone)]
@@ -266,16 +268,19 @@ fn variant_bool(value: bool) -> VARIANT {
     variant
 }
 
-/// Builds the `IUIAutomationCacheRequest` used for every window walk:
-/// registers the properties and patterns docs/SPEC.md §6 item 2 calls out
-/// (Name/ControlType/BoundingRectangle/IsEnabled/IsOffscreen/
-/// IsKeyboardFocusable/HasKeyboardFocus/AutomationId/ClassName/ClickablePoint,
-/// plus Invoke/Value/Toggle/Scroll/SelectionItem/ExpandCollapse/Window pattern
-/// availability) so every element read below is a `Cached*` read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Snapshot,
+    TextPoll,
+    ElementPoll,
+}
+
+/// Requests only the fields used by this reader. Element waits still use
+/// layout and modal/scroll patterns to recognize the same controls as Snapshot.
 pub(crate) fn build_cache_request(
     automation: &IUIAutomation,
     tree_filter: &IUIAutomationCondition,
-    action_details: bool,
+    mode: ReadMode,
 ) -> WinResult<IUIAutomationCacheRequest> {
     let cache = unsafe { automation.CreateCacheRequest()? };
     unsafe {
@@ -291,18 +296,24 @@ pub(crate) fn build_cache_request(
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
-            UIA_HasKeyboardFocusPropertyId,
-            UIA_AutomationIdPropertyId,
             UIA_ClickablePointPropertyId,
-            UIA_ValueValuePropertyId,
-            UIA_IsPasswordPropertyId,
         ] {
             cache.AddProperty(property)?;
         }
         for pattern in [UIA_ScrollPatternId, UIA_WindowPatternId] {
             cache.AddPattern(pattern)?;
         }
-        if action_details {
+        if mode != ReadMode::ElementPoll {
+            for property in [
+                UIA_AutomationIdPropertyId,
+                UIA_HasKeyboardFocusPropertyId,
+                UIA_ValueValuePropertyId,
+                UIA_IsPasswordPropertyId,
+            ] {
+                cache.AddProperty(property)?;
+            }
+        }
+        if mode == ReadMode::Snapshot {
             for property in [
                 UIA_ToggleToggleStatePropertyId,
                 UIA_SelectionItemIsSelectedPropertyId,
@@ -387,17 +398,21 @@ pub fn build_dom_condition(automation: &IUIAutomation) -> WinResult<IUIAutomatio
 /// Reads every `Cached*` member of `element` into a [`RawElement`]. Each
 /// property read is independently best-effort (defaults on failure) so one
 /// missing property doesn't drop the whole element.
-unsafe fn read_element(element: &IUIAutomationElement, action_details: bool) -> RawElement {
+unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawElement {
     unsafe {
         let control_type = element.CachedControlType().map(|c| c.0).unwrap_or_default();
         let name = element
             .CachedName()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let automation_id = element
-            .CachedAutomationId()
-            .map(|b| b.to_string())
-            .unwrap_or_default();
+        let automation_id = if mode != ReadMode::ElementPoll {
+            element
+                .CachedAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let rect = element.CachedBoundingRectangle().unwrap_or_default();
         let is_enabled = element
             .CachedIsEnabled()
@@ -407,10 +422,10 @@ unsafe fn read_element(element: &IUIAutomationElement, action_details: bool) -> 
             .CachedIsOffscreen()
             .map(|b| b.as_bool())
             .unwrap_or(true);
-        let has_keyboard_focus = element
-            .CachedHasKeyboardFocus()
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
+        let has_keyboard_focus = mode != ReadMode::ElementPoll
+            && element
+                .CachedHasKeyboardFocus()
+                .is_ok_and(|focus| focus.as_bool());
 
         let is_modal = if control_type == WINDOW_CONTROL_TYPE {
             element
@@ -432,15 +447,16 @@ unsafe fn read_element(element: &IUIAutomationElement, action_details: bool) -> 
             .filter(|percent| percent.is_finite() && *percent >= 0.0)
             .unwrap_or(0.0);
 
-        let (runtime_id, supported_actions, states) = if action_details {
+        let (runtime_id, supported_actions, states) = if mode == ReadMode::Snapshot {
             read_action_details(element)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
         // An unreadable flag counts as a password.
-        let secret = element
-            .CachedIsPassword()
-            .map_or(true, |secret| secret.as_bool());
+        let read_value = mode != ReadMode::ElementPoll
+            && element
+                .CachedIsPassword()
+                .is_ok_and(|secret| !secret.as_bool());
 
         // The clickable point is read from the cache rather than through
         // `GetClickablePoint`, a live cross-process call measured at ~12ms per
@@ -468,10 +484,10 @@ unsafe fn read_element(element: &IUIAutomationElement, action_details: bool) -> 
             is_scrollable,
             vertical_scroll_percent,
             clickable_point,
-            value: if secret {
-                String::new()
-            } else {
+            value: if read_value {
                 cached_value(element)
+            } else {
+                String::new()
             },
             states,
         }
@@ -647,13 +663,13 @@ pub(crate) fn walk_window(
     cache_request: &IUIAutomationCacheRequest,
     condition: &IUIAutomationCondition,
     hwnd: HWND,
-    action_details: bool,
+    mode: ReadMode,
 ) -> WinResult<(RawElement, Vec<RawElement>)> {
     unsafe {
         let root = automation.ElementFromHandleBuildCache(hwnd, cache_request)?;
-        let root_raw = read_element(&root, action_details);
+        let root_raw = read_element(&root, mode);
         let mut elements = Vec::new();
-        let walked = collect_cached_children(&root, None, &mut elements, action_details);
+        let walked = collect_cached_children(&root, None, &mut elements, mode);
 
         // The cached walk descends through `GetCachedChildren`, which only
         // returns children matching the cache request's TreeFilter. A window
@@ -678,7 +694,7 @@ pub(crate) fn walk_window(
             elements.reserve(len);
             for i in 0..len as i32 {
                 let element = array.GetElement(i)?;
-                elements.push(read_element(&element, action_details));
+                elements.push(read_element(&element, mode));
             }
         }
         Ok((root_raw, elements))
@@ -1013,7 +1029,7 @@ unsafe fn collect_cached_children(
     element: &IUIAutomationElement,
     parent_index: Option<usize>,
     output: &mut Vec<RawElement>,
-    action_details: bool,
+    mode: ReadMode,
 ) -> WinResult<()> {
     unsafe {
         // A leaf answers with S_OK and a null array, which windows-rs surfaces
@@ -1029,10 +1045,10 @@ unsafe fn collect_cached_children(
         for index in 0..len {
             let child = array.GetElement(index)?;
             let child_index = output.len();
-            let mut raw = read_element(&child, action_details);
+            let mut raw = read_element(&child, mode);
             raw.parent_index = parent_index;
             output.push(raw);
-            collect_cached_children(&child, Some(child_index), output, action_details)?;
+            collect_cached_children(&child, Some(child_index), output, mode)?;
         }
         Ok(())
     }

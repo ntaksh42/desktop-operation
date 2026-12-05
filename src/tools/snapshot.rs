@@ -333,8 +333,9 @@ pub fn snapshot(params: &SnapshotParams) -> Result<SnapshotOutput, String> {
 pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
     publish(capture_inner(
         &SnapshotParams::default(),
-        true,
+        uia::ReadMode::Snapshot,
         Some(handle),
+        None,
     ))
 }
 
@@ -426,24 +427,23 @@ struct Walker {
     automation: IUIAutomation,
     condition: IUIAutomationCondition,
     cache_request: IUIAutomationCacheRequest,
-    action_details: bool,
+    mode: uia::ReadMode,
     /// The whole-subtree condition and cache request browser DOM capture
     /// walks with, when `use_dom` asked for it.
     dom: Option<(IUIAutomationCondition, IUIAutomationCacheRequest)>,
 }
 
 impl Walker {
-    fn new(use_dom: bool, collect_text: bool, action_details: bool) -> Result<Self, String> {
+    fn new(use_dom: bool, collect_text: bool, mode: uia::ReadMode) -> Result<Self, String> {
         let automation = uia::create_automation().map_err(|e| e.to_string())?;
         let condition =
             uia::build_condition(&automation, collect_text).map_err(|e| e.to_string())?;
-        let cache_request = uia::build_cache_request(&automation, &condition, action_details)
-            .map_err(|e| e.to_string())?;
+        let cache_request =
+            uia::build_cache_request(&automation, &condition, mode).map_err(|e| e.to_string())?;
         let dom = if use_dom {
             let dom_condition = uia::build_dom_condition(&automation).map_err(|e| e.to_string())?;
-            let dom_cache_request =
-                uia::build_cache_request(&automation, &dom_condition, action_details)
-                    .map_err(|e| e.to_string())?;
+            let dom_cache_request = uia::build_cache_request(&automation, &dom_condition, mode)
+                .map_err(|e| e.to_string())?;
             Some((dom_condition, dom_cache_request))
         } else {
             None
@@ -452,7 +452,7 @@ impl Walker {
             automation,
             condition,
             cache_request,
-            action_details,
+            mode,
             dom,
         })
     }
@@ -477,7 +477,7 @@ impl Walker {
             deadline,
             grace,
             max_retries,
-            self.action_details,
+            self.mode,
         );
         (result, Instant::now() > deadline)
     }
@@ -501,7 +501,7 @@ fn walk_scan_targets(
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
-    action_details: bool,
+    mode: uia::ReadMode,
 ) -> Result<Vec<(WalkWindowResult, bool)>, String> {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -513,7 +513,7 @@ fn walk_scan_targets(
         .collect();
     if threads <= 1 {
         uia::ensure_com_initialized()?;
-        let walker = Walker::new(use_dom, collect_text, action_details)?;
+        let walker = Walker::new(use_dom, collect_text, mode)?;
         return Ok(targets
             .into_iter()
             .map(|target| walker.walk(target, deadline, grace, max_retries))
@@ -528,7 +528,7 @@ fn walk_scan_targets(
             .map(|_| {
                 scope.spawn(|| -> Result<(), String> {
                     let _com = uia::ComApartment::enter()?;
-                    let walker = Walker::new(use_dom, collect_text, action_details)?;
+                    let walker = Walker::new(use_dom, collect_text, mode)?;
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&target) = targets.get(index) else {
@@ -585,7 +585,7 @@ fn walk_window_with_retry(
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
-    action_details: bool,
+    mode: uia::ReadMode,
 ) -> WalkWindowResult {
     let (condition, cache_request) = tree;
     let mut attempt = 0;
@@ -598,11 +598,10 @@ fn walk_window_with_retry(
             return WalkWindowResult::Unresponsive;
         }
         let _ = uia::set_transaction_timeout(automation, remaining.max(grace));
-        let error =
-            match uia::walk_window(automation, cache_request, condition, hwnd, action_details) {
-                Ok(result) => return WalkWindowResult::Success(result),
-                Err(error) => error,
-            };
+        let error = match uia::walk_window(automation, cache_request, condition, hwnd, mode) {
+            Ok(result) => return WalkWindowResult::Success(result),
+            Err(error) => error,
+        };
         if error.code().0 as u32 == UIA_E_TIMEOUT {
             // Beyond the grace a longer timeout_ms would not help either.
             return if grace.is_zero() {
@@ -1300,7 +1299,7 @@ fn draw_annotations(
 /// assembles the response text. Returns a caller-facing error message (not
 /// yet wrapped with "Error capturing desktop state: ...").
 pub fn capture(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, true, None)
+    capture_inner(params, uia::ReadMode::Snapshot, None, None)
 }
 
 /// Validate caller input separately from failures reading a live desktop.
@@ -1331,7 +1330,15 @@ pub fn validate_params(params: &SnapshotParams) -> Result<(), String> {
 /// rendered response — `WaitFor`, polling several times a second. Skips the
 /// table, tree and desktop-listing formatting, which that caller discards.
 pub fn capture_for_polling(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, false, None)
+    capture_inner(params, uia::ReadMode::TextPoll, None, None)
+}
+
+/// Element waits need names and actionability, but do not read values or focus.
+pub(crate) fn capture_for_element_polling(
+    params: &SnapshotParams,
+    watch_roots: &mut Vec<isize>,
+) -> Result<SnapshotResult, String> {
+    capture_inner(params, uia::ReadMode::ElementPoll, None, Some(watch_roots))
 }
 
 /// A polling capture of the application owning the top-level window `handle`,
@@ -1343,14 +1350,16 @@ pub(crate) fn capture_window_for_polling(handle: isize) -> Result<SnapshotResult
         use_dom: Some(BoolOrString::Bool(use_dom)),
         ..Default::default()
     };
-    capture_inner(&params, false, Some(handle))
+    capture_inner(&params, uia::ReadMode::TextPoll, Some(handle), None)
 }
 
 fn capture_inner(
     params: &SnapshotParams,
-    needs_text: bool,
+    mode: uia::ReadMode,
     handle: Option<isize>,
+    watch_roots: Option<&mut Vec<isize>>,
 ) -> Result<SnapshotResult, String> {
+    let needs_text = mode == uia::ReadMode::Snapshot;
     let generation = state::next_generation();
     let mut scan_options =
         ScanOptions::resolve(params.scope, params.window.clone(), params.timeout_ms)?;
@@ -1446,6 +1455,14 @@ fn capture_inner(
         // foreground capture that follows picks the text up.
         let collect_text = scan_options.scope != SnapshotScope::All;
         let ordered = select_scan_targets(&scan_options, foreground.as_ref(), &walk_windows)?;
+        if let Some(roots) = watch_roots {
+            roots.extend(ordered.iter().map(|window| window.handle));
+            roots.sort_unstable();
+        }
+        // Informative nodes help decide whether a sibling window is covered.
+        // A single window has no siblings to check, and element waits only
+        // consume the actionable and scrollable lists.
+        let keep_informative = mode != uia::ReadMode::ElementPoll || ordered.len() > 1;
 
         let deadline = Instant::now() + scan_options.timeout;
         let max_retries = if scan_options.scope == SnapshotScope::All {
@@ -1465,7 +1482,7 @@ fn capture_inner(
             deadline,
             grace,
             max_retries,
-            needs_text,
+            mode,
         )?;
         for (window_index, (win, (walk, finished_late))) in
             ordered.into_iter().zip(walks).enumerate()
@@ -1648,6 +1665,10 @@ fn capture_inner(
                 if !el.is_offscreen && !el.value.trim().is_empty() {
                     local_values.push((win.handle, el.value.clone()));
                 }
+                let is_interactive_type = uia::INTERACTIVE_CONTROL_TYPES.contains(&el.control_type);
+                if !keep_informative && !is_interactive_type && !el.is_scrollable {
+                    continue;
+                }
                 let Some(node) = raw_to_node(
                     &el,
                     generation,
@@ -1664,13 +1685,13 @@ fn capture_inner(
                 .and_then(|node| clip_node_to_rect(node, owner_bounds.as_ref())) else {
                     continue;
                 };
-                let is_interactive_type = uia::INTERACTIVE_CONTROL_TYPES.contains(&el.control_type);
                 if is_interactive_type && el.is_enabled && window_accepts_input && !el.is_offscreen
                 {
                     local_interactive.push(node);
                 } else if el.is_scrollable && !el.is_offscreen {
                     local_scrollable.push(node);
-                } else if (collect_text || dom_root.is_some())
+                } else if keep_informative
+                    && (collect_text || dom_root.is_some())
                     && !el.is_offscreen
                     && !el.name.trim().is_empty()
                 {

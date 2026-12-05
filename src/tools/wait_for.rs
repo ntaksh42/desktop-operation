@@ -1,5 +1,5 @@
-//! `WaitFor` tool: polls a Snapshot-equivalent capture (no vision) until a
-//! condition is satisfied or `timeout` elapses (docs/SPEC.md §14).
+//! `WaitFor` checks the desktop until a condition is satisfied or its timeout
+//! elapses (docs/SPEC.md §14).
 
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::params::{BoolOrString, opt_bool};
 use crate::tools::snapshot::{self, SnapshotParams};
+use crate::uia::changes::Watch;
 
 const MIN_TIMEOUT: f64 = 0.0;
 const MAX_TIMEOUT: f64 = 120.0;
@@ -15,6 +16,9 @@ const DEFAULT_TIMEOUT: f64 = 10.0;
 const MIN_INTERVAL: f64 = 0.0;
 const MAX_INTERVAL: f64 = 5.0;
 const DEFAULT_INTERVAL: f64 = 0.1;
+const QUIET_ELEMENT_INTERVAL: Duration = Duration::from_millis(400);
+const MIN_SNAPSHOT_BUDGET: Duration = Duration::from_millis(100);
+const FINAL_PROBE_MARGIN: Duration = Duration::from_millis(10);
 
 /// Parameters for the `WaitFor` tool (docs/SPEC.md §14).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -34,7 +38,7 @@ pub struct WaitForParams {
     #[schemars(description = "Maximum seconds to wait (0 < timeout <= 120). Defaults to 10.")]
     pub timeout: Option<f64>,
     #[schemars(
-        description = "Seconds between polling attempts (0 < interval <= 5). Defaults to 0.1."
+        description = "Seconds between polling attempts (0 < interval <= 5). Defaults to 0.1. UI Automation notifications can wake element waits sooner. With the default interval, quiet element waits can recheck up to 0.4 seconds apart."
     )]
     pub interval: Option<f64>,
     #[schemars(description = "Use browser DOM content while polling text and element conditions.")]
@@ -306,8 +310,7 @@ fn active_window_match(params: &WaitForParams, title: &str) -> Option<String> {
 }
 
 fn snapshot_timeout_ms(remaining: Duration) -> Option<u64> {
-    (remaining >= Duration::from_millis(100))
-        .then(|| remaining.as_millis().clamp(100, 30_000) as u64)
+    (remaining >= MIN_SNAPSHOT_BUDGET).then(|| remaining.as_millis().clamp(100, 30_000) as u64)
 }
 fn wait_for_active_window(
     params: &WaitForParams,
@@ -344,9 +347,8 @@ fn wait_for_active_window(
     }
 }
 
-/// Executes the `WaitFor` tool: polls a Snapshot-equivalent capture (no
-/// vision, no annotation) every `interval` seconds until `condition` is
-/// satisfied or `timeout` elapses.
+/// Element waits can recheck on UIA notifications. Polling remains available
+/// for providers that omit notifications and for changes to the target window.
 pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     let use_dom = opt_bool(&params.use_dom, false)?;
 
@@ -383,6 +385,11 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         return wait_for_active_window(&params, timeout, interval);
     }
 
+    let watch_elements = !use_dom
+        && matches!(
+            condition,
+            Condition::ElementExists | Condition::ElementEnabled
+        );
     let window_name = params.window_name.as_ref();
     let mut snapshot_params = SnapshotParams {
         scope: None,
@@ -401,10 +408,15 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     };
 
     let started = Instant::now();
+    let deadline = started + Duration::from_secs_f64(timeout);
+    let interval = Duration::from_secs_f64(interval);
+    let max_interval = params.interval.map_or(QUIET_ELEMENT_INTERVAL, |_| interval);
+    let mut fallback = interval;
+    let mut watch: Option<Watch> = None;
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let remaining = Duration::from_secs_f64(timeout).saturating_sub(started.elapsed());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(snapshot_timeout_ms) = snapshot_timeout_ms(remaining) else {
             let elapsed = started.elapsed().as_secs_f64();
             return Err(format!(
@@ -414,7 +426,13 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
             ));
         };
         snapshot_params.timeout_ms = Some(snapshot_timeout_ms);
-        let matched = match snapshot::capture_for_polling(&snapshot_params) {
+        let mut roots = Vec::new();
+        let captured = if watch_elements {
+            snapshot::capture_for_element_polling(&snapshot_params, &mut roots)
+        } else {
+            snapshot::capture_for_polling(&snapshot_params)
+        };
+        let matched = match captured {
             Ok(result) => evaluate_condition(condition, &params, &result),
             // Nothing is shown by a window that closed.
             Err(error)
@@ -442,8 +460,41 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
                 timeout_hint(condition, &params)
             ));
         }
-        let remaining = Duration::from_secs_f64(timeout).saturating_sub(started.elapsed());
-        std::thread::sleep(Duration::from_secs_f64(interval).min(remaining));
+        if watch_elements && !watch.as_ref().is_some_and(|watch| watch.covers(&roots)) {
+            watch = if roots.is_empty() {
+                None
+            } else {
+                Watch::start(roots, deadline)
+            };
+            fallback = interval;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(watch) = &watch {
+            // Leave time for one last capture if backoff would skip it.
+            let delay = if fallback > interval {
+                fallback_wait(fallback, remaining)
+            } else {
+                fallback.min(remaining)
+            };
+            let changed = watch.wait(delay);
+            fallback = if changed || !watch.ready() {
+                interval
+            } else {
+                fallback.saturating_mul(2).min(max_interval)
+            };
+        } else {
+            std::thread::sleep(interval.min(remaining));
+        }
+    }
+}
+
+fn fallback_wait(delay: Duration, remaining: Duration) -> Duration {
+    let last_probe = MIN_SNAPSHOT_BUDGET + FINAL_PROBE_MARGIN;
+    if remaining > last_probe {
+        delay.min(remaining - last_probe)
+    } else {
+        delay.min(remaining)
     }
 }
 
@@ -548,5 +599,19 @@ mod tests {
         assert_eq!(snapshot_timeout_ms(Duration::from_millis(99)), None);
         assert_eq!(snapshot_timeout_ms(Duration::from_millis(100)), Some(100));
         assert_eq!(snapshot_timeout_ms(Duration::from_secs(45)), Some(30_000));
+    }
+
+    #[test]
+    fn quiet_backoff_leaves_time_for_a_final_capture() {
+        let delay = Duration::from_millis(400);
+        assert_eq!(fallback_wait(delay, Duration::from_secs(2)), delay);
+        assert_eq!(
+            fallback_wait(delay, Duration::from_millis(270)),
+            Duration::from_millis(160)
+        );
+        assert_eq!(
+            fallback_wait(delay, Duration::from_millis(95)),
+            Duration::from_millis(95)
+        );
     }
 }
