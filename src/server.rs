@@ -14,6 +14,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use crate::background;
+use crate::delivery::{self, Disposition};
 use crate::params::{BoolOrString, opt_bool};
 use crate::tool_policy::{ToolCall, wait_for_observers, with_input_lock};
 use crate::tools::app::{self, AppParams};
@@ -95,6 +96,55 @@ fn as_call_result(
     }
 }
 
+/// Runs an action tool with input allowed or not, and judges whether what it
+/// sent reached the application.
+fn act_tracked<T>(
+    params: Headed<T>,
+    tool: impl FnOnce(T) -> Result<String, String>,
+) -> (Result<String, String>, Disposition) {
+    params
+        .run(|params| delivery::track(|| tool(params)))
+        .unwrap_or_else(|error| (Err(error), Disposition::NotDelivered))
+}
+
+/// Runs an action tool on a blocking thread and answers with its disposition.
+async fn run_action<T: Send + 'static>(
+    name: &'static str,
+    audit: ToolCall,
+    params: Headed<T>,
+    tool: fn(T) -> Result<String, String>,
+) -> Result<CallToolResult, McpError> {
+    let (result, disposition) = tokio::task::spawn_blocking(move || act_tracked(params, tool))
+        .await
+        .unwrap_or_else(|error| {
+            (
+                Err(format!("{name} tool panicked: {error}")),
+                Disposition::DeliveryUncertain,
+            )
+        });
+    let result = match result {
+        Ok(message) => Ok(with_disposition(message, disposition)),
+        Err(message) => Err(with_disposition(message, disposition)),
+    };
+    let mut answer = as_call_result(result, audit)?;
+    answer.structured_content = Some(disposition.data());
+    Ok(answer)
+}
+
+/// Starts a tool's text with its disposition. A text that is a JSON object
+/// gets it as fields instead, so that it stays JSON.
+fn with_disposition(message: String, disposition: Disposition) -> String {
+    if let Ok(serde_json::Value::Object(mut object)) =
+        serde_json::from_str::<serde_json::Value>(&message)
+    {
+        if let serde_json::Value::Object(fields) = disposition.data() {
+            object.extend(fields);
+        }
+        return serde_json::to_string_pretty(&object).unwrap_or(message);
+    }
+    format!("{}\n{message}", disposition.line())
+}
+
 fn text_succeeded(message: &str) -> bool {
     !message.trim_start().starts_with("Error")
 }
@@ -107,7 +157,7 @@ pub struct DesktopOperationServer;
 impl DesktopOperationServer {
     #[tool(
         name = "InvokeElement",
-        description = "Acts on UI element ids from the most recent Snapshot through UI Automation: no mouse, no keyboard, no focus, and it works on windows behind others or minimized. Prefer it over Click. action defaults to auto (press, select, toggle or expand, whichever the element offers); check, uncheck, expand and collapse do nothing when the element is already so. Pass element_ids to act on several in order in one call (e.g. calculator buttons 8, multiply, 9, equals). The response gives the state read back, any window that opened, and the text the window now shows that it did not show at the last Snapshot, so a follow-up Snapshot is only needed for new element ids; set report_text=false to skip that read. wait_for / wait_for_gone wait for a result in the same call. When it fails, elements[].sent (yes/no/unknown) says which actions reached the application: repeat only those with no. Other applications can be acted on while one call waits."
+        description = "Acts on UI element ids from a retained Snapshot through UI Automation: no mouse, no keyboard, no focus, and it works on windows behind others or minimized. Prefer it over Click. action defaults to auto (press, select, toggle or expand, whichever the element offers); check, uncheck, expand and collapse do nothing when the element is already so. Pass element_ids to act on several in order in one call (e.g. calculator buttons 8, multiply, 9, equals). The response gives the state read back, any window that opened, and the text that appeared since the window was last captured, so a follow-up Snapshot is only needed for new element ids; set report_text=false to skip that read. wait_for / wait_for_gone wait for a result in the same call. When it fails, elements[].sent (yes/no/unknown) says which actions reached the application: repeat only those with no. Other applications can be acted on while one call waits."
     )]
     async fn invoke_element(
         &self,
@@ -121,22 +171,39 @@ impl DesktopOperationServer {
                 .map(|acted| acted.map_or_else(|refused| refused, invoke_element::Acted::observe))
         })
         .await
-        .unwrap_or_else(|e| Err(format!("InvokeElement tool panicked: {e}")));
+        .map_err(|e| {
+            (
+                format!("InvokeElement tool panicked: {e}"),
+                Disposition::DeliveryUncertain,
+            )
+        })
+        .and_then(|outcome| outcome.map_err(|error| (error, Disposition::NotDelivered)));
         match outcome {
             Ok(outcome) => {
-                let data = outcome.data;
+                let disposition = outcome.disposition;
+                let mut data = outcome.data;
+                if let (Some(data), serde_json::Value::Object(fields)) =
+                    (data.as_object_mut(), disposition.data())
+                {
+                    data.extend(fields);
+                }
+                let message = with_disposition(outcome.message, disposition);
                 let mut result = as_call_result(
                     if outcome.ok {
-                        Ok(outcome.message)
+                        Ok(message)
                     } else {
-                        Err(outcome.message)
+                        Err(message)
                     },
                     audit,
                 )?;
                 result.structured_content = Some(data);
                 Ok(result)
             }
-            Err(error) => as_call_result(Err(error), audit),
+            Err((error, disposition)) => {
+                let mut result = as_call_result(Err(with_disposition(error, disposition)), audit)?;
+                result.structured_content = Some(disposition.data());
+                Ok(result)
+            }
         }
     }
 
@@ -160,7 +227,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "WaitFor",
-        description = "Polls the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/element_exists/element_enabled/focused_element (aliases: text/gone/window/element/enabled/focused). text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. timeout (default 10s, max 120s) and interval (default 0.25s, max 5s) control polling. Returns an error on timeout.",
+        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/element_exists/element_enabled/focused_element (aliases: text/gone/window/element/enabled/focused). text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn wait_for_tool(
@@ -183,10 +250,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<ClickParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Click");
-        let result = tokio::task::spawn_blocking(move || params.run(click::click).flatten())
-            .await
-            .unwrap_or_else(|error| Err(format!("Click tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("Click", audit, params, click::click).await
     }
 
     #[tool(
@@ -230,10 +294,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<TypeParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Type");
-        let result = tokio::task::spawn_blocking(move || params.run(typing::type_text).flatten())
-            .await
-            .unwrap_or_else(|error| Err(format!("Type tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("Type", audit, params, typing::type_text).await
     }
 
     #[tool(
@@ -245,10 +306,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<ScrollParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Scroll");
-        let result = tokio::task::spawn_blocking(move || params.run(scroll::scroll).flatten())
-            .await
-            .unwrap_or_else(|error| Err(format!("Scroll tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("Scroll", audit, params, scroll::scroll).await
     }
 
     #[tool(
@@ -260,11 +318,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<MoveParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Move");
-        let result =
-            tokio::task::spawn_blocking(move || params.run(move_mouse::move_mouse).flatten())
-                .await
-                .unwrap_or_else(|error| Err(format!("Move tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("Move", audit, params, move_mouse::move_mouse).await
     }
 
     #[tool(
@@ -276,10 +330,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<ShortcutParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Shortcut");
-        let result = tokio::task::spawn_blocking(move || params.run(shortcut::shortcut).flatten())
-            .await
-            .unwrap_or_else(|error| Err(format!("Shortcut tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("Shortcut", audit, params, shortcut::shortcut).await
     }
 
     #[tool(
@@ -291,11 +342,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<MultiSelectParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("MultiSelect");
-        let result =
-            tokio::task::spawn_blocking(move || params.run(multi_select::multi_select).flatten())
-                .await
-                .unwrap_or_else(|error| Err(format!("MultiSelect tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("MultiSelect", audit, params, multi_select::multi_select).await
     }
 
     #[tool(
@@ -307,11 +354,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<MultiEditParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("MultiEdit");
-        let result =
-            tokio::task::spawn_blocking(move || params.run(multi_edit::multi_edit).flatten())
-                .await
-                .unwrap_or_else(|error| Err(format!("MultiEdit tool panicked: {error}")));
-        as_call_result(result, audit)
+        run_action("MultiEdit", audit, params, multi_edit::multi_edit).await
     }
 
     #[tool(
@@ -393,7 +436,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Snapshot",
-        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids and supported actions for InvokeElement. use_vision=true adds an annotated screenshot. To keep the response small, start with summary=true, then narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for a single window and 8000 for scope=all, which has every window to walk.",
+        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids for InvokeElement. The server retains up to 16 Snapshots and retires older Snapshots with overlapping window targets. use_vision=true adds an annotated screenshot of the named window when window is set and display is omitted. To keep the response small, use summary=true for counts or narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for one window and 8000 for scope=all.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn snapshot(
@@ -508,14 +551,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<AppParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("App");
-        let result = tokio::task::spawn_blocking(move || params.run(app::app).flatten())
-            .await
-            .unwrap_or_else(|e| Err(format!("App tool panicked: {e}")));
-        audit.finish(result.is_ok());
-        match result {
-            Ok(message) => Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
-            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
-        }
+        run_action("App", audit, params, app::app).await
     }
 
     #[tool(

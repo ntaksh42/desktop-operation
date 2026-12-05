@@ -1,9 +1,14 @@
 //! Global desktop state, populated by the Snapshot tool and consumed here so
 //! Click/Type/Scroll/Move/MultiSelect/MultiEdit can resolve a UI element
 //! `label` to screen coordinates without re-querying the accessibility tree.
+//!
+//! Several Snapshots are kept at once, each for the windows it read, so that
+//! one caller's Snapshot of a window does not take away another's ids for a
+//! different window. An element id names its Snapshot (its generation), and a
+//! newer Snapshot of the same window replaces the older one.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::window::ProcessIdentity;
 
@@ -69,12 +74,15 @@ pub struct ElementNode {
     pub value: String,
 }
 
-/// Flat lists of interactive/scrollable elements from the most recent
-/// Snapshot call. Labels index into `interactive_nodes` first, then
+/// Flat lists of interactive/scrollable elements from one Snapshot.
+/// Positional labels index into `interactive_nodes` first, then
 /// `scrollable_nodes` for the remainder.
 #[derive(Debug, Clone, Default)]
 pub struct DesktopState {
     pub generation: u32,
+    /// Top-level windows targeted by the Snapshot. A later Snapshot of any of them
+    /// replaces this one.
+    pub windows: Vec<isize>,
     pub interactive_nodes: Vec<ElementNode>,
     pub scrollable_nodes: Vec<ElementNode>,
     /// Text the windows showed, so an action can report what changed. Never
@@ -102,7 +110,10 @@ impl DesktopState {
     }
 }
 
-static STATE: OnceLock<Mutex<Option<DesktopState>>> = OnceLock::new();
+/// Snapshots kept at once, newest last. Each holds its own windows.
+const KEPT_SNAPSHOTS: usize = 16;
+
+static STATE: OnceLock<Mutex<Vec<DesktopState>>> = OnceLock::new();
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 pub fn next_generation() -> u32 {
@@ -113,19 +124,33 @@ pub fn element_id(generation: u32, index: usize) -> u64 {
     ((generation as u64) << 32) | index as u64
 }
 
-fn state_lock() -> &'static Mutex<Option<DesktopState>> {
-    STATE.get_or_init(|| Mutex::new(None))
+fn state_lock() -> MutexGuard<'static, Vec<DesktopState>> {
+    STATE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Replaces the current desktop state (called by Snapshot after a capture).
+/// Publishes a Snapshot (called by Snapshot after a capture). It replaces the
+/// kept Snapshots that read any of its windows; the others stay usable.
 pub fn set_state(state: DesktopState) {
-    *state_lock().lock().unwrap() = Some(state);
+    let mut kept = state_lock();
+    kept.retain(|old| {
+        old.generation != state.generation
+            && !old
+                .windows
+                .iter()
+                .any(|window| state.windows.contains(window))
+    });
+    kept.push(state);
+    let excess = kept.len().saturating_sub(KEPT_SNAPSHOTS);
+    kept.drain(..excess);
 }
 
-/// Clears the desktop state.
+/// Forgets every Snapshot.
 #[allow(dead_code)] // symmetry with set_state; no production caller yet
 pub fn clear_state() {
-    *state_lock().lock().unwrap() = None;
+    state_lock().clear();
 }
 
 /// The desktop state published by the most recent Snapshot, if any.
@@ -134,27 +159,58 @@ pub fn clear_state() {
 /// tests need the whole published set to assert on what a Snapshot actually
 /// discovered.
 pub fn current_state() -> Option<DesktopState> {
-    state_lock().lock().unwrap().clone()
+    state_lock().last().cloned()
 }
 
-pub(crate) fn last_used_dom() -> bool {
+/// Every kept Snapshot as one, newest first: what the caller has seen of each
+/// window. Their windows do not overlap, so neither do their elements.
+pub(crate) fn combined_state() -> Option<DesktopState> {
+    let kept = state_lock();
+    let mut states = kept.iter().rev();
+    let mut combined = states.next()?.clone();
+    for state in states {
+        combined.windows.extend(&state.windows);
+        combined
+            .interactive_nodes
+            .extend(state.interactive_nodes.iter().cloned());
+        combined
+            .scrollable_nodes
+            .extend(state.scrollable_nodes.iter().cloned());
+        combined
+            .informative_nodes
+            .extend(state.informative_nodes.iter().cloned());
+        combined.value_text.extend(state.value_text.iter().cloned());
+    }
+    Some(combined)
+}
+
+pub(crate) fn last_used_dom(handle: isize) -> bool {
+    let root = crate::window::root_window(handle);
     state_lock()
-        .lock()
-        .unwrap()
-        .as_ref()
+        .iter()
+        .rev()
+        .find(|state| state.windows.contains(&root))
         .is_some_and(|state| state.use_dom)
 }
 
 const EMPTY_STATE_ERROR: &str = "Desktop state is empty. Please call Snapshot first.";
 
+/// Finds an element by the id a Snapshot printed, in the Snapshot that
+/// printed it.
 pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
-    let guard = state_lock().lock().unwrap();
-    let state = guard
-        .as_ref()
-        .ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
-    if id >> 32 != state.generation as u64 {
-        return Err(format!("Element id {id} is stale"));
+    let kept = state_lock();
+    if kept.is_empty() {
+        return Err(EMPTY_STATE_ERROR.to_string());
     }
+    let state = kept
+        .iter()
+        .find(|state| id >> 32 == state.generation as u64)
+        .ok_or_else(|| {
+            format!(
+                "Element id {id} is stale: its Snapshot is no longer retained. \
+                 Call Snapshot for that window and use a new id."
+            )
+        })?;
     state
         .nodes()
         .find(|node| node.element_id == id)
@@ -182,10 +238,8 @@ pub fn resolve_label(label: usize) -> Result<(i32, i32), String> {
 /// `element_id` (what Snapshot prints) to [`resolve_element`] instead, and
 /// keeps this positional path only for a bare index.
 pub fn resolve_label_node(label: usize) -> Result<ElementNode, String> {
-    let guard = state_lock().lock().unwrap();
-    let state = guard
-        .as_ref()
-        .ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
+    let kept = state_lock();
+    let state = kept.last().ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
     if label < state.interactive_nodes.len() {
         Ok(state.interactive_nodes[label].clone())
     } else {
@@ -201,10 +255,8 @@ pub fn resolve_label_node(label: usize) -> Result<ElementNode, String> {
 /// Resolves multiple UI element labels to screen coordinates in bulk.
 #[cfg(test)]
 pub fn resolve_labels(labels: &[usize]) -> Result<Vec<(i32, i32)>, String> {
-    let guard = state_lock().lock().unwrap();
-    let state = guard
-        .as_ref()
-        .ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
+    let kept = state_lock();
+    let state = kept.last().ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
     let mut out = Vec::with_capacity(labels.len());
     for &label in labels {
         if label < state.interactive_nodes.len() {
@@ -299,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_generation_invalidates_old_element_ids() {
+    fn a_new_snapshot_of_a_window_invalidates_its_old_element_ids() {
         let _g = TEST_GUARD.lock().unwrap();
         clear_state();
         let first_generation = next_generation();
@@ -307,23 +359,59 @@ mod tests {
         first.element_id = element_id(first_generation, 0);
         set_state(DesktopState {
             generation: first_generation,
+            windows: vec![1],
             interactive_nodes: vec![first.clone()],
-            scrollable_nodes: vec![],
             ..Default::default()
         });
         assert_eq!(resolve_element(first.element_id).unwrap().center, (10, 20));
 
-        let second_generation = next_generation();
         set_state(DesktopState {
-            generation: second_generation,
-            interactive_nodes: vec![],
-            scrollable_nodes: vec![],
+            generation: next_generation(),
+            windows: vec![1, 2],
             ..Default::default()
         });
-        assert_eq!(
-            resolve_element(first.element_id).unwrap_err(),
-            format!("Element id {} is stale", first.element_id)
+        let error = resolve_element(first.element_id).unwrap_err();
+        assert!(
+            error.starts_with(&format!("Element id {} is stale", first.element_id)),
+            "{error}"
         );
+        clear_state();
+    }
+
+    #[test]
+    fn snapshots_of_other_windows_keep_each_others_ids() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        let snapshot = |window: isize, x: i32, use_dom: bool| {
+            let generation = next_generation();
+            let mut node = node(x, x);
+            node.element_id = element_id(generation, 0);
+            set_state(DesktopState {
+                generation,
+                windows: vec![window],
+                interactive_nodes: vec![node.clone()],
+                use_dom,
+                ..Default::default()
+            });
+            node.element_id
+        };
+        let (a, b) = (snapshot(1, 10, true), snapshot(2, 20, false));
+        assert_eq!(resolve_element(a).unwrap().center, (10, 10));
+        assert_eq!(resolve_element(b).unwrap().center, (20, 20));
+        assert!(last_used_dom(1));
+        assert!(!last_used_dom(2));
+        // The newest is what a bare position and a coordinate refer to.
+        assert_eq!(current_state().unwrap().windows, [2]);
+        assert_eq!(resolve_label(0), Ok((20, 20)));
+        let combined = combined_state().unwrap();
+        assert_eq!(combined.windows, [2, 1]);
+        assert_eq!(combined.interactive_nodes.len(), 2);
+
+        // Only so many are kept; the oldest go first.
+        for window in 3..3 + KEPT_SNAPSHOTS as isize {
+            snapshot(window, 0, false);
+        }
+        assert!(resolve_element(a).unwrap_err().contains("is stale"));
         clear_state();
     }
 }

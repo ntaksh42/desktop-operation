@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use desktop_operation::params::{BoolOrString, ListOrString};
 use desktop_operation::semantic::ElementAction;
 use desktop_operation::state::{self, ElementNode};
@@ -99,6 +100,20 @@ impl App {
             held,
             watcher: Some(watcher),
         };
+        // WaitFor matches titles fuzzily. Another running fixture can show
+        // "ready" before this process has created its own window.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !window::list_current_windows()
+            .iter()
+            .any(|window| window.pid == pid && window.title == app.title)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "window {:?} did not open",
+                app.title
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         app.wait("ready");
         app
     }
@@ -461,7 +476,7 @@ fn an_element_is_waited_for_or_refused_but_never_guessed() {
     press(app.id("button", "Enable late")).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     app.snapshot();
-    press(app.id("button", "Late")).unwrap();
+    press(app.id("button", "Late target")).unwrap();
     app.wait("late pressed");
     app.assert_stayed_behind(Duration::ZERO);
 }
@@ -482,7 +497,63 @@ fn printed_id(text: &str, kind: &str, name: &str) -> u64 {
 
 fn snapshot_over_mcp(server: &mut McpServer, id: u64, app: &App) -> String {
     let response = server.call_tool(id, "Snapshot", json!({"window": app.title}));
-    result_text(&response)
+    let text = result_text(&response);
+    assert!(
+        text.contains(&format!("window \"{}\"", app.title)),
+        "Snapshot did not capture {:?}: {text}",
+        app.title
+    );
+    text
+}
+
+fn disposition(response: &Value) -> &Value {
+    &response["result"]["structuredContent"]["disposition"]
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn vision_with_a_window_returns_its_image_and_actionable_ids() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Vision");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let snapshot = server.call_tool(
+        2,
+        "Snapshot",
+        json!({"window": app.title, "find": "Press", "role": "button", "use_vision": true}),
+    );
+    let report = result_text(&snapshot);
+    assert!(
+        report.contains("Screenshot Window: Focus Free Vision"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Screenshot Coordinate Transform:"),
+        "{report}"
+    );
+    let press = printed_id(&report, "button", "Press");
+
+    let screenshot = server.call_tool(3, "Screenshot", json!({"window": app.title}));
+    let dimensions = |reply: &Value| {
+        let png = reply["result"]["content"]
+            .as_array()
+            .and_then(|blocks| blocks.iter().find(|block| block["type"] == "image"))
+            .and_then(|block| block["data"].as_str())
+            .expect("an image in the response");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .expect("valid Base64");
+        let image = image::load_from_memory(&bytes).expect("a decodable PNG");
+        (image.width(), image.height())
+    };
+    assert_eq!(dimensions(&snapshot), dimensions(&screenshot));
+
+    let result = server.call_tool(
+        4,
+        "InvokeElement",
+        json!({"element_id": press, "wait_for": "pressed 1"}),
+    );
+    assert_eq!(steps(&result), [(json!("yes"), json!(true))]);
 }
 
 fn steps(response: &Value) -> Vec<(Value, Value)> {
@@ -518,6 +589,11 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
     assert_eq!(data["waits"][0]["met"], json!(false), "{late}");
     assert_eq!(steps(&late), [(json!("yes"), json!(false))]);
     assert!(result_text(&late).contains("sent=yes"), "{late}");
+    assert_eq!(disposition(&late), "delivered_unverified", "{late}");
+    assert!(
+        result_text(&late).starts_with("disposition: delivered_unverified (retry: unsafe)\n"),
+        "{late}"
+    );
     app.wait("pressed 1");
 
     // A tree item cannot be pressed, so the batch stops there.
@@ -532,9 +608,10 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
     );
     let sent: Vec<Value> = steps(&stopped).into_iter().map(|step| step.0).collect();
     assert_eq!(sent, ["yes", "no", "no"], "{stopped}");
+    assert_eq!(disposition(&stopped), "partially_delivered", "{stopped}");
     app.wait("pressed 2");
 
-    for (id, sent) in [(5, "yes"), (6, "no")] {
+    for (id, sent, outcome) in [(5, "yes", "delivered_verified"), (6, "no", "not_delivered")] {
         let checked = server.call_tool(
             id,
             "InvokeElement",
@@ -542,7 +619,11 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
         );
         assert_eq!(steps(&checked), [(json!(sent), json!(true))], "{checked}");
         let data = &checked["result"]["structuredContent"];
-        assert_eq!(data["message"], json!(result_text(&checked)));
+        assert_eq!(disposition(&checked), outcome, "{checked}");
+        let text = result_text(&checked);
+        let (line, message) = text.split_once('\n').expect("a disposition line");
+        assert!(line.starts_with("disposition: "), "{text}");
+        assert_eq!(data["message"], json!(message));
         assert_eq!(data["elements"][0]["state"], "checked", "{checked}");
     }
 
@@ -569,6 +650,26 @@ fn the_response_tells_what_was_sent_and_what_was_seen() {
         stale["result"]["structuredContent"]["outcome"], "refused",
         "{stale}"
     );
+    assert_eq!(disposition(&stale), "not_delivered", "{stale}");
+
+    // The other action tools say the same: read back, not read back, refused.
+    let text = snapshot_over_mcp(&mut server, 10, &app);
+    for (call, name, outcome) in [
+        (11, "One", "delivered_verified"),
+        (12, "Secret", "delivered_unverified"),
+        (13, "Fixed", "not_delivered"),
+    ] {
+        let typed = server.call_tool(
+            call,
+            "Type",
+            json!({"label": printed_id(&text, "edit", name), "text": "x", "clear": true}),
+        );
+        assert_eq!(disposition(&typed), outcome, "{typed}");
+        assert!(
+            result_text(&typed).starts_with(&format!("disposition: {outcome} ")),
+            "{typed}"
+        );
+    }
     app.assert_stayed_behind(Duration::ZERO);
 }
 
@@ -617,6 +718,103 @@ fn a_wait_holds_up_its_own_application_only() {
     assert!(result_text(&second).contains("pressed 1"), "{second}");
     slow.assert_stayed_behind(Duration::ZERO);
     other.assert_stayed_behind(Duration::ZERO);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn element_wait_matches_partial_names_in_a_background_window() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Element Wait");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+
+    for (id, condition) in [(2, "element_exists"), (3, "element_enabled")] {
+        let reply = server.call_tool(
+            id,
+            "WaitFor",
+            json!({"condition": condition, "window_name": app.title, "text": "uIlT"}),
+        );
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        assert!(
+            result_text(&reply).contains("element 'Rebuilt' found"),
+            "{reply}"
+        );
+    }
+    let reply = server.call_tool(
+        4,
+        "WaitFor",
+        json!({"condition": "element_exists", "window_name": app.title, "text": "ready", "timeout": 0.4}),
+    );
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    assert!(result_text(&reply).contains("Timed out"), "{reply}");
+    app.assert_stayed_behind(Duration::ZERO);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn element_wait_observes_a_button_enabled_after_it_starts() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Delayed Enable");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let snapshot = snapshot_over_mcp(&mut server, 2, &app);
+    let enable = printed_id(&snapshot, "button", "Enable late");
+    let arguments = json!({
+        "condition": "element_enabled", "window_name": app.title, "text": "Late target",
+        "timeout": 0.5,
+    });
+    let disabled = server.call_tool(3, "WaitFor", arguments.clone());
+    assert_eq!(disabled["result"]["isError"], json!(true), "{disabled}");
+
+    let invoked = server.call_tool(
+        4,
+        "InvokeElement",
+        json!({"element_id": enable, "report_text": false}),
+    );
+    assert_eq!(invoked["result"]["isError"], json!(false), "{invoked}");
+    let mut arguments = arguments;
+    arguments["timeout"] = json!(4);
+    let enabled = server.call_tool(5, "WaitFor", arguments);
+    assert_eq!(enabled["result"]["isError"], json!(false), "{enabled}");
+    assert!(result_text(&enabled).contains("enabled element 'Late target' found"));
+    app.assert_stayed_behind(Duration::ZERO);
+}
+
+/// A Snapshot of one window leaves the ids of another window's Snapshot
+/// usable, so that two callers sharing the server can work side by side. A
+/// newer Snapshot of the same window replaces its ids.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn snapshots_of_two_windows_keep_both_sets_of_ids() {
+    let _desktop = desktop_lock();
+    let first = App::launch("Focus Free First");
+    let second = App::launch("Focus Free Second");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let text = snapshot_over_mcp(&mut server, 2, &first);
+    let first_press = printed_id(&text, "button", "Press");
+    let text = snapshot_over_mcp(&mut server, 3, &second);
+    let second_press = printed_id(&text, "button", "Press");
+
+    let pressed = server.call_tool(4, "InvokeElement", json!({"element_id": first_press}));
+    assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
+    first.wait("pressed 1");
+    let pressed = server.call_tool(5, "InvokeElement", json!({"element_id": second_press}));
+    assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
+    second.wait("pressed 1");
+
+    snapshot_over_mcp(&mut server, 6, &first);
+    let stale = server.call_tool(7, "InvokeElement", json!({"element_id": first_press}));
+    assert!(result_text(&stale).contains("is stale"), "{stale}");
+    assert_eq!(
+        stale["result"]["structuredContent"]["disposition"],
+        "not_delivered"
+    );
+    let pressed = server.call_tool(8, "InvokeElement", json!({"element_id": second_press}));
+    assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
+    second.wait("pressed 2");
+    first.assert_stayed_behind(Duration::ZERO);
+    second.assert_stayed_behind(Duration::ZERO);
 }
 
 /// Prints what the usual round costs a client: look, press, see the result.

@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::env;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -556,6 +558,27 @@ pub enum WindowCapture {
     /// The window's region of the screen, taken with this backend; anything
     /// in front of the window shows in the image.
     ScreenRegion(Backend),
+}
+
+/// PrintWindow may wait indefinitely for the target application. Limit how
+/// long a Snapshot waits and how many abandoned capture workers can exist.
+pub(crate) fn capture_window_bounded(
+    handle: isize,
+) -> Result<(image::RgbaImage, RECT, WindowCapture), String> {
+    static WINDOW_CAPTURE: Mutex<()> = Mutex::new(());
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = match WINDOW_CAPTURE.try_lock() {
+                Ok(_guard) => capture_window(handle),
+                Err(_) => Err("another window capture is still running".to_string()),
+            };
+            let _ = sender.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_millis(200))
+        .map_err(|error| format!("window capture: {error}"))?
 }
 
 /// Captures one top-level window and returns it with its visible bounds in

@@ -234,7 +234,9 @@ pub struct SnapshotParams {
         description = "Total UIA scan deadline in milliseconds (100-30000). Defaults to 2000 for a single window, 8000 for scope=all."
     )]
     pub timeout_ms: Option<u64>,
-    #[schemars(description = "Include a PNG screenshot in the response. Defaults to false.")]
+    #[schemars(
+        description = "Include a PNG screenshot. With window and no display selection, capture that window only. Defaults to false."
+    )]
     pub use_vision: Option<BoolOrString>,
     #[schemars(
         description = "Extract browser page content through UI Automation. Requires use_ui_tree=true."
@@ -289,6 +291,8 @@ pub struct SnapshotResult {
     pub interactive_nodes: Vec<state::ElementNode>,
     pub scrollable_nodes: Vec<state::ElementNode>,
     pub informative_nodes: Vec<state::ElementNode>,
+    /// Top-level windows targeted by the UI tree scan.
+    pub scanned_windows: Vec<isize>,
     /// Non-empty `ValuePattern` values, as `(owner window, value)` in document
     /// order: what input fields hold, for reporting what an action changed.
     pub value_text: Vec<(isize, String)>,
@@ -300,19 +304,6 @@ pub struct SnapshotResult {
     /// Every window that was to be scanned was read to the end, so what is not
     /// listed is not there.
     pub complete: bool,
-}
-
-impl SnapshotResult {
-    pub(crate) fn to_desktop_state(&self) -> state::DesktopState {
-        state::DesktopState {
-            generation: self.generation,
-            interactive_nodes: self.interactive_nodes.clone(),
-            scrollable_nodes: self.scrollable_nodes.clone(),
-            informative_nodes: self.informative_nodes.clone(),
-            value_text: self.value_text.clone(),
-            use_dom: self.use_dom,
-        }
-    }
 }
 
 /// Executes the `Snapshot` tool. Any capture failure is wrapped as
@@ -344,8 +335,9 @@ pub fn snapshot(params: &SnapshotParams) -> Result<SnapshotOutput, String> {
 pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
     publish(capture_inner(
         &SnapshotParams::default(),
-        true,
+        uia::ReadMode::Snapshot,
         Some(handle),
+        None,
     ))
 }
 
@@ -353,7 +345,15 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
 fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, String> {
     let result =
         result.map_err(|e| format!("Error capturing desktop state: {e}. Please try again."))?;
-    state::set_state(result.to_desktop_state());
+    state::set_state(state::DesktopState {
+        generation: result.generation,
+        windows: result.scanned_windows,
+        interactive_nodes: result.interactive_nodes,
+        scrollable_nodes: result.scrollable_nodes,
+        informative_nodes: result.informative_nodes,
+        value_text: result.value_text,
+        use_dom: result.use_dom,
+    });
     Ok(SnapshotOutput {
         text: result.text,
         png_bytes: result.png_bytes,
@@ -404,10 +404,12 @@ const ENUMERATION_SETTLE_INTERVAL: Duration = Duration::from_millis(50);
 /// scan then fails with "No foreground window is available for UI tree
 /// scanning". That gap is exactly the `App(launch)` -> `Snapshot` sequence,
 /// so wait it out instead of reporting a missing window.
-fn enumerate_scan_windows(foreground: Option<&window::WindowInfo>) -> Vec<window::SnapshotWindow> {
+fn enumerate_scan_windows(
+    foreground: Option<&window::WindowInfo>,
+    mut windows: Vec<window::SnapshotWindow>,
+) -> Vec<window::SnapshotWindow> {
     let deadline = Instant::now() + ENUMERATION_SETTLE_TIMEOUT;
     loop {
-        let windows = window::list_snapshot_windows();
         let Some(foreground) = foreground else {
             return windows;
         };
@@ -419,6 +421,7 @@ fn enumerate_scan_windows(foreground: Option<&window::WindowInfo>) -> Vec<window
             return windows;
         }
         std::thread::sleep(ENUMERATION_SETTLE_INTERVAL);
+        windows = window::list_snapshot_windows();
     }
 }
 
@@ -427,22 +430,23 @@ struct Walker {
     automation: IUIAutomation,
     condition: IUIAutomationCondition,
     cache_request: IUIAutomationCacheRequest,
+    mode: uia::ReadMode,
     /// The whole-subtree condition and cache request browser DOM capture
     /// walks with, when `use_dom` asked for it.
     dom: Option<(IUIAutomationCondition, IUIAutomationCacheRequest)>,
 }
 
 impl Walker {
-    fn new(use_dom: bool, collect_text: bool) -> Result<Self, String> {
+    fn new(use_dom: bool, collect_text: bool, mode: uia::ReadMode) -> Result<Self, String> {
         let automation = uia::create_automation().map_err(|e| e.to_string())?;
         let condition =
             uia::build_condition(&automation, collect_text).map_err(|e| e.to_string())?;
         let cache_request =
-            uia::build_cache_request(&automation, &condition).map_err(|e| e.to_string())?;
+            uia::build_cache_request(&automation, &condition, mode).map_err(|e| e.to_string())?;
         let dom = if use_dom {
             let dom_condition = uia::build_dom_condition(&automation).map_err(|e| e.to_string())?;
-            let dom_cache_request =
-                uia::build_cache_request(&automation, &dom_condition).map_err(|e| e.to_string())?;
+            let dom_cache_request = uia::build_cache_request(&automation, &dom_condition, mode)
+                .map_err(|e| e.to_string())?;
             Some((dom_condition, dom_cache_request))
         } else {
             None
@@ -451,6 +455,7 @@ impl Walker {
             automation,
             condition,
             cache_request,
+            mode,
             dom,
         })
     }
@@ -470,12 +475,12 @@ impl Walker {
         };
         let result = walk_window_with_retry(
             &self.automation,
-            cache_request,
-            condition,
+            (condition, cache_request),
             HWND(handle as *mut _),
             deadline,
             grace,
             max_retries,
+            self.mode,
         );
         (result, Instant::now() > deadline)
     }
@@ -499,6 +504,7 @@ fn walk_scan_targets(
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
+    mode: uia::ReadMode,
 ) -> Result<Vec<(WalkWindowResult, bool)>, String> {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -510,7 +516,7 @@ fn walk_scan_targets(
         .collect();
     if threads <= 1 {
         uia::ensure_com_initialized()?;
-        let walker = Walker::new(use_dom, collect_text)?;
+        let walker = Walker::new(use_dom, collect_text, mode)?;
         return Ok(targets
             .into_iter()
             .map(|target| walker.walk(target, deadline, grace, max_retries))
@@ -525,7 +531,7 @@ fn walk_scan_targets(
             .map(|_| {
                 scope.spawn(|| -> Result<(), String> {
                     let _com = uia::ComApartment::enter()?;
-                    let walker = Walker::new(use_dom, collect_text)?;
+                    let walker = Walker::new(use_dom, collect_text, mode)?;
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&target) = targets.get(index) else {
@@ -577,13 +583,14 @@ fn bounded_retry_delay(now: Instant, deadline: Instant, requested: Duration) -> 
 /// backoff (0.5s, 1s, 2s — docs/SPEC.md "Snapshot 性能設計").
 fn walk_window_with_retry(
     automation: &IUIAutomation,
-    cache_request: &IUIAutomationCacheRequest,
-    condition: &IUIAutomationCondition,
+    tree: (&IUIAutomationCondition, &IUIAutomationCacheRequest),
     hwnd: HWND,
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
+    mode: uia::ReadMode,
 ) -> WalkWindowResult {
+    let (condition, cache_request) = tree;
     let mut attempt = 0;
     let mut last_error = None;
     loop {
@@ -594,7 +601,7 @@ fn walk_window_with_retry(
             return WalkWindowResult::Unresponsive;
         }
         let _ = uia::set_transaction_timeout(automation, remaining.max(grace));
-        let error = match uia::walk_window(automation, cache_request, condition, hwnd) {
+        let error = match uia::walk_window(automation, cache_request, condition, hwnd, mode) {
             Ok(result) => return WalkWindowResult::Success(result),
             Err(error) => error,
         };
@@ -642,12 +649,13 @@ fn action_verb(covered: bool, verb: &'static str, clicks_land: bool) -> &'static
 fn is_covered(
     node: &state::ElementNode,
     owner: &window::SnapshotWindow,
+    owner_root: isize,
     windows: &[window::SnapshotWindow],
 ) -> bool {
     let Some(hit) = window::root_window_at(node.center.0, node.center.1) else {
         return false;
     };
-    if hit == owner.handle || hit == window::root_window(owner.handle) {
+    if hit == owner.handle || hit == owner_root {
         return false;
     }
     !windows.iter().any(|candidate| {
@@ -1294,7 +1302,7 @@ fn draw_annotations(
 /// assembles the response text. Returns a caller-facing error message (not
 /// yet wrapped with "Error capturing desktop state: ...").
 pub fn capture(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, true, None)
+    capture_inner(params, uia::ReadMode::Snapshot, None, None)
 }
 
 /// Validate caller input separately from failures reading a live desktop.
@@ -1325,26 +1333,36 @@ pub fn validate_params(params: &SnapshotParams) -> Result<(), String> {
 /// rendered response — `WaitFor`, polling several times a second. Skips the
 /// table, tree and desktop-listing formatting, which that caller discards.
 pub fn capture_for_polling(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, false, None)
+    capture_inner(params, uia::ReadMode::TextPoll, None, None)
+}
+
+/// Element waits need names and actionability, but do not read values or focus.
+pub(crate) fn capture_for_element_polling(
+    params: &SnapshotParams,
+    watch_roots: &mut Vec<isize>,
+) -> Result<SnapshotResult, String> {
+    capture_inner(params, uia::ReadMode::ElementPoll, None, Some(watch_roots))
 }
 
 /// A polling capture of the application owning the top-level window `handle`,
 /// for a tool reading back the effect of acting on it. Reads the page or the
-/// whole browser like the last Snapshot did, so the two can be compared.
+/// whole browser like the last Snapshot of that window did.
 pub(crate) fn capture_window_for_polling(handle: isize) -> Result<SnapshotResult, String> {
-    let use_dom = state::last_used_dom();
+    let use_dom = state::last_used_dom(handle);
     let params = SnapshotParams {
         use_dom: Some(BoolOrString::Bool(use_dom)),
         ..Default::default()
     };
-    capture_inner(&params, false, Some(handle))
+    capture_inner(&params, uia::ReadMode::TextPoll, Some(handle), None)
 }
 
 fn capture_inner(
     params: &SnapshotParams,
-    needs_text: bool,
+    mode: uia::ReadMode,
     handle: Option<isize>,
+    watch_roots: Option<&mut Vec<isize>>,
 ) -> Result<SnapshotResult, String> {
+    let needs_text = mode == uia::ReadMode::Snapshot;
     let generation = state::next_generation();
     let mut scan_options =
         ScanOptions::resolve(params.scope, params.window.clone(), params.timeout_ms)?;
@@ -1353,6 +1371,9 @@ fn capture_inner(
     let use_dom = opt_bool(&params.use_dom, false)?;
     let use_annotation = opt_bool(&params.use_annotation, true)?;
     let use_ui_tree = opt_bool(&params.use_ui_tree, true)?;
+    let narrowing = Narrowing::from_params(params)?;
+    let render_tree_text = needs_text && narrowing.is_none();
+    let annotate = use_vision && use_annotation;
     if use_dom && !use_ui_tree {
         return Err("use_dom=true requires use_ui_tree=true".to_string());
     }
@@ -1382,12 +1403,25 @@ fn capture_inner(
     let foreground = window::foreground_window();
     // Waiting for a just-activated window to appear only matters for the UIA
     // walk; a screenshot-only capture takes the list as it stands.
-    let walk_windows = if use_ui_tree {
-        enumerate_scan_windows(foreground.as_ref())
-    } else {
-        window::list_snapshot_windows()
-    };
+    let mut walk_windows = window::list_snapshot_windows();
+    if use_ui_tree {
+        let target_present = scan_options
+            .handle
+            .is_some_and(|handle| walk_windows.iter().any(|window| window.handle == handle));
+        if !target_present {
+            walk_windows = enumerate_scan_windows(foreground.as_ref(), walk_windows);
+        }
+    }
     let table_windows = window::windows_for_table(&walk_windows);
+    let vision_window = if use_vision && display_indices.is_none() {
+        params
+            .window
+            .as_deref()
+            .map(|query| find_window(query, &walk_windows))
+            .transpose()?
+    } else {
+        None
+    };
     let window_ms = window_start.elapsed().as_secs_f64() * 1000.0;
 
     // --- UIA tree walk ---
@@ -1399,6 +1433,7 @@ fn capture_inner(
     let mut scrollable_nodes: Vec<state::ElementNode> = Vec::new();
     let mut informative_nodes: Vec<state::ElementNode> = Vec::new();
     let mut value_text: Vec<(isize, String)> = Vec::new();
+    let mut scanned_windows: Vec<isize> = Vec::new();
     let mut dom_found = false;
     let mut dom_scroll_percent = 0.0;
     let mut window_trees: Vec<WindowTree> = Vec::new();
@@ -1424,6 +1459,18 @@ fn capture_inner(
         // foreground capture that follows picks the text up.
         let collect_text = scan_options.scope != SnapshotScope::All;
         let ordered = select_scan_targets(&scan_options, foreground.as_ref(), &walk_windows)?;
+        scanned_windows = ordered
+            .iter()
+            .map(|win| window::root_window(win.handle))
+            .collect();
+        if let Some(roots) = watch_roots {
+            roots.extend(ordered.iter().map(|window| window.handle));
+            roots.sort_unstable();
+        }
+        // Informative nodes help decide whether a sibling window is covered.
+        // A single window has no siblings to check, and element waits only
+        // consume the actionable and scrollable lists.
+        let keep_informative = mode != uia::ReadMode::ElementPoll || ordered.len() > 1;
 
         let deadline = Instant::now() + scan_options.timeout;
         let max_retries = if scan_options.scope == SnapshotScope::All {
@@ -1443,6 +1490,7 @@ fn capture_inner(
             deadline,
             grace,
             max_retries,
+            mode,
         )?;
         for (window_index, (win, (walk, finished_late))) in
             ordered.into_iter().zip(walks).enumerate()
@@ -1545,14 +1593,16 @@ fn capture_inner(
                 && !elements
                     .iter()
                     .any(|el| el.control_type == uia::DOCUMENT_CONTROL_TYPE);
-            let unique = unique_identities(&elements);
+            // Polling reads visibility, focus and text. It never publishes
+            // an identity for a later action to resolve.
+            let unique = needs_text.then(|| unique_identities(&elements));
             // Every Chromium-family renderer (Chrome, Edge, and the Electron
             // shells built on them) and Firefox expose the page as a Document
             // element. An earlier `automation_id == "RootWebArea"` probe never
             // matched: Chromium does not surface that name through UI
             // Automation, so the DOM branch found no root and dropped the
             // window's elements entirely.
-            let owner_process = window::ProcessIdentity::of_window(win.handle);
+            let owner_process = needs_text.then(|| window::ProcessIdentity::of_window(win.handle));
             let dom_root = if use_dom && win.is_browser() {
                 elements
                     .iter()
@@ -1623,6 +1673,10 @@ fn capture_inner(
                 if !el.is_offscreen && !el.value.trim().is_empty() {
                     local_values.push((win.handle, el.value.clone()));
                 }
+                let is_interactive_type = uia::INTERACTIVE_CONTROL_TYPES.contains(&el.control_type);
+                if !keep_informative && !is_interactive_type && !el.is_scrollable {
+                    continue;
+                }
                 let Some(node) = raw_to_node(
                     &el,
                     generation,
@@ -1631,21 +1685,21 @@ fn capture_inner(
                     window_element_base,
                 )
                 .map(|node| state::ElementNode {
-                    unique: unique[element_index],
-                    owner_process: Some(owner_process),
+                    unique: unique.as_ref().is_some_and(|unique| unique[element_index]),
+                    owner_process,
                     ..node
                 })
                 .and_then(|node| clip_node_to_rect(node, selected_rect.as_ref()))
                 .and_then(|node| clip_node_to_rect(node, owner_bounds.as_ref())) else {
                     continue;
                 };
-                let is_interactive_type = uia::INTERACTIVE_CONTROL_TYPES.contains(&el.control_type);
                 if is_interactive_type && el.is_enabled && window_accepts_input && !el.is_offscreen
                 {
                     local_interactive.push(node);
                 } else if el.is_scrollable && !el.is_offscreen {
                     local_scrollable.push(node);
-                } else if (collect_text || dom_root.is_some())
+                } else if keep_informative
+                    && (collect_text || dom_root.is_some())
                     && !el.is_offscreen
                     && !el.name.trim().is_empty()
                 {
@@ -1728,78 +1782,72 @@ fn capture_inner(
             local_scrollable.retain(|node| !node.name.trim().is_empty());
             dedupe_stacked_nodes(&mut local_scrollable);
 
-            let covered = |node: &state::ElementNode| is_covered(node, win, &walk_windows);
-            let interactive_covered: Vec<bool> = local_interactive.iter().map(covered).collect();
-            let informative_covered: Vec<bool> = local_informative.iter().map(covered).collect();
-            let scrollable_covered: Vec<bool> = local_scrollable.iter().map(covered).collect();
+            let owner_root = window::root_window(win.handle);
+            let covered =
+                |node: &state::ElementNode| is_covered(node, win, owner_root, &walk_windows);
+            let nodes = || {
+                local_interactive
+                    .iter()
+                    .chain(&local_scrollable)
+                    .chain(&local_informative)
+            };
             // Another window of the same application that sits entirely behind
             // the one asked about — a second Notepad window — only adds
             // controls the caller cannot reach. A whole-desktop sweep keeps
             // it: there the point is discovering what exists. So does a
             // dialog, which belongs to the window asked about.
-            let entirely_covered = interactive_covered
-                .iter()
-                .chain(&informative_covered)
-                .chain(&scrollable_covered)
-                .all(|covered| *covered);
-            if page_missing && entirely_covered && window_index == 0 {
+            if page_missing && window_index == 0 && nodes().all(covered) {
                 hidden_page = Some(window_label.clone());
             }
             if window_index > 0
                 && scan_options.scope != SnapshotScope::All
-                && entirely_covered
                 && !window::is_owned(win.handle)
+                && nodes().all(covered)
             {
                 window_element_base += element_count;
                 continue;
             }
 
-            let narrowed_name = window_label.clone();
-            if !local_interactive.is_empty()
-                || !local_scrollable.is_empty()
-                || !local_informative.is_empty()
-            {
-                let clicks_land = crate::background::reason().is_none();
+            if needs_text && let Some(narrowing) = &narrowing {
+                narrowed_windows.push((win.handle, window_label.clone()));
+                if !narrowing.summary {
+                    narrowed_covered.extend(
+                        nodes()
+                            .filter(|node| narrowing.matches(node) && covered(node))
+                            .map(|node| node.element_id),
+                    );
+                }
+            }
+
+            if annotate {
+                annotation_skips.extend(local_interactive.iter().map(covered));
+            }
+            if render_tree_text && nodes().next().is_some() {
+                let headed = crate::background::reason().is_none();
                 let mut children = Vec::with_capacity(
                     local_interactive.len() + local_scrollable.len() + local_informative.len(),
                 );
-                children.extend(local_interactive.iter().zip(&interactive_covered).map(
-                    |(n, covered)| format_tree_line(n, action_verb(*covered, "click", clicks_land)),
-                ));
-                children.extend(local_informative.iter().zip(&informative_covered).map(
-                    |(n, covered)| {
-                        let line = format_informative_line(n);
-                        if *covered && clicks_land {
-                            format!("{line}  [{COVERED_ACTION}]")
-                        } else {
-                            line
-                        }
-                    },
-                ));
-                children.extend(local_scrollable.iter().zip(&scrollable_covered).map(
-                    |(n, covered)| {
-                        format_tree_line(n, action_verb(*covered, "scroll", clicks_land))
-                    },
-                ));
+                children.extend(local_interactive.iter().map(|node| {
+                    format_tree_line(node, action_verb(headed && covered(node), "click", headed))
+                }));
+                children.extend(local_informative.iter().map(|node| {
+                    let line = format_informative_line(node);
+                    if headed && covered(node) {
+                        format!("{line}  [{COVERED_ACTION}]")
+                    } else {
+                        line
+                    }
+                }));
+                children.extend(local_scrollable.iter().map(|node| {
+                    format_tree_line(node, action_verb(headed && covered(node), "scroll", headed))
+                }));
                 window_trees.push(WindowTree {
                     name: window_label,
                     children,
                 });
             }
 
-            narrowed_windows.push((win.handle, narrowed_name));
-            narrowed_covered.extend(
-                local_interactive
-                    .iter()
-                    .zip(&interactive_covered)
-                    .chain(local_scrollable.iter().zip(&scrollable_covered))
-                    .chain(local_informative.iter().zip(&informative_covered))
-                    .filter(|(_, covered)| **covered)
-                    .map(|(node, _)| node.element_id),
-            );
-
             interactive_nodes.extend(local_interactive);
-            annotation_skips.extend(interactive_covered);
             scrollable_nodes.extend(local_scrollable);
             informative_nodes.extend(local_informative);
             value_text.extend(local_values);
@@ -1860,37 +1908,72 @@ fn capture_inner(
     let image_start = Instant::now();
     let mut png_bytes: Option<Vec<u8>> = None;
     let mut screenshot_size_line: Option<String> = None;
-    let mut backend_name: Option<&'static str> = None;
+    let mut backend_line: Option<String> = None;
+    let mut screenshot_window_title = None;
+    let mut screenshot_warning = None;
     let mut blank_capture = false;
     let mut region_text: Option<(String, String)> = None;
     let mut image_capture_ms = 0.0;
     let mut image_resize_ms = 0.0;
     let mut image_encode_ms = 0.0;
 
-    if use_vision {
-        let (capture_rect, region) = match &display_indices {
-            None => (capture::virtual_screen_rect(), None),
-            Some(indices) => {
-                let rect = selected_rect.expect("selected display rectangle validated above");
-                let csv = indices
-                    .iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let region_str = format!(
-                    "({},{},{},{})",
-                    rect.left, rect.top, rect.right, rect.bottom
-                );
-                (rect, Some((csv, region_str)))
-            }
-        };
-        region_text = region;
-
-        let capture_start = Instant::now();
-        let backend = capture::resolve_backend();
-        let (captured, backend) = capture::capture_rect_with_backend(capture_rect, backend)?;
+    let capture_start = Instant::now();
+    let window_image = if use_vision {
+        vision_window.and_then(
+            |target| match capture::capture_window_bounded(target.handle) {
+                Ok(image) => Some((target, image)),
+                Err(error) => {
+                    screenshot_warning = Some(format!(
+                        "Screenshot Warning: could not capture the named window ({error})."
+                    ));
+                    None
+                }
+            },
+        )
+    } else {
+        None
+    };
+    if use_vision && screenshot_warning.is_none() {
+        let (captured, capture_rect, printed_window) =
+            if let Some((target, (image, rect, method))) = window_image {
+                screenshot_window_title = Some(target.title.as_str());
+                let printed = match method {
+                    capture::WindowCapture::PrintWindow => {
+                        backend_line = Some("printwindow".to_string());
+                        Some(target.handle)
+                    }
+                    capture::WindowCapture::ScreenRegion(backend) => {
+                        backend_line = Some(format!(
+                            "{} (window region; windows in front of it appear in the image)",
+                            backend.name()
+                        ));
+                        None
+                    }
+                };
+                (image, rect, printed)
+            } else {
+                let rect = if let Some(indices) = &display_indices {
+                    let rect = selected_rect.expect("selected display rectangle validated above");
+                    let csv = indices
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let region_str = format!(
+                        "({},{},{},{})",
+                        rect.left, rect.top, rect.right, rect.bottom
+                    );
+                    region_text = Some((csv, region_str));
+                    rect
+                } else {
+                    capture::virtual_screen_rect()
+                };
+                let backend = capture::resolve_backend();
+                let (image, backend) = capture::capture_rect_with_backend(rect, backend)?;
+                backend_line = Some(backend.name().to_string());
+                (image, rect, None)
+            };
         image_capture_ms = capture_start.elapsed().as_secs_f64() * 1000.0;
-        backend_name = Some(backend.name());
         blank_capture = capture::is_blank(&captured);
 
         let orig_width = captured.width();
@@ -1907,7 +1990,13 @@ fn capture_inner(
         };
         image_resize_ms = resize_start.elapsed().as_secs_f64() * 1000.0;
 
-        if use_annotation {
+        if annotate {
+            if let Some(target) = printed_window {
+                for (node, skip) in interactive_nodes.iter().zip(&mut annotation_skips) {
+                    *skip = node.owner_handle != target
+                        && window::root_window(node.owner_handle) != target;
+                }
+            }
             draw_annotations(
                 &mut image,
                 &interactive_nodes,
@@ -1939,7 +2028,8 @@ fn capture_inner(
             )
         } else {
             let size = format!("Screenshot Size: ({},{})", image.width(), image.height());
-            if capture_rect.left != 0 || capture_rect.top != 0 {
+            if screenshot_window_title.is_some() || capture_rect.left != 0 || capture_rect.top != 0
+            {
                 format!(
                     "{size}\n{}",
                     screenshot::coordinate_transform_text(1.0, capture_rect.left, capture_rect.top)
@@ -1951,7 +2041,6 @@ fn capture_inner(
     }
     let image_ms = image_start.elapsed().as_secs_f64() * 1000.0;
 
-    let narrowing = Narrowing::from_params(params)?;
     // --- Response text assembly ---
     // `WaitFor` polls this several times a second and reads only the node
     // lists and window titles, never the rendered text. Building the tables,
@@ -1965,6 +2054,7 @@ fn capture_inner(
             interactive_nodes,
             scrollable_nodes,
             informative_nodes,
+            scanned_windows,
             value_text,
             use_dom,
             dom_found,
@@ -1986,7 +2076,23 @@ fn capture_inner(
             .chain(&informative_nodes)
             .map(|node| (node, narrowed_covered.contains(&node.element_id)))
             .collect();
-        let text = narrowing.render(&narrowed_windows, &elements) + &scan_notes;
+        let mut text = narrowing.render(&narrowed_windows, &elements) + &scan_notes;
+        if let Some(line) = &screenshot_size_line {
+            text += &format!("\n{line}");
+        }
+        if let Some(title) = screenshot_window_title {
+            text += &format!("\nScreenshot Window: {title}");
+        }
+        if let Some(line) = &backend_line {
+            text += &format!("\nScreenshot Backend: {line}");
+        }
+        if let Some(warning) = &screenshot_warning {
+            text += &format!("\n{warning}");
+        }
+        if blank_capture {
+            text += "\n";
+            text += screenshot::BLANK_CAPTURE_WARNING;
+        }
         return Ok(SnapshotResult {
             generation,
             text,
@@ -1994,6 +2100,7 @@ fn capture_inner(
             interactive_nodes,
             scrollable_nodes,
             informative_nodes,
+            scanned_windows,
             value_text,
             use_dom,
             dom_found,
@@ -2025,8 +2132,14 @@ fn capture_inner(
         text += &format!("Screenshot Region: {region}\n");
         text += "Coordinate Space: Virtual desktop coordinates\n";
     }
-    if let Some(name) = backend_name {
-        text += &format!("Screenshot Backend: {name}\n");
+    if let Some(title) = screenshot_window_title {
+        text += &format!("Screenshot Window: {title}\n");
+    }
+    if let Some(line) = backend_line {
+        text += &format!("Screenshot Backend: {line}\n");
+    }
+    if let Some(warning) = screenshot_warning {
+        text += &format!("{warning}\n");
     }
     if blank_capture {
         text += screenshot::BLANK_CAPTURE_WARNING;
@@ -2104,6 +2217,7 @@ fn capture_inner(
         interactive_nodes,
         scrollable_nodes,
         informative_nodes,
+        scanned_windows,
         value_text,
         use_dom,
         dom_found,

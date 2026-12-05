@@ -293,6 +293,7 @@ pub fn launch_app(name: &str) -> (String, i32, Option<u32>, String) {
     } else {
         format!("shell:AppsFolder\\{appid}")
     };
+    crate::delivery::attempt();
     match shell_open(&target) {
         Ok(pid) => (String::new(), 0, pid, matched_key),
         Err(error) => (

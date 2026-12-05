@@ -4,6 +4,7 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::delivery::Disposition;
 use crate::params::{BoolOrString, ListOrString, opt_bool};
 use crate::semantic::{self, Delivery, ElementAction, NOT_SENT, OpenedWindows};
 use crate::state::{self, ElementNode, SupportedAction};
@@ -16,9 +17,9 @@ use crate::window;
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct InvokeElementParams {
-    /// Generation-scoped element id from the most recent Snapshot.
+    /// Generation-scoped element id from a retained Snapshot.
     pub element_id: Option<u64>,
-    /// Several element ids from the most recent Snapshot, invoked in order
+    /// Element ids from retained Snapshots, invoked in order
     /// (after `element_id`, when both are given) — e.g. the buttons 8, ×, 9, =.
     pub element_ids: Option<ListOrString<u64>>,
     /// What to do with the elements. Defaults to `auto`: the first of press,
@@ -30,7 +31,8 @@ pub struct InvokeElementParams {
     /// Needs headed=true.
     pub fallback_to_click: Option<BoolOrString>,
     /// Report the text the element's window shows afterwards that it did not
-    /// show at the last Snapshot. Defaults to true.
+    /// show at that window's last Snapshot. By default, check briefly. Set true to poll
+    /// for up to 400 ms when there is no other confirmation, or false to skip.
     pub report_text: Option<BoolOrString>,
     /// After acting, wait until the application shows this text (substring,
     /// case-insensitive).
@@ -72,6 +74,7 @@ pub struct Outcome {
     pub ok: bool,
     pub message: String,
     pub data: serde_json::Value,
+    pub disposition: Disposition,
 }
 
 impl Outcome {
@@ -81,6 +84,7 @@ impl Outcome {
             ok: false,
             data: json!({"outcome": "refused", "message": message, "elements": []}),
             message,
+            disposition: Disposition::NotDelivered,
         }
     }
 }
@@ -142,6 +146,8 @@ pub struct Acted {
     steps: Vec<Step>,
     /// Why not every element was acted on.
     stopped: Option<String>,
+    /// Whether the action that stopped the batch reached its element.
+    failed: Option<Delivery>,
     /// The windows acted on, the last one last.
     owners: Vec<(isize, u32)>,
     watches: Vec<OpenedWindows>,
@@ -149,7 +155,7 @@ pub struct Acted {
     titles_before: Vec<String>,
     waits: Vec<Wait>,
     wait_timeout: Duration,
-    report_text: bool,
+    text_poll_budget: Option<Duration>,
     _observation: Observation,
 }
 
@@ -168,9 +174,14 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         return Err("Provide element_id or element_ids".to_string());
     }
     let fallback_to_click = opt_bool(&params.fallback_to_click, false)?;
-    let report_text = opt_bool(&params.report_text, true)?;
+    let text_poll_budget =
+        opt_bool(&params.report_text, true)?.then_some(if params.report_text.is_some() {
+            TEXT_CHANGE_TIMEOUT
+        } else {
+            DEFAULT_TEXT_TIMEOUT
+        });
     let action = params.action.unwrap_or_default();
-    let waits = [(params.wait_for, false), (params.wait_for_gone, true)]
+    let waits: Vec<_> = [(params.wait_for, false), (params.wait_for_gone, true)]
         .into_iter()
         .filter_map(|(text, gone)| {
             text.filter(|text| !text.is_empty()).map(|text| Wait {
@@ -181,9 +192,11 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         })
         .collect();
     let wait_timeout = wait_for::validate_timeout(params.wait_timeout)?;
-    // Read before acting: the last Snapshot's text is what "changed" is
-    // measured against.
-    let before = state::current_state();
+    // Read before acting: measure changes against the retained Snapshot of
+    // each window being acted on.
+    let before = (text_poll_budget.is_some() || !waits.is_empty())
+        .then(state::combined_state)
+        .flatten();
 
     // Resolved up front, so a stale id stops the whole batch before it starts.
     let elements = ids
@@ -196,6 +209,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut watches: Vec<OpenedWindows> = Vec::new();
     let mut titles_before = Vec::new();
     let mut stopped = None;
+    let mut failed = None;
     for element in &elements {
         if stopped.is_some() {
             steps.push(Step::not_sent(element));
@@ -210,8 +224,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             None => {
                 let process = window::process_id(owner);
                 owners.push((owner, process));
-                let windows = window::titled_windows_of(process);
-                titles_before.extend(windows.into_iter().map(|window| window.title));
+                if !waits.is_empty() {
+                    let windows = window::titled_windows_of(process);
+                    titles_before.extend(windows.into_iter().map(|window| window.title));
+                }
                 watches.push(OpenedWindows::since_now(owner));
             }
         }
@@ -221,8 +237,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                 steps.push(step);
             }
             Err(error) => {
+                let sent = Delivery::of_error(&error);
+                failed = Some(sent);
                 steps.push(Step {
-                    sent: Delivery::of_error(&error),
+                    sent,
                     ..Step::not_sent(element)
                 });
                 stopped = Some(if messages.is_empty() {
@@ -239,13 +257,14 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         messages,
         steps,
         stopped,
+        failed,
         owners,
         watches,
         before,
         titles_before,
         waits,
         wait_timeout,
-        report_text,
+        text_poll_budget,
         _observation: Observation::begin(processes),
     })
 }
@@ -293,12 +312,12 @@ impl Acted {
             }
         }
 
-        if self.report_text {
+        if let Some(budget) = self.text_poll_budget {
             let settled = !self.waits.is_empty() || self.steps.iter().all(|step| step.confirmed);
             let patience = if settled {
-                VERIFIED_TEXT_TIMEOUT
+                budget.min(DEFAULT_TEXT_TIMEOUT)
             } else {
-                TEXT_CHANGE_TIMEOUT
+                budget
             };
             for (window, _) in &self.owners {
                 let read = read.take_if(|_| *window == owner);
@@ -367,7 +386,9 @@ impl Acted {
 
     fn finish(self, outcome: &str, opened: &[String]) -> Outcome {
         let message = self.messages.join("\n");
+        let disposition = disposition(&self.steps, self.failed);
         Outcome {
+            disposition,
             ok: outcome == "completed",
             data: json!({
                 "outcome": outcome,
@@ -378,6 +399,26 @@ impl Acted {
             }),
             message,
         }
+    }
+}
+
+/// What became of a batch, from what became of each element and of the action
+/// that stopped it, if one did.
+fn disposition(steps: &[Step], failed: Option<Delivery>) -> Disposition {
+    let sent: Vec<&Step> = steps
+        .iter()
+        .filter(|step| step.sent == Delivery::Yes)
+        .collect();
+    if steps.iter().any(|step| step.sent == Delivery::Unknown) {
+        Disposition::DeliveryUncertain
+    } else if sent.is_empty() {
+        Disposition::NotDelivered
+    } else if failed == Some(Delivery::No) {
+        Disposition::PartiallyDelivered
+    } else if failed.is_none() && sent.iter().all(|step| step.confirmed) {
+        Disposition::DeliveredVerified
+    } else {
+        Disposition::DeliveredUnverified
     }
 }
 
@@ -417,13 +458,10 @@ fn window_text<'a>(
     text
 }
 
-/// How long to keep re-reading a window for its text to change after the
-/// action. Providers update asynchronously, so the first read can come too
-/// early; most settle within a frame or two.
+/// The longer observation window, when deliberately requested by the caller.
 const TEXT_CHANGE_TIMEOUT: Duration = Duration::from_millis(400);
-/// The same when the action's own result is already known, so there may well be
-/// no text to wait for.
-const VERIFIED_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
+/// The default observation window, also used after explicit confirmation.
+const DEFAULT_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEXT_CHANGE_INTERVAL: Duration = Duration::from_millis(60);
 /// Most changed lines to report; a window that redrew wholesale needs a
 /// Snapshot, not a list.
@@ -433,10 +471,11 @@ const MAX_REPORTED_TEXT: usize = 15;
 /// its text, because it was disabled. Its name is nothing new.
 fn was_usable(before: &state::DesktopState, node: &ElementNode) -> bool {
     node.control_type != "text"
-        && before
-            .interactive_nodes
-            .iter()
-            .any(|known| known.control_type == node.control_type && known.name == node.name)
+        && before.interactive_nodes.iter().any(|known| {
+            known.owner_handle == node.owner_handle
+                && known.control_type == node.control_type
+                && known.name == node.name
+        })
 }
 
 /// Describes the text `owner` shows now that it did not show `before`. `read` is a
@@ -453,6 +492,7 @@ fn text_change_report(
         .unwrap_or_default();
     let blocked = || !window::is_enabled(owner);
     const BLOCKED: &str = "The window is waiting for a dialog to be answered.";
+    let mut first = true;
     let new_text = loop {
         if !window::exists(owner) {
             return "The window closed.".to_string();
@@ -460,6 +500,10 @@ fn text_change_report(
         if blocked() {
             return BLOCKED.to_string();
         }
+        if !first && Instant::now() >= deadline {
+            break Vec::new();
+        }
+        first = false;
         let capture = read
             .take()
             .map_or_else(|| snapshot::capture_window_for_polling(owner), Ok);
@@ -486,12 +530,13 @@ fn text_change_report(
             .into_iter()
             .filter(|text| !seen.contains(text))
             .collect();
-        if !new_text.is_empty() || Instant::now() >= deadline {
+        if !new_text.is_empty() {
             break new_text;
         }
-        std::thread::sleep(
-            TEXT_CHANGE_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-        );
+        if deadline.saturating_duration_since(Instant::now()) <= TEXT_CHANGE_INTERVAL {
+            break new_text;
+        }
+        std::thread::sleep(TEXT_CHANGE_INTERVAL);
     };
     if new_text.is_empty() {
         return "Window text: no change since the last Snapshot.".to_string();
@@ -627,5 +672,25 @@ mod tests {
             validate_fallback(&node, (21, 21, 100, 100)).unwrap_err(),
             "Element center is outside the current owner window"
         );
+    }
+
+    #[test]
+    fn an_enabled_control_in_another_window_does_not_hide_new_text() {
+        let known = ElementNode {
+            owner_handle: 1,
+            control_type: "button".into(),
+            name: "Done".into(),
+            ..Default::default()
+        };
+        let shown = ElementNode {
+            owner_handle: 2,
+            ..known.clone()
+        };
+        let before = state::DesktopState {
+            interactive_nodes: vec![known.clone()],
+            ..Default::default()
+        };
+        assert!(was_usable(&before, &known));
+        assert!(!was_usable(&before, &shown));
     }
 }

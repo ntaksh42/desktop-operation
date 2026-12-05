@@ -184,7 +184,9 @@ fn launch(name: Option<&str>) -> Outcome {
     if let (Some(guard), Some(pid)) = (&guard, pid) {
         guard.set_pid(pid);
     }
-    match window::wait_for_window(pid, &matched_name, Duration::from_secs(10), &existing) {
+    let window = window::wait_for_window(pid, &matched_name, Duration::from_secs(10), &existing);
+    crate::delivery::observed(window.is_some());
+    match window {
         Some(handle) => {
             let background = guard.map_or("", |guard| {
                 guard.set_window(handle);
@@ -231,8 +233,12 @@ fn resize(name: Option<&str>, loc: Option<(i32, i32)>, size: Option<(i32, i32)>)
         }
     }
 
+    crate::delivery::attempt();
     let (x, y, w, h) = window::resize_window(target.handle, loc, size)
         .map_err(|error| format!("Failed to resize {}: {error}", target.title))?;
+    crate::delivery::observed(
+        loc.is_none_or(|loc| loc == (x, y)) && size.is_none_or(|size| size == (w, h)),
+    );
     Ok((
         format!("{} resized to {w}x{h} at {x},{y}.", target.title),
         Some(target.handle),
@@ -250,6 +256,7 @@ fn switch(name: Option<&str>) -> Outcome {
     };
 
     let was_minimized = window::is_minimized(target.handle);
+    crate::delivery::attempt();
     window::switch_to(target.handle);
     let deadline = std::time::Instant::now() + Duration::from_millis(300);
     while window::foreground_window().is_none_or(|window| {
@@ -263,6 +270,7 @@ fn switch(name: Option<&str>) -> Outcome {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    crate::delivery::observed(true);
     let message = if was_minimized {
         format!(
             "Restored {} from minimized and switched to it.",
@@ -306,6 +314,8 @@ fn launch_executable(
             .map_err(|error| error.to_string())
     }
     .map_err(|error| format!("Failed to launch executable: {error}"))?;
+    // A process that failed to start was never there to receive anything.
+    crate::delivery::attempt();
     if let Some(guard) = guard {
         guard.set_pid(pid);
     }

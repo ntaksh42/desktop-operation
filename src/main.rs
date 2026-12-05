@@ -5,7 +5,7 @@ use windows::Win32::UI::HiDpi::{
 };
 
 use desktop_operation::server::DesktopOperationServer;
-use desktop_operation::{apps, background, tool_policy};
+use desktop_operation::{apps, background, powershell, tool_policy};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -16,8 +16,11 @@ async fn main() -> Result<()> {
     // The person at this desktop keeps the mouse, keyboard and focus unless a
     // call passes headed=true.
     background::set_default(true);
+    // The Start Menu lookup also parks a PowerShell process for the next call.
     if !tool_policy::tool_is_disabled("App") {
         apps::prefetch_start_apps();
+    } else if !tool_policy::tool_is_disabled("PowerShell") {
+        powershell::prefetch_shell();
     }
     let service = DesktopOperationServer.serve(stdio()).await?;
     service.waiting().await?;

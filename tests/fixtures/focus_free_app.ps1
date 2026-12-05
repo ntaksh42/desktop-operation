@@ -29,7 +29,7 @@ public class FocusFreeForm : Form {
         Press("Ask", delegate { Ask(); });
         Press("Ask later", delegate { After(400, Ask); });
         Press("Slow", delegate { After(700, delegate { status.Text = "slow done"; }); });
-        Button late = Press("Late", delegate { status.Text = "late pressed"; });
+        Button late = Press("Late target", delegate { status.Text = "late pressed"; });
         late.Enabled = false;
         Press("Enable late", delegate { After(400, delegate { late.Enabled = true; }); });
         Press("Rebuild", delegate { Rebuild(); status.Text = "rebuilt"; });
