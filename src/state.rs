@@ -114,6 +114,11 @@ impl DesktopState {
 const KEPT_SNAPSHOTS: usize = 16;
 
 static STATE: OnceLock<Mutex<Vec<DesktopState>>> = OnceLock::new();
+/// Snapshots replaced by a later one of the same windows, newest last. Their
+/// ids still name an element, which is looked up again in the Snapshot that
+/// replaced them: a caller narrowing one window with several `find` or `role`
+/// Snapshots keeps the ids each of them printed.
+static SUPERSEDED: OnceLock<Mutex<Vec<DesktopState>>> = OnceLock::new();
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 pub fn next_generation() -> u32 {
@@ -131,18 +136,31 @@ fn state_lock() -> MutexGuard<'static, Vec<DesktopState>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+fn superseded_lock() -> MutexGuard<'static, Vec<DesktopState>> {
+    SUPERSEDED
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Publishes a Snapshot (called by Snapshot after a capture). It replaces the
 /// kept Snapshots that read any of its windows; the others stay usable.
 pub fn set_state(state: DesktopState) {
     let mut kept = state_lock();
-    kept.retain(|old| {
-        old.generation != state.generation
-            && !old
-                .windows
-                .iter()
-                .any(|window| state.windows.contains(window))
-    });
+    let (replaced, still): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut *kept).into_iter().partition(|old| {
+            old.generation == state.generation
+                || old
+                    .windows
+                    .iter()
+                    .any(|window| state.windows.contains(window))
+        });
+    *kept = still;
     kept.push(state);
+    let mut superseded = superseded_lock();
+    superseded.extend(replaced);
+    let excess = superseded.len().saturating_sub(KEPT_SNAPSHOTS);
+    superseded.drain(..excess);
     let excess = kept.len().saturating_sub(KEPT_SNAPSHOTS);
     kept.drain(..excess);
 }
@@ -151,6 +169,7 @@ pub fn set_state(state: DesktopState) {
 #[allow(dead_code)] // symmetry with set_state; no production caller yet
 pub fn clear_state() {
     state_lock().clear();
+    superseded_lock().clear();
 }
 
 /// The desktop state published by the most recent Snapshot, if any.
@@ -202,20 +221,61 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
     if kept.is_empty() {
         return Err(EMPTY_STATE_ERROR.to_string());
     }
-    let state = kept
+    let stale = || {
+        format!(
+            "Element id {id} is stale: its Snapshot is no longer retained.              Call Snapshot for that window and use a new id."
+        )
+    };
+    let Some(state) = kept
         .iter()
         .find(|state| id >> 32 == state.generation as u64)
-        .ok_or_else(|| {
-            format!(
-                "Element id {id} is stale: its Snapshot is no longer retained. \
-                 Call Snapshot for that window and use a new id."
-            )
-        })?;
+    else {
+        let superseded = superseded_lock();
+        let old = superseded
+            .iter()
+            .find(|state| id >> 32 == state.generation as u64)
+            .and_then(|state| state.nodes().find(|node| node.element_id == id))
+            .ok_or_else(stale)?;
+        return kept
+            .iter()
+            .rev()
+            .find_map(|state| same_element(state, old))
+            .cloned()
+            .ok_or_else(stale);
+    };
     state
         .nodes()
         .find(|node| node.element_id == id)
         .cloned()
         .ok_or_else(|| format!("Element id {id} was not found"))
+}
+
+/// The element of `state` that `old`, from a Snapshot it replaced, was: the
+/// one with its runtime id, or else the only one of its window with its type,
+/// automation id and name, when `old` was the only one too.
+fn same_element<'a>(state: &'a DesktopState, old: &ElementNode) -> Option<&'a ElementNode> {
+    let in_window = || {
+        state
+            .nodes()
+            .filter(|node| node.owner_handle == old.owner_handle)
+    };
+    if !old.runtime_id.is_empty()
+        && let Some(node) = in_window().find(|node| node.runtime_id == old.runtime_id)
+    {
+        return Some(node);
+    }
+    if !old.unique {
+        return None;
+    }
+    let mut alike = in_window().filter(|node| {
+        node.control_type == old.control_type
+            && node.automation_id == old.automation_id
+            && node.name == old.name
+    });
+    match (alike.next(), alike.next()) {
+        (Some(node), None) if node.unique => Some(node),
+        _ => None,
+    }
 }
 
 /// Resolves a single UI element `label` to screen coordinates.
@@ -350,31 +410,82 @@ mod tests {
         );
     }
 
+    /// Publishes a Snapshot of `windows` holding `nodes`, numbered in order,
+    /// and returns their ids.
+    fn publish(windows: Vec<isize>, nodes: Vec<ElementNode>) -> Vec<u64> {
+        let generation = next_generation();
+        let nodes: Vec<ElementNode> = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut node)| {
+                node.element_id = element_id(generation, index);
+                node
+            })
+            .collect();
+        let ids = nodes.iter().map(|node| node.element_id).collect();
+        set_state(DesktopState {
+            generation,
+            windows,
+            interactive_nodes: nodes,
+            ..Default::default()
+        });
+        ids
+    }
+
+    fn control(owner: isize, name: &str, runtime_id: Vec<i32>, x: i32) -> ElementNode {
+        ElementNode {
+            owner_handle: owner,
+            name: name.to_string(),
+            control_type: "button".to_string(),
+            runtime_id,
+            unique: true,
+            ..node(x, x)
+        }
+    }
+
     #[test]
-    fn a_new_snapshot_of_a_window_invalidates_its_old_element_ids() {
+    fn a_new_snapshot_of_a_window_finds_the_elements_of_its_old_ids() {
         let _g = TEST_GUARD.lock().unwrap();
         clear_state();
-        let first_generation = next_generation();
-        let mut first = node(10, 20);
-        first.element_id = element_id(first_generation, 0);
-        set_state(DesktopState {
-            generation: first_generation,
-            windows: vec![1],
-            interactive_nodes: vec![first.clone()],
-            ..Default::default()
-        });
-        assert_eq!(resolve_element(first.element_id).unwrap().center, (10, 20));
-
-        set_state(DesktopState {
-            generation: next_generation(),
-            windows: vec![1, 2],
-            ..Default::default()
-        });
-        let error = resolve_element(first.element_id).unwrap_err();
+        let old = publish(
+            vec![1],
+            vec![
+                control(1, "Save", vec![42, 1], 10),
+                control(1, "Open", Vec::new(), 30),
+                control(1, "Gone", vec![42, 3], 50),
+            ],
+        );
+        // Taken again, the window has moved and lost one control.
+        let new = publish(
+            vec![1],
+            vec![
+                control(1, "Open", Vec::new(), 31),
+                control(1, "Save", vec![42, 1], 11),
+            ],
+        );
+        let save = resolve_element(old[0]).unwrap();
+        assert_eq!((save.element_id, save.center), (new[1], (11, 11)));
+        let open = resolve_element(old[1]).unwrap();
+        assert_eq!((open.element_id, open.center), (new[0], (31, 31)));
+        let error = resolve_element(old[2]).unwrap_err();
         assert!(
-            error.starts_with(&format!("Element id {} is stale", first.element_id)),
+            error.starts_with(&format!("Element id {} is stale", old[2])),
             "{error}"
         );
+        // What a bare position and a coordinate refer to is the newest only.
+        assert_eq!(combined_state().unwrap().interactive_nodes.len(), 2);
+        clear_state();
+    }
+
+    #[test]
+    fn an_old_id_of_a_control_that_is_not_unique_stays_stale() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        let mut twin = control(1, "Item", Vec::new(), 10);
+        twin.unique = false;
+        let old = publish(vec![1], vec![twin.clone(), twin.clone()]);
+        publish(vec![1], vec![twin.clone(), twin]);
+        assert!(resolve_element(old[0]).unwrap_err().contains("is stale"));
         clear_state();
     }
 
