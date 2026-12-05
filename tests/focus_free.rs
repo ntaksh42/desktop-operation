@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use desktop_operation::params::{BoolOrString, ListOrString};
 use desktop_operation::semantic::ElementAction;
 use desktop_operation::state::{self, ElementNode};
@@ -460,6 +461,52 @@ fn printed_id(text: &str, kind: &str, name: &str) -> u64 {
 fn snapshot_over_mcp(server: &mut McpServer, id: u64, app: &App) -> String {
     let response = server.call_tool(id, "Snapshot", json!({"window": app.title}));
     result_text(&response)
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn vision_with_a_window_returns_its_image_and_actionable_ids() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Vision");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let snapshot = server.call_tool(
+        2,
+        "Snapshot",
+        json!({"window": app.title, "find": "Press", "role": "button", "use_vision": true}),
+    );
+    let report = result_text(&snapshot);
+    assert!(
+        report.contains("Screenshot Window: Focus Free Vision"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Screenshot Coordinate Transform:"),
+        "{report}"
+    );
+    let press = printed_id(&report, "button", "Press");
+
+    let screenshot = server.call_tool(3, "Screenshot", json!({"window": app.title}));
+    let dimensions = |reply: &Value| {
+        let png = reply["result"]["content"]
+            .as_array()
+            .and_then(|blocks| blocks.iter().find(|block| block["type"] == "image"))
+            .and_then(|block| block["data"].as_str())
+            .expect("an image in the response");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .expect("valid Base64");
+        let image = image::load_from_memory(&bytes).expect("a decodable PNG");
+        (image.width(), image.height())
+    };
+    assert_eq!(dimensions(&snapshot), dimensions(&screenshot));
+
+    let result = server.call_tool(
+        4,
+        "InvokeElement",
+        json!({"element_id": press, "wait_for": "pressed 1"}),
+    );
+    assert_eq!(steps(&result), [(json!("yes"), json!(true))]);
 }
 
 fn steps(response: &Value) -> Vec<(Value, Value)> {

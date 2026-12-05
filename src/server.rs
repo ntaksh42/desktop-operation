@@ -393,7 +393,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Snapshot",
-        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids and supported actions for InvokeElement. use_vision=true adds an annotated screenshot. To keep the response small, start with summary=true, then narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for a single window and 8000 for scope=all, which has every window to walk.",
+        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids for InvokeElement. use_vision=true adds an annotated screenshot of the named window when window is set and display is omitted. To keep the response small, use summary=true for counts or narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for one window and 8000 for scope=all.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn snapshot(

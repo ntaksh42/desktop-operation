@@ -104,7 +104,7 @@ truncated 表示を含める。遅い provider の呼び出しは期限を超過
 
 | param | type | default |
 |---|---|---|
-| use_vision | bool | false |
+| use_vision | bool | false（`window` を指定し `display` を省くと、対象ウィンドウだけを撮影） |
 | use_dom | bool | false（use_ui_tree=true 必須） |
 | use_annotation | bool | true |
 | use_ui_tree | bool | true |
@@ -166,12 +166,12 @@ loc/label どちらか必須。応答 `"{Hover|Single|Double} {button} clicked a
 | wait_for / wait_for_gone | string? | null（実行後、アプリにこの文字列が現れる／消えるまで待つ） |
 | wait_timeout | float | 10.0（両方の待機を合わせた上限。0<t≤120） |
 | fallback_to_click | bool | false（`headed=true` が必要） |
-| report_text | bool | true |
+| report_text | bool? | null（短時間だけ確認。`true` は最長 0.4 秒、`false` は確認を省略） |
 
 - 要素は所有ウィンドウ内で RuntimeId により再解決する。RuntimeId で見つからない場合は、ControlType・AutomationId・Name の組が取得時も現在もウィンドウ内に 1 つだけのときに限り、それを同じ要素とみなす。
 - 所有ウィンドウの HWND が取得時と別のプロセス（PID または開始時刻が違う）のものになっていれば拒否する。
 - `auto` は Invoke、SelectionItem.Select、Toggle、ExpandCollapse の順で、利用できる UIA パターンを実行する。`check` / `uncheck` / `expand` / `collapse` は、すでにその状態なら何も送らない。
-- `report_text` は、最後の Snapshot 以降に要素のウィンドウへ新たに現れたテキスト（要素名と ValuePattern の値。値は 200 文字まで）を、最大 0.4 秒ポーリングして最大 15 件報告する。`wait_for` / `wait_for_gone` が成立したときの走査が対象のウィンドウを最後まで読めていれば、その結果を使う。要素 id は無効化しない。
+- 最後の Snapshot から新たに表示された要素名と入力値を最大 15 件報告する。入力値は 200 文字まで。`wait_for` や `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていれば、その結果を再利用する。操作前の要素 id は引き続き使える。
 - 座標クリックは明示指定時だけ許可し、保存された中心が現在の所有ウィンドウと要素 bounds 内にあることを検証する。
 
 応答は表示文に加えて `structuredContent` で返す。
@@ -247,7 +247,7 @@ param: duration: int 秒。sleep。応答 `"Waited for {duration} seconds."`
 | text | string? | 条件による必須 |
 | window_name | string? | active_window では待つタイトル。他の条件では調べるウィンドウ（前面でなくてよい。省略時はフォアグラウンド） |
 | timeout | float | 10.0（0<t≤120） |
-| interval | float | 0.25（0<i≤5） |
+| interval | float | 0.1（0<i≤5） |
 | use_dom | bool | false |
 
 内部で Snapshot 相当（vision なし）をポーリング。マッチは casefold 部分文字列。focused_element は has_focused メタデータ必須。

@@ -13,7 +13,8 @@ The user keeps working while you do. Every tool acts on windows in the backgroun
 
 1. **Observe** the screen:
    - `Screenshot` — fast path: image + cursor position + window summaries. No element ids. Use for visual context and verification. By default it captures the screen as seen; pass `window` (fuzzy title match) to capture just that window even while other windows cover it.
-   - `Snapshot` — heavier path: UI accessibility tree with element ids and supported semantic actions. Use when you need to interact with controls. Scans only the foreground app by default; pass `window` (fuzzy title match) to target one app, or `scope="all"` for whole-desktop discovery. `use_vision=true` adds an annotated screenshot.
+   - `Snapshot` — UI accessibility tree with element ids and supported semantic actions. Use when you need to interact with controls. Scans only the foreground app by default. Pass `window` (fuzzy title match) to target one app, or `scope="all"` for whole-desktop discovery. `use_vision=true` adds an annotated screenshot of the named window when `display` is omitted.
+     - **Keep the response small.** For a known control, pass `find` (part of its name or automation id), `role` (control type), or both, as in `Snapshot(find="Save", role="button")`. Use the ID on the matching control to act on it. Use `summary=true` to see counts by window and control type, or combine it with `scope="all"` when you need counts across the desktop. These options filter or summarize the report after the UIA scan. Request the full tree when you need to see how controls are arranged.
 2. **Act** on elements, preferring semantics over coordinates:
    - `InvokeElement` with an `element_id` from the **most recent** Snapshot — activates the control via UIA patterns (Invoke/Select/Toggle/Expand) without screen coordinates. Most reliable. `action=check`, `uncheck`, `expand` and `collapse` leave a control alone that is already so.
    - `Type` / `Click` / `Scroll` with that same id as `label`, or with raw `loc=[x, y]`.
@@ -65,8 +66,8 @@ InvokeElement(element_ids=[id_8, id_multiply, id_9, id_equals])
                                     # response ends with the changed text, e.g. "72"
 ```
 
-Every tool call is a full model round trip, which costs far more than the tool itself. Batch actions (`element_ids`, `MultiEdit`, `MultiSelect`), ask `App` for its `snapshot`, and read the result from `InvokeElement`'s text report instead of taking another Snapshot or Screenshot just to confirm.
-When changed text is not needed, set `InvokeElement(report_text=false)` to skip its up-to-400ms text polling.
+Every tool call is a full model round trip, which costs far more than the tool itself. Batch actions (`element_ids`, `MultiEdit`, `MultiSelect`), ask `App` for its `snapshot`, and read the result from `InvokeElement`'s text report instead of taking another Snapshot or Screenshot just to confirm. When you need to observe again, narrow the report to the controls you need. Use `use_vision=true` or `Screenshot` when you need visual details.
+`InvokeElement` briefly checks for new text by default. Use `wait_for` for a known delayed result, `report_text=true` for longer observation of an unknown result, or `report_text=false` to skip reading new text.
 
 Waiting for one application does not hold up calls to another, so with a slow one, go on elsewhere in the meantime. Calls to the same application are taken in order.
 

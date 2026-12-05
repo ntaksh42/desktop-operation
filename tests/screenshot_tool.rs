@@ -278,6 +278,19 @@ fn a_minimized_window_is_refused() {
     .err()
     .expect("a minimized window should not be captured");
     assert!(error.contains("minimized"), "unexpected error: {error}");
+
+    let snapshot = desktop_operation::tools::snapshot::capture(
+        &desktop_operation::tools::snapshot::SnapshotParams {
+            window: Some("Window Capture Minimized".to_string()),
+            use_vision: Some(BoolOrString::Bool(true)),
+            ..Default::default()
+        },
+    )
+    .expect("the image failure should leave the Snapshot report available");
+    assert!(snapshot.text.contains("UI Tree:"));
+    assert!(snapshot.text.contains("Screenshot Warning:"));
+    assert!(snapshot.text.contains("minimized"));
+    assert!(snapshot.png_bytes.is_none());
 }
 
 #[test]

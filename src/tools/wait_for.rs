@@ -14,7 +14,7 @@ const MAX_TIMEOUT: f64 = 120.0;
 const DEFAULT_TIMEOUT: f64 = 10.0;
 const MIN_INTERVAL: f64 = 0.0;
 const MAX_INTERVAL: f64 = 5.0;
-const DEFAULT_INTERVAL: f64 = 0.25;
+const DEFAULT_INTERVAL: f64 = 0.1;
 
 /// Parameters for the `WaitFor` tool (docs/SPEC.md §14).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -34,7 +34,7 @@ pub struct WaitForParams {
     #[schemars(description = "Maximum seconds to wait (0 < timeout <= 120). Defaults to 10.")]
     pub timeout: Option<f64>,
     #[schemars(
-        description = "Seconds between polling attempts (0 < interval <= 5). Defaults to 0.25."
+        description = "Seconds between polling attempts (0 < interval <= 5). Defaults to 0.1."
     )]
     pub interval: Option<f64>,
     #[schemars(description = "Use browser DOM content while polling text and element conditions.")]
@@ -156,7 +156,7 @@ pub(crate) fn application_text(
                 format!("{text:?} did not appear within {elapsed:.1}s.")
             });
         }
-        std::thread::sleep(Duration::from_millis(100).min(remaining));
+        std::thread::sleep(Duration::from_millis(50).min(remaining));
     }
 }
 

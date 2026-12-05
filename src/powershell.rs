@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -12,16 +13,17 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleCP};
-use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, WaitForSingleObject,
+};
 use windows::Win32::System::WindowsProgramming::{GetComputerNameW, GetUserNameW};
 use windows::core::PWSTR;
 use windows_registry::{CURRENT_USER, LOCAL_MACHINE, Type};
 
 /// Grace period after `CTRL_BREAK_EVENT` before force-killing the process tree.
 const GRACE_PERIOD: Duration = Duration::from_secs(2);
-/// Poll interval while waiting for process exit / pipe drain.
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 const FALLBACK_PATHEXT: &str =
@@ -33,7 +35,7 @@ const FALLBACK_PATHEXT: &str =
 /// Starting `pwsh` is ~500ms of every call — .NET start-up and engine
 /// initialization — against a few milliseconds for a typical command. Each
 /// call still runs in its own fresh process, exactly as before; the process was
-/// just started while the previous call's caller was busy with something else.
+/// just started while the caller was busy with something else.
 struct WarmShell {
     shell: String,
     env: HashMap<String, String>,
@@ -59,21 +61,18 @@ fn take_warm_shell(shell: &str, env: &HashMap<String, String>) -> Option<Child> 
     None
 }
 
-/// Starts the shell for the next call in the background.
+/// Starts the first shell in parallel with server initialization.
+pub fn prefetch_shell() {
+    thread::spawn(|| park_warm_shell(pick_shell(), command_env()));
+}
+
 fn park_warm_shell(shell: String, env: HashMap<String, String>) {
-    thread::spawn(move || {
-        let Ok(child) = spawn_shell(&shell, &env) else {
-            return;
-        };
-        let previous = WARM_SHELL
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(WarmShell { shell, env, child });
-        if let Some(mut previous) = previous {
-            let _ = previous.child.kill();
-            let _ = previous.child.wait();
-        }
-    });
+    let mut warm = WARM_SHELL.lock().unwrap_or_else(PoisonError::into_inner);
+    if warm.is_none()
+        && let Ok(child) = spawn_shell(&shell, &env)
+    {
+        *warm = Some(WarmShell { shell, env, child });
+    }
 }
 
 /// Starts `shell` running the bootstrap, which reads the command from stdin.
@@ -128,14 +127,12 @@ pub fn execute_command(
         .map(str::to_string)
         .unwrap_or_else(pick_shell);
 
-    let mut env = prepare_env();
-    env.insert("NO_COLOR".to_string(), "1".to_string());
-
+    let env = command_env();
     let child = match take_warm_shell(&shell, &env) {
         Some(child) => Ok(child),
         None => spawn_shell(&shell, &env),
     };
-    park_warm_shell(shell, env);
+    thread::spawn(move || park_warm_shell(shell, env));
     let mut child = match child {
         Ok(child) => child,
         Err(e) => return (format!("Command execution failed: {e}"), 1),
@@ -214,7 +211,7 @@ struct PendingResult {
 }
 
 impl PendingResult {
-    /// Polls until the exit status and both pipes are available, or `deadline` passes.
+    /// Waits for process exit and both pipes, using the same deadline for all three.
     fn wait_until(
         &mut self,
         child: &mut Child,
@@ -222,30 +219,25 @@ impl PendingResult {
         stderr_rx: &Receiver<Vec<u8>>,
         deadline: Instant,
     ) -> bool {
-        loop {
-            if self.status.is_none()
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                self.status = Some(status);
-            }
-            if self.stdout.is_none()
-                && let Ok(bytes) = stdout_rx.try_recv()
-            {
-                self.stdout = Some(bytes);
-            }
-            if self.stderr.is_none()
-                && let Ok(bytes) = stderr_rx.try_recv()
-            {
-                self.stderr = Some(bytes);
-            }
-            if self.status.is_some() && self.stdout.is_some() && self.stderr.is_some() {
-                return true;
-            }
-            if Instant::now() >= deadline {
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        if self.status.is_none() {
+            let millis = remaining().as_nanos().div_ceil(1_000_000) as u32;
+            // Child keeps the process handle open for the duration of the wait.
+            let ready = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), millis) };
+            if ready != WAIT_OBJECT_0 {
                 return false;
             }
-            thread::sleep(POLL_INTERVAL);
+            self.status = child.try_wait().ok().flatten();
         }
+        // Both readers have been draining in parallel since the command started.
+        // A descendant may still hold a pipe open after its parent exits.
+        if self.stdout.is_none() {
+            self.stdout = stdout_rx.recv_timeout(remaining()).ok();
+        }
+        if self.stderr.is_none() {
+            self.stderr = stderr_rx.recv_timeout(remaining()).ok();
+        }
+        self.status.is_some() && self.stdout.is_some() && self.stderr.is_some()
     }
 }
 
@@ -363,6 +355,12 @@ pub(crate) fn which(name: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+fn command_env() -> HashMap<String, String> {
+    let mut env = prepare_env();
+    env.insert("NO_COLOR".to_string(), "1".to_string());
+    env
 }
 
 /// Prepares a complete environment block for the PowerShell subprocess,
@@ -540,6 +538,28 @@ mod tests {
         assert_eq!(input.position(), 20000);
         assert_eq!(&output[..32], &[b'x'; 32]);
         assert!(output.ends_with(b"[output truncated]\n"));
+    }
+
+    #[test]
+    fn a_late_pipe_does_not_lose_the_other_results() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 7"])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        stdout_tx.send(b"stdout".to_vec()).unwrap();
+
+        let mut pending = PendingResult::default();
+        assert!(!pending.wait_until(&mut child, &stdout_rx, &stderr_rx, Instant::now()));
+
+        stderr_tx.send(b"stderr".to_vec()).unwrap();
+        assert!(pending.wait_until(&mut child, &stdout_rx, &stderr_rx, Instant::now()));
+        assert_eq!(pending.status.and_then(|status| status.code()), Some(7));
+        assert_eq!(pending.stdout.unwrap(), b"stdout");
+        assert_eq!(pending.stderr.unwrap(), b"stderr");
     }
 
     #[test]

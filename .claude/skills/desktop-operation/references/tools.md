@@ -74,7 +74,7 @@ UI accessibility tree with element ids and semantic actions.
 | scope | "foreground" \| "all" | foreground | `all` = whole-desktop discovery |
 | window | string? | null | fuzzy title match for one app; incompatible with scope=all |
 | timeout_ms | int | 2000 | 100-30000; soft scan budget; slow provider calls may overrun it; partial trees are marked truncated |
-| use_vision | bool | false | adds annotated screenshot |
+| use_vision | bool | false | adds an annotated screenshot of the named window if `window` is set and `display` is omitted |
 | use_dom | bool | false | browser DOM extraction (Chrome/Edge/Firefox); requires use_ui_tree=true |
 | use_ui_tree | bool | true | |
 | use_annotation | bool | true | number badges on the vision image |
@@ -113,9 +113,9 @@ Errors (not empty results) when the focused element does not support TextPattern
 | wait_for_gone | string? | null | then wait until it no longer does |
 | wait_timeout | float | 10.0 | seconds for both waits, up to 120 |
 | fallback_to_click | bool | false | allow validated coordinate click when no semantic action exists; needs `headed` |
-| report_text | bool | true | append the text (element names and input-field values) the element's window now shows that it did not show at the last Snapshot |
+| report_text | bool? | null | briefly check for new text by default. `true` allows up to 400 ms of polling without another confirmation. `false` skips the text report |
 
-Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, but only if it was the only one with those at the Snapshot and is now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Errors on stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches. With `report_text`, the response ends with `Window text now showing: "72", ...` (up to 15 entries, polled for up to 0.4 s) or `Window text: no change since the last Snapshot.` — enough to verify a result without another Snapshot. Element ids stay valid afterwards.
+Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report shows up to 15 new entries. Use `wait_for` or `wait_for_gone` when the action must produce a delayed result. Element ids stay valid afterwards.
 
 The result also comes as structured content:
 
@@ -219,7 +219,7 @@ Needs `headed`. `shortcut: string` — keys joined by `+`, e.g. `"ctrl+c"`, `"al
 | text | string? | | target for text/element conditions (casefold substring) |
 | window_name | string? | | the title for active_window; for the others, the window to look in, which need not be in front (default: the foreground window) |
 | timeout | float | 10.0 | 0 < timeout ≤ 120 |
-| interval | float | 0.25 | 0 < interval ≤ 5 |
+| interval | float | 0.1 | 0 < interval ≤ 5 |
 | use_dom | bool | false | |
 
 Polls without screenshots; returns as soon as the condition holds. Timeout returns an error result.

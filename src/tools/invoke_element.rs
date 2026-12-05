@@ -30,7 +30,8 @@ pub struct InvokeElementParams {
     /// Needs headed=true.
     pub fallback_to_click: Option<BoolOrString>,
     /// Report the text the element's window shows afterwards that it did not
-    /// show at the last Snapshot. Defaults to true.
+    /// show at the last Snapshot. By default, check briefly. Set true to poll
+    /// for up to 400 ms when there is no other confirmation, or false to skip.
     pub report_text: Option<BoolOrString>,
     /// After acting, wait until the application shows this text (substring,
     /// case-insensitive).
@@ -149,7 +150,7 @@ pub struct Acted {
     titles_before: Vec<String>,
     waits: Vec<Wait>,
     wait_timeout: Duration,
-    report_text: bool,
+    text_poll_budget: Option<Duration>,
     _observation: Observation,
 }
 
@@ -168,9 +169,14 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         return Err("Provide element_id or element_ids".to_string());
     }
     let fallback_to_click = opt_bool(&params.fallback_to_click, false)?;
-    let report_text = opt_bool(&params.report_text, true)?;
+    let text_poll_budget =
+        opt_bool(&params.report_text, true)?.then_some(if params.report_text.is_some() {
+            TEXT_CHANGE_TIMEOUT
+        } else {
+            DEFAULT_TEXT_TIMEOUT
+        });
     let action = params.action.unwrap_or_default();
-    let waits = [(params.wait_for, false), (params.wait_for_gone, true)]
+    let waits: Vec<_> = [(params.wait_for, false), (params.wait_for_gone, true)]
         .into_iter()
         .filter_map(|(text, gone)| {
             text.filter(|text| !text.is_empty()).map(|text| Wait {
@@ -183,7 +189,9 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let wait_timeout = wait_for::validate_timeout(params.wait_timeout)?;
     // Read before acting: the last Snapshot's text is what "changed" is
     // measured against.
-    let before = state::current_state();
+    let before = (text_poll_budget.is_some() || !waits.is_empty())
+        .then(state::current_state)
+        .flatten();
 
     // Resolved up front, so a stale id stops the whole batch before it starts.
     let elements = ids
@@ -210,8 +218,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             None => {
                 let process = window::process_id(owner);
                 owners.push((owner, process));
-                let windows = window::titled_windows_of(process);
-                titles_before.extend(windows.into_iter().map(|window| window.title));
+                if !waits.is_empty() {
+                    let windows = window::titled_windows_of(process);
+                    titles_before.extend(windows.into_iter().map(|window| window.title));
+                }
                 watches.push(OpenedWindows::since_now(owner));
             }
         }
@@ -245,7 +255,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         titles_before,
         waits,
         wait_timeout,
-        report_text,
+        text_poll_budget,
         _observation: Observation::begin(processes),
     })
 }
@@ -293,12 +303,12 @@ impl Acted {
             }
         }
 
-        if self.report_text {
+        if let Some(budget) = self.text_poll_budget {
             let settled = !self.waits.is_empty() || self.steps.iter().all(|step| step.confirmed);
             let patience = if settled {
-                VERIFIED_TEXT_TIMEOUT
+                budget.min(DEFAULT_TEXT_TIMEOUT)
             } else {
-                TEXT_CHANGE_TIMEOUT
+                budget
             };
             for (window, _) in &self.owners {
                 let read = read.take_if(|_| *window == owner);
@@ -417,13 +427,10 @@ fn window_text<'a>(
     text
 }
 
-/// How long to keep re-reading a window for its text to change after the
-/// action. Providers update asynchronously, so the first read can come too
-/// early; most settle within a frame or two.
+/// The longer observation window, when deliberately requested by the caller.
 const TEXT_CHANGE_TIMEOUT: Duration = Duration::from_millis(400);
-/// The same when the action's own result is already known, so there may well be
-/// no text to wait for.
-const VERIFIED_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
+/// The default observation window, also used after explicit confirmation.
+const DEFAULT_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEXT_CHANGE_INTERVAL: Duration = Duration::from_millis(60);
 /// Most changed lines to report; a window that redrew wholesale needs a
 /// Snapshot, not a list.
@@ -453,6 +460,7 @@ fn text_change_report(
         .unwrap_or_default();
     let blocked = || !window::is_enabled(owner);
     const BLOCKED: &str = "The window is waiting for a dialog to be answered.";
+    let mut first = true;
     let new_text = loop {
         if !window::exists(owner) {
             return "The window closed.".to_string();
@@ -460,6 +468,10 @@ fn text_change_report(
         if blocked() {
             return BLOCKED.to_string();
         }
+        if !first && Instant::now() >= deadline {
+            break Vec::new();
+        }
+        first = false;
         let capture = read
             .take()
             .map_or_else(|| snapshot::capture_window_for_polling(owner), Ok);
@@ -486,12 +498,13 @@ fn text_change_report(
             .into_iter()
             .filter(|text| !seen.contains(text))
             .collect();
-        if !new_text.is_empty() || Instant::now() >= deadline {
+        if !new_text.is_empty() {
             break new_text;
         }
-        std::thread::sleep(
-            TEXT_CHANGE_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-        );
+        if deadline.saturating_duration_since(Instant::now()) <= TEXT_CHANGE_INTERVAL {
+            break new_text;
+        }
+        std::thread::sleep(TEXT_CHANGE_INTERVAL);
     };
     if new_text.is_empty() {
         return "Window text: no change since the last Snapshot.".to_string();
