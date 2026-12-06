@@ -143,7 +143,7 @@ const CALL_POLL: Duration = Duration::from_millis(30);
 /// sign of being done.
 const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(50);
 
-fn poll_until(timeout: Duration, mut reached: impl FnMut() -> bool) -> bool {
+pub(crate) fn poll_until(timeout: Duration, mut reached: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if reached() {

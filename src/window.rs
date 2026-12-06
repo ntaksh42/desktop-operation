@@ -268,6 +268,13 @@ pub fn exists(handle: isize) -> bool {
     unsafe { IsWindow(Some(HWND(handle as *mut _))).as_bool() }
 }
 
+/// Whether the window is still there to see: open and not hidden. A closing
+/// window is often hidden before it is destroyed, and a menu's popup is
+/// hidden rather than destroyed.
+pub fn is_shown(handle: isize) -> bool {
+    exists(handle) && unsafe { IsWindowVisible(HWND(handle as *mut _)) }.as_bool()
+}
+
 /// The process owning `handle`, or 0 when the window is gone.
 pub fn process_id(handle: isize) -> u32 {
     let mut pid = 0;
