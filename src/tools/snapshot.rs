@@ -789,12 +789,20 @@ const STACKED_NODE_TOLERANCE: i32 = 12;
 /// reporting one control twice puts both copies on the identical pixel — which
 /// Files' address bar and filename field both do.
 ///
+/// A wrapper that offers no action of its own gives way to the control it
+/// holds when that one does: Calculator's function panels put each toggle
+/// button inside a list item of the same name, and only the button opens its
+/// flyout.
+///
 /// Candidates are grouped by name rather than compared against everything kept
 /// so far. The scan used to be quadratic, which a DOM capture makes expensive:
 /// `use_dom=true` feeds this every text node on the page.
 struct KeptNode {
     center: (i32, i32),
     control_type: String,
+    /// Where it is in the list.
+    index: usize,
+    acts: bool,
 }
 
 /// How far apart two nodes of the same type and name can sit and still be one
@@ -806,14 +814,16 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
     // nodes sharing its name instead of everything kept so far.
     let mut kept: std::collections::HashMap<String, Vec<KeptNode>> =
         std::collections::HashMap::new();
-    nodes.retain(|node| {
+    let mut keep = vec![true; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
         let name = node.name.trim();
         if name.is_empty() {
-            return true;
+            continue;
         }
         let (x, y) = node.center;
+        let acts = !node.supported_actions.is_empty();
         let entries = kept.entry(name.to_string()).or_default();
-        let duplicate = entries.iter().any(|kept| {
+        let duplicate = entries.iter_mut().find(|kept| {
             let tolerance = if kept.control_type == node.control_type {
                 EXACT_DUPLICATE_TOLERANCE
             } else {
@@ -821,15 +831,27 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
             };
             (kept.center.0 - x).abs() <= tolerance && (kept.center.1 - y).abs() <= tolerance
         });
-        if duplicate {
-            return false;
+        match duplicate {
+            Some(wrapper) if acts && !wrapper.acts => {
+                keep[wrapper.index] = false;
+                *wrapper = KeptNode {
+                    center: (x, y),
+                    control_type: node.control_type.clone(),
+                    index,
+                    acts,
+                };
+            }
+            Some(_) => keep[index] = false,
+            None => entries.push(KeptNode {
+                center: (x, y),
+                control_type: node.control_type.clone(),
+                index,
+                acts,
+            }),
         }
-        entries.push(KeptNode {
-            center: (x, y),
-            control_type: node.control_type.clone(),
-        });
-        true
-    });
+    }
+    let mut flags = keep.into_iter();
+    nodes.retain(|_| flags.next().unwrap_or(true));
 }
 
 /// The short report `find`, `role` and `summary` return instead of the desktop
@@ -2349,6 +2371,25 @@ window \"Calc\"
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].control_type, "listitem");
         assert_eq!(nodes[1].name, "Issues");
+    }
+
+    #[test]
+    fn a_wrapper_without_an_action_gives_way_to_the_control_it_holds() {
+        // Calculator: a list item "三角関数" holds the toggle button that opens
+        // the flyout, and only the button does anything.
+        let mut button = named_node("三角関数", "button", (157, 284));
+        button.supported_actions = vec![state::SupportedAction::Toggle];
+        let mut nodes = vec![
+            named_node("三角関数", "listitem", (154, 281)),
+            button,
+            named_node("関数", "listitem", (300, 281)),
+        ];
+        dedupe_stacked_nodes(&mut nodes);
+        let kept: Vec<_> = nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.control_type.as_str()))
+            .collect();
+        assert_eq!(kept, [("三角関数", "button"), ("関数", "listitem")]);
     }
 
     #[test]
