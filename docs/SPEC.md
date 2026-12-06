@@ -1,129 +1,172 @@
-# desktop-operation — ツール仕様書（Python 版 Windows-MCP から抽出）
+# desktop-operation 仕様書
 
-Rust 再実装の基準仕様。元実装: E:\Windows-MCP\src\windows_mcp\
+Windows デスクトップ自動化のための MCP サーバー `desktop-operation` の仕様を定義する。
 
-## 全体方針（Rust 版での適用）
+## 全体方針
 
-- MCP クライアント（特に Claude Desktop）は配列や bool を JSON 文字列で送ることがある。パラメータは `bool` / `Vec<i32>` に加え、JSON 文字列フォールバックを受け付けること（Python 版の `_as_bool` / `_as_loc` 相当）。
-- 期待されるエラー（ファイル未存在など）は整形済み文字列で返す。App と FileSystem では、この文字列にも isError を付ける。想定外の例外は MCP の isError として返す。
-- Rust 版では PostHog テレメトリは実装しない（自分用のため不要）。
-- マウス・キーボード・フォーカスは、呼び出しに `headed: bool=true` があるときだけ使う。対象は InvokeElement / Click / Type / Scroll / Move / Shortcut / MultiSelect / MultiEdit / App。省略時は UI Automation とウィンドウメッセージで背面のウィンドウを操作し、それでは実行できない呼び出しはエラーにする。操作から 3 秒間は `LockSetForegroundWindow` でアプリが前面に出るのを防ぎ（クリック、Alt、Windows キーで解除する）、それでも前面に出た場合は元のウィンドウを前面に戻す。`WINDOWS_MCP_BACKGROUND=1` とロック中のセッションでは `headed=true` も拒否し、`WINDOWS_MCP_BACKGROUND=0` では常に入力を使う。以下の各節にある座標クリックやキー入力の手順は、入力を使う場合のもの。
-- 操作系のツール（InvokeElement / Click / Type / Scroll / Move / Shortcut / MultiSelect / MultiEdit / App）は、送った入力がアプリに届いたかを disposition で返す。表示文の 1 行目に `disposition: <値> (retry: safe|unsafe)` を置き、`structuredContent` に `disposition` と `retry_safe` を入れる。表示文が JSON オブジェクトのとき（App の launch_executable）は、行を足さずにオブジェクトへ同じ 2 つのフィールドを足す。値は次の 5 つで、`retry_safe` が true になるのは `not_delivered` だけ。
-  - `not_delivered`: 何も送っていない。同じ呼び出しをやり直してよい。
-  - `delivered_verified`: 送り、結果を読み返して求めた状態を確かめた（UIA で読み返した値や状態、開いたウィンドウ、前面に出たウィンドウ、指定どおりのウィンドウ位置と大きさ）。
-  - `delivered_unverified`: 送ったが、結果を読み返していないか、読み返した結果が求めたものと違う。マウスとキーボードの入力は常にこれになる。
-  - `partially_delivered`: 複数の操作のうち、前のものを送った後で次の操作が送る前に失敗した。
-  - `delivery_uncertain`: 届いたかどうか分からない。
-- fuzzy マッチ: App/ウィンドウ名は score_cutoff 70、Process 名フィルタは partial_ratio > 60。Rust では rapidfuzz 系クレートで同等に。
+- 一部の MCP クライアントは配列や真偽値を JSON 文字列で送る。`bool` と配列を受け取るパラメータは、ネイティブの型に加えて JSON 文字列からの変換にも対応する。
+- 期待される失敗や業務エラーの扱いはツールごとに定める。
+  - 引数エラー、想定外の例外、および操作系ツール・`FileSystem`・`Wait`・`WaitFor`・`Record`・`Scrape`・`CaretInfo`・`Process` の失敗は MCP の `isError` を付けて返す。
+  - `Snapshot` と `Screenshot` は引数エラーのみ `isError` とし、取得失敗はエラー文字列のテキスト応答で返す。
+  - `PowerShell`、`Registry`、`Clipboard`、`Notification`、`Doctor` は業務エラーをテキスト応答で返す。
+- 既定ではマウス・キーボード・フォーカスを使わず、UI Automation、ウィンドウメッセージ、`PrintWindow` で背面ウィンドウを操作する。
+  - 対象ツールは `InvokeElement`、`Click`、`Type`、`Scroll`、`Move`、`Shortcut`、`MultiSelect`、`MultiEdit`、`App` の 9 つ。
+  - これら 9 ツールは共通パラメータ `headed: bool`（既定 `false`）を持つ。`headed=true` を指定した呼び出しだけマウス・キーボード・フォーカスを使う。
+  - 背面経路で実行できない呼び出しはエラーで拒否する。
+  - 操作から 3 秒間は `LockSetForegroundWindow` でアプリが前面に出るのを防ぎ（クリック、Alt、Windows キーで解除する）、それでも前面に出た場合は元のウィンドウを前面に戻す。
+  - `WINDOWS_MCP_BACKGROUND=1`（`true` / `on`）またはロック中のセッションでは `headed=true` も拒否する。`WINDOWS_MCP_BACKGROUND=0`（`false` / `off`）では常に入力を使う。
+  - 以下の各節にある座標クリックやキー入力の手順は、入力を使う場合のものである。
+- 上記 9 つの操作系ツールは、送った操作がアプリに届いたかを disposition で返す。
+  - 表示文の 1 行目に `disposition: <値> (retry: safe|unsafe)` を置き、`structuredContent` に `disposition` と `retry_safe` を入れる。
+  - 表示文が JSON オブジェクトのとき（`App` の `launch_executable`）は、行を足さずにそのオブジェクトへ同じ 2 つのフィールドを追加する。
+  - 値は次の 5 つで、`retry_safe` が `true` になるのは `not_delivered` のみである。
+    - `not_delivered`: 何も送っていない。同じ呼び出しをやり直してよい。
+    - `delivered_verified`: 送り、結果を読み返して求めた状態を確かめた（UIA で読み返した値や状態、開いたウィンドウ、前面に出たウィンドウ、指定どおりのウィンドウ位置と大きさ）。
+    - `delivered_unverified`: 送ったが、結果を読み返していないか、読み返した結果が求めたものと違う。マウスとキーボードの入力は常にこれになる。
+    - `partially_delivered`: 複数の操作のうち、前のものを送った後で次の操作が送る前に失敗した。
+    - `delivery_uncertain`: 届いたかどうか分からない。
+- 曖昧一致（fuzzy マッチ）のしきい値は次のとおりとする。
+  - `App` のアプリ名検索とウィンドウタイトル検索は score_cutoff 70。ウィンドウ検索ではクエリがタイトル以下の長さのときに `partial_ratio` も併用し、同点なら最短のタイトルを採用する。
+  - `Process` の `list` モードでの名前フィルタは `partial_ratio > 60`。
 
 ---
 
 ## 1. App
 
-modes: launch / launch_executable / resize / switch
+アプリケーションを起動し、ウィンドウを操作する。
+
+modes: `launch` / `launch_executable` / `resize` / `switch`
 
 | param | type | default |
 |---|---|---|
-| mode | enum | "launch" |
-| name | string? | null (launch/resize/switch 用。Start Menu に fuzzy マッチ) |
-| window_loc | [x,y]? | null (resize) |
-| window_size | [w,h]? | null (resize) |
-| executable | string? | null (launch_executable 必須。存在チェック、expanduser+resolve) |
-| args | [string]? | null (launch_executable のみ) |
-| cwd | string? | null (launch_executable のみ。存在する dir 必須) |
-| snapshot | bool | false (launch/resize/switch。対象ウィンドウの Snapshot を応答に追記し、要素 id を発行する) |
+| mode | enum | `"launch"` |
+| name | string? | null（launch/resize/switch 用。Start Menu または開いているウィンドウに fuzzy マッチ） |
+| window_loc | [x,y]? | null（resize 用） |
+| window_size | [w,h]? | null（resize 用） |
+| executable | string? | null（launch_executable 必須。存在チェック、パス展開・解決） |
+| args | [string]? | null（launch_executable のみ） |
+| cwd | string? | null（launch_executable のみ。存在するディレクトリ必須） |
+| snapshot | bool | false（launch/resize/switch。対象ウィンドウの Snapshot を応答に追記し、要素 id を発行する） |
+| headed | bool | false（共通） |
 
-- モード外パラメータ混在は ValueError。
-- launch_executable: `Popen([exe,*args], shell=False, stdio=null)` 相当 → JSON `{"pid","executable","args","cwd"}` を返す。
-- launch: Get-StartApps (PowerShell) で列挙 → fuzzy(70) → パスなら Start-Process、AppID なら ShellExecute で `shell:AppsFolder\<AppID>`（失敗時は "Invalid app identifier"）。一覧はプロセス内にキャッシュし（サーバー起動時にバックグラウンドで取得、App 無効時は取得しない）、名前が見つからない時だけ取り直す。起動後 PID→ウィンドウ出現を最大 10 秒待つ。起動前から存在したウィンドウは、1.5 秒経っても新しいウィンドウが現れない場合のみ採用する。snapshot=true では要素数が 2 回続けて同じになるまで（最大 3 秒）撮り直す。応答: `"{Name} launched."` / `"Launching {Name} sent, but window not detected yet."` / `"{name} not found in start menu."`
-- resize: MoveWindow。minimized/maximized なら拒否する。応答 `"{name} resized to {w}x{h} at {x},{y}."`
-- switch: AttachThreadInput + SetForegroundWindow + BringWindowToTop + SetWindowPos。応答 `"Switched to {Name} window."` 等。
-- 対象が見つからない、起動・サイズ変更・切り替えができないなど、何も実行しなかった場合は isError を返す。起動を指示したがウィンドウをまだ検出していない場合は成功とする。
+- モード外のパラメータが混在している場合はエラーを返す。
+- `launch_executable`: シェルを経由せず実行ファイルと引数を直接起動し、標準入出力は null に向ける。JSON `{"pid","executable","args","cwd"}` を返す（disposition の 2 フィールドを含む）。
+- `launch`: `Get-StartApps`（PowerShell）で Start Menu の一覧を取得して fuzzy(70) で検索し、パスなら `Start-Process`、AppID なら `ShellExecute` で `shell:AppsFolder\<AppID>` を開く（失敗時は `"Invalid app identifier"`）。一覧はプロセス内にキャッシュし（サーバー起動時にバックグラウンドで取得し、`App` 無効時は取得しない）、名前が見つからないときだけ取り直す。起動後は PID からウィンドウ出現を最大 10 秒待つ。起動前から存在したウィンドウは、1.5 秒経っても新しいウィンドウが現れない場合のみ採用する。`headed=false` では起動したウィンドウを背面に置く。`snapshot=true` では要素数が 2 回続けて同じになるまで（最大 3 秒）撮り直す。応答は `"{Name} launched."` / `"Launching {Name} sent, but window not detected yet."` / `"{name} not found in start menu."`。
+- `resize`: `MoveWindow` で移動・リサイズする。最小化または最大化されているウィンドウは拒否する。応答は `"{name} resized to {w}x{h} at {x},{y}."`。
+- `switch`: `headed=true` が必須。`AttachThreadInput` + `SetForegroundWindow` + `BringWindowToTop` + `SetWindowPos` で前面に出す。応答は `"Switched to {Name} window."` など。
+- 対象が見つからない、起動・サイズ変更・切り替えができないなど何も実行しなかった場合は `isError` を返す。起動を指示したがウィンドウをまだ検出していない場合は成功とする。
 
 ## 2. DisplayInventory
 
-パラメータなし。ディスプレイごとに JSON: index, device, primary, bounds{}, work_area{}, resolution "WxH", orientation, effective_dpi, scale。
-EnumDisplayMonitors + GetMonitorInfoExW + GetDpiForMonitor(Shcore)。index は ATTACHED_TO_DESKTOP のみ数えた 0 始まり（Snapshot の display パラメータと同じ空間）。
+アクティブなディスプレイの配置と DPI 情報を取得する。パラメータなし。
+
+- `EnumDisplayMonitors` + `GetMonitorInfoExW` + `GetDpiForMonitor`（Shcore）で取得する。
+- ディスプレイごとの JSON 配列を返す。フィールドは `index`, `device`, `primary`, `bounds`, `work_area`, `resolution`（`"WxH"`）, `orientation`, `effective_dpi`, `scale`。
+- `index` は `ATTACHED_TO_DESKTOP` のみを数えた 0 始まりで、`Snapshot`・`Screenshot`・`Record` の `display` パラメータと同じ番号空間を使う。
 
 ## 3. PowerShell
+
+PowerShell コマンドを実行する。
 
 | param | type | default |
 |---|---|---|
 | command | string | 必須 |
 | timeout | int 秒 | 30（0〜3600 にクランプ） |
 
-応答は常に `"Response: {output}\nStatus Code: {code}"`。各出力ストリームは最大 1 MiB を保持し、超過を表示する。終了コードが非 0 の場合は stdout と stderr の両方を含める。
-
-実装要点:
-- pwsh 優先、なければ powershell 5.1。
-- シェルは UTF-8 出力設定プレフィックス付きのブートストラップを `-NoProfile -EncodedCommand`（UTF-16LE → base64、5.1 のみ `-OutputFormat Text` 追加）で起動し、コマンドは stdin から base64(UTF-8) で受け取って `-Command` 相当（script scope に dot-source、最終文失敗で exit 1、構文エラーは無出力で exit 1）で実行する。
-- 起動（~500ms）を呼び出しの外に出すため、各呼び出しの後に次回用のシェルを 1 つ事前起動しておく。コマンドごとに新しいプロセスである点は変わらない。起動時とシェル・環境変数が異なれば破棄して起動し直す。
-- stdin はコマンド送信後に閉じる（MCP stdio パイプは継承しない）。cwd はユーザーホーム固定。NO_COLOR=1。サーバーにコンソールが無い場合は CREATE_NO_WINDOW。
-- 環境変数修復: HKLM/HKCU の Environment から欠損分を補完（PATH は継承優先で追記・大小無視デデュープ、PATHEXT フォールバックあり）。
-- タイムアウト: CTRL_BREAK_EVENT → 2 秒猶予 → `taskkill /PID x /T /F` でツリーごと強制終了。応答 `("Command execution timed out", 1)`。
-- returncode≠0 かつ "Access is denied" かつ非管理者なら昇格ヒントを追記。
+- 応答は常に `"Response: {output}\nStatus Code: {code}"`。
+- 標準出力・標準エラー出力はそれぞれ最大 1 MiB を保持し、超過時は省略された旨を表示する。終了コードが 0 以外のときは stdout と stderr の両方を含める。
+- `pwsh` を優先し、なければ Windows PowerShell 5.1 を使う。
+- UTF-8 出力設定プレフィックス付きのブートストラップを `-NoProfile -EncodedCommand`（UTF-16LE を base64 化。5.1 のみ `-OutputFormat Text` を追加）で起動する。コマンドは stdin から base64(UTF-8) で受け取り、script scope に dot-source して実行する（最終文失敗で exit 1、構文エラーは無出力で exit 1）。
+- 起動時間（約 500ms）を呼び出しの外に出すため、各呼び出しの後に次回用のシェルを 1 つ事前起動しておく。コマンドごとに新しいプロセスで実行する点は変わらない。起動時とシェルまたは環境変数が変わっていれば破棄して起動し直す。
+- stdin はコマンド送信後に閉じる（MCP の stdio パイプは継承しない）。作業ディレクトリはユーザーホーム固定、`NO_COLOR=1` を設定し、サーバーにコンソールがない場合は `CREATE_NO_WINDOW` で起動する。
+- HKLM/HKCU の `Environment` から欠損している環境変数を補完する（`PATH` は継承を優先して追記し大小文字無視で重複除去、`PATHEXT` にはフォールバックを持つ）。
+- タイムアウト時は `CTRL_BREAK_EVENT` を送り、2 秒の猶予後に `taskkill /PID x /T /F` でプロセスツリーを強制終了する。応答は `("Command execution timed out", 1)`。
+- 終了コードが 0 以外かつ `"Access is denied"` を含み非管理者の場合は、管理者権限のヒントを追記する。
 
 ## 4. FileSystem
 
-modes: read / write / copy / move / delete / list / search / info
+ファイルおよびディレクトリを操作する。
+
+modes: `read` / `write` / `edit` / `copy` / `move` / `delete` / `list` / `search` / `info`
 
 | param | type | default |
 |---|---|---|
 | mode | enum | 必須 |
-| path | string | 必須（相対パスは**デスクトップ基準**で解決） |
+| path | string | 必須（相対パスはデスクトップ基準で解決） |
 | destination | string? | copy/move 必須 |
 | content | string? | write 必須 |
-| pattern | string? | search 必須 / list 任意 |
-| recursive | bool | false |
-| append | bool | false |
-| overwrite | bool | false |
-| offset / limit | int? | null（read の行範囲、offset は 1 始まり） |
-| encoding | string | "utf-8" |
+| old_text / new_text | string? | edit 必須（両方指定） |
+| pattern | string? | search 必須（glob）/ list 任意 |
+| content_pattern | string? | search 任意（glob 一致ファイル内を正規表現で検索） |
+| recursive | bool | false（list/search の再帰、delete の非空ディレクトリ削除） |
+| append | bool | false（write 用） |
+| overwrite | bool | false（copy/move 用） |
+| dry_run | bool | false（delete 用。削除対象を表示するだけで削除しない） |
+| offset / limit | int? | null（read の行範囲。offset は 1 始まり、負値は末尾からの行数） |
+| encoding | string | `"utf-8"`（WHATWG ラベル: `utf-8`, `utf-16le`, `shift_jis`, `windows-1252` 等） |
 | show_hidden | bool | false |
 
-- read: 10 MB 上限。`"File: {path}\n{content}"` / 行範囲時 `"Lines {s}-{e} of {total}:"`。エラーは `"Error: File not found: ..."` 等の整形文字列で、isError を付ける。
-- write: 親 dir 自動作成。`"Written to {path} ({size:,} bytes)"` / append 時 `"Appended to ..."`。
-- copy: copy2/copytree。dest 存在 && !overwrite はエラー文字列。
-- delete: dir 非空は recursive 必須。
-- list/search: `[DIR ]`/`[FILE]` 行、dirs-first ソート、500 件で truncate。サイズは B/KB/MB/GB (1 桁小数)。
-- info: Path/Type/Size/Created/Modified/Accessed/Read-only + dir なら Contents、file なら Extension。
-- PermissionError には非管理者時ヒント追記。
+- 機密ファイル保護: `.env*`, `id_rsa*`, `credentials*`, `*.pem`, `*.key`, `*.pfx`（パス名および実体解決先）への `read`/`write`/`edit`/`copy`/`move`/`delete` は既定で拒否する。`WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1` で許可できる。
+- エラーは `"Error: ..."` の整形文字列で返し、`isError` を付ける。権限エラー時は非管理者であれば昇格ヒントを追記する。
+- `read`: 上限 10 MB。応答は `"File: {path}\n{content}"`、行範囲指定時は `"File: {path}\nLines {s}-{e} of {total}:\n{content}"`。
+- `write`: 親ディレクトリを自動作成する。応答は `"Written to {path} ({size:,} bytes)"`、append 時は `"Appended to ..."`。
+- `edit`: `old_text` がファイル内に 1 か所だけ完全一致する場合にのみ `new_text` へ置換する。0 件なら最も近い行を表示してエラー、複数件なら件数を表示してエラーとする。上限 10 MB。応答は `"Edited {path} (1 replacement)"`。
+- `copy` / `move`: ファイルとディレクトリの双方に対応する。コピー先・移動先が存在し `overwrite=false` の場合はエラー。
+- `delete`: 空でないディレクトリの削除には `recursive=true` が必須。`dry_run=true` で削除せずに予定対象を一覧表示する。
+- `list` / `search`: `[DIR ]` / `[FILE]` の行をディレクトリ優先でソートし、500 件で打ち切る。サイズは B/KB/MB/GB（小数 1 桁）。`content_pattern` 指定時は `path:line: matched text` 形式で返す。
+- `info`: Path / Type / Size / Created / Modified / Accessed / Read-only に加え、ディレクトリなら Contents、ファイルなら Extension を返す。
 
 ## 5. Registry
 
-modes: get / set / delete / list。PowerShell cmdlet 経由（Get-ItemProperty 等）。ps_quote で単一引用符エスケープ。
-- path は PowerShell 形式 (`HKCU:\Software\...`)。
-- set: type は String/ExpandString/Binary/DWord/MultiString/QWord。キーなければ New-Item -Force。応答 `'Registry value [{path}] "{name}" set to "{value}" (type: {type}).'`
-- get: `'Registry value [{path}] "{name}" = {value}'`
-- delete: name 省略時キー全削除。
-- list: Values (Format-List) + Sub-Keys。
+Windows レジストリを読み書きする。Windows Registry API を直接呼び出す。
 
-Rust 版では windows crate の Registry API 直呼びでも可（応答文字列フォーマットは維持）。
-
-## 6. Snapshot
-
-UIA 走査は既定でフォアグラウンドアプリのみ（同一PIDのポップアップを含む）。`scope` は
-`foreground`（既定）/`all`、`window` は単一アプリの代表ウィンドウのタイトル曖昧検索。
-`window` と `scope=all` は併用不可。`timeout_ms` は UIA 走査全体のソフトな期限で、
-既定 2000、範囲 100..=30000。期限切れ時は取得済み要素を返し、UI Tree に
-truncated 表示を含める。遅い provider の呼び出しは期限を超過し得る（応答に表示）。IA2 フォールバックも同じ期限と、訪問 5000 件・深さ 128 の上限を使う。
+modes: `get` / `set` / `delete` / `list`
 
 | param | type | default |
 |---|---|---|
-| use_vision | bool | false（`window` を指定し `display` を省くと、対象ウィンドウだけを撮影） |
-| use_dom | bool | false（use_ui_tree=true 必須） |
-| use_annotation | bool | true |
-| use_ui_tree | bool | true |
-| width_reference_line / height_reference_line | int? | null（グリッド線描画、両方指定で有効） |
-| display | [int]? | null（アクティブディスプレイ index の配列、キャプチャ領域を union に制限） |
+| mode | enum | 必須 |
+| path | string | 必須（PowerShell 形式: `HKCU:\Software\...`, `HKLM:\...` など） |
+| name | string? | get/set 必須、delete で省略するとキー全体を削除 |
+| value | string? | set 必須 |
+| type | enum | `"String"`（`String` / `ExpandString` / `Binary` / `DWord` / `MultiString` / `QWord`） |
 
-応答: [テキスト] または [テキスト, PNG 画像]。テキスト構造:
+- 対応ルートは `HKCU`/`HKEY_CURRENT_USER`, `HKLM`/`HKEY_LOCAL_MACHINE`, `HKCR`/`HKEY_CLASSES_ROOT`, `HKU`/`HKEY_USERS`, `HKCC`/`HKEY_CURRENT_CONFIG`。
+- `set`: キーが存在しなければ自動作成する。応答は `'Registry value [{path}] "{name}" set to "{value}" (type: {type}).'`。
+- `get`: 応答は `'Registry value [{path}] "{name}" = {value}'`。
+- `delete`: `name` 省略時はキー全体を削除する。
+- `list`: 値一覧とサブキー一覧を返す。
+
+## 6. Snapshot
+
+デスクトップの状態と UI Automation ツリーを取得する。
+
+| param | type | default |
+|---|---|---|
+| scope | `"foreground"` \| `"all"` | `"foreground"` |
+| window | string? | null（単一アプリの代表ウィンドウのタイトル曖昧検索。`scope=all` と併用不可） |
+| timeout_ms | int | 単一ウィンドウ 2000 / `scope=all` 8000（範囲 100..=30000） |
+| use_vision | bool | false（`window` を指定し `display` を省くと対象ウィンドウのみ撮影） |
+| use_dom | bool | false（ブラウザ DOM 抽出。`use_ui_tree=true` 必須） |
+| use_annotation | bool | true（`use_vision=true` 時の番号バウンディングボックス描画） |
+| use_ui_tree | bool | true |
+| width_reference_line / height_reference_line | int? | null（グリッド線描画。両方指定で有効） |
+| display | [int]? | null（アクティブディスプレイ index の配列。キャプチャ領域を和集合に制限） |
+| summary | bool | false（ウィンドウ・種別ごとの要素件数のみを返す） |
+| find | string? | null（名前または automation id にこの文字列を含む要素のみを返す） |
+| role | string? | null（指定した control type の要素のみを返す。`find` と併用可） |
+
+- UIA 走査は既定でフォアグラウンドアプリ（同一アプリケーションに属するポップアップや UWP の Frame/Core ペアを含む）のみを対象とする。`window` 指定時はそのウィンドウと同一アプリのウィンドウを走査し、`scope=all` は全ウィンドウを走査する。
+- ロック中のセッションでは `window` を指定した走査のみ許可する（`scope=foreground` と `use_vision=true` は拒否する）。
+- `timeout_ms` は UIA 走査全体のソフトな期限である。期限切れ時は取得済み要素を返し、UI Tree に truncated 表示を含める。遅いプロバイダの呼び出しは期限を超過し得る（応答に表示する）。IA2 フォールバックも同じ期限と、訪問 5000 件・深さ 128 の上限を使う。
+- 応答は `[テキスト]` または `[テキスト, PNG 画像]`。テキスト構造は次のとおりである。
+
 ```
 Cursor Position: (x, y)
-Screenshot Size: (W,H)  ← 縮小時は Original Size + Coordinate Scale (逆数を掛けよの指示)
+Screenshot Size: (W,H)  ← 縮小時は Screenshot Original Size + Screenshot Coordinate Scale
+Screenshot Coordinate Transform: ...  ← 原点が (0, 0) 以外のとき
 Visible Displays: ...
 [Screenshot Backend: ...]  ← use_vision 時
-[Screenshot Warning: ...]  ← 画像がほぼ真っ黒だった時（ロック中・RDP 最小化・非対話セッション等）
+[Screenshot Warning: ...]  ← 画像がほぼ真っ黒だったとき
 
 Active Desktop: / All Desktops: （仮想デスクトップ名テーブル）
 Focused Window: / Opened Windows: （Name Depth Status Width Height Handle テーブル）
@@ -133,54 +176,73 @@ desktop
 ├── window "..."
 │   ├── (x,y) controltype "name" [action: click]
 ```
-- 1920x1080 キャップ + WINDOWS_MCP_SCREENSHOT_SCALE (0.1–1.0) を乗算、LANCZOS 縮小。
-- interactive_nodes / scrollable_nodes のフラットリストをサーバー状態に保持 → Click 等の label 解決に使う（label は interactive 先、超えた分は scrollable のオフセット）。Snapshot 未実行での label 使用は "Desktop state is empty. Please call Snapshot first."
-- `label` には Snapshot が表示する `element_id` を渡す。位置番号の `label` と背面操作の画面座標は、最後に公開した Snapshot を参照する。
-- 各 interactive 要素は Snapshot 世代を含む `element_id`、`parent_id`、所有 HWND、その所有プロセス（PID と開始時刻）、
-  RuntimeId、AutomationId、ControlType、bounds、対応 semantic actions を保持する。
-  サーバーは Snapshot を最大 16 件保持する。同じウィンドウを走査した新しい Snapshot が出ると、過去の Snapshot の `element_id` は、新しい Snapshot に同じウィンドウ・同じ所有プロセス・同じ種別・automation id・名前の要素があるときだけ、その要素に解決する（runtime id が一致するもの、なければ一意に一致するもの）。応答には要求された `element_id` を使う。見つからない要素と、上限を超えた最古の Snapshot の `element_id` は `stale` エラーで拒否する。
-- 注釈画像: interactive_nodes の index を番号としてバウンディングボックス描画。
-- ブラウザ (chrome/msedge/firefox) + use_dom: Chromium は UIA の RootWebArea、Firefox は IA2 フォールバック。
-- モーダルダイアログ検出時はそのウィンドウの蓄積ノードをクリア。
-- ウィンドウ列挙: EnumWindows + Progman + Shell_TrayWnd、現仮想デスクトップのみ、オーバーレイ除外。
-- 子要素の走査順は文書順（ラベル番号の順序に影響）。
-- エラー時: `"Error capturing desktop state: {e}. Please try again."`（文字列で返す）
+
+- 画像は 1920x1080 を上限とし、`WINDOWS_MCP_SCREENSHOT_SCALE`（0.1–1.0）を乗算して Lanczos3 で縮小する。
+- `interactive_nodes` と `scrollable_nodes` をサーバー状態に保持し、後続の `InvokeElement`・`Click` 等の `element_id` / `label` 解決に使う。Snapshot 未実行での参照は `"Desktop state is empty. Please call Snapshot first."` を返す。
+- 各要素は Snapshot 世代を含む `element_id`、`parent_id`、所有 HWND、その所有プロセス（PID と開始時刻）、`RuntimeId`、`AutomationId`、`ControlType`、bounds、対応 semantic actions を保持する。
+- サーバーは Snapshot を最大 16 件保持する。同じウィンドウを走査した新しい Snapshot が出ると、過去の Snapshot の `element_id` は、新しい Snapshot に同じウィンドウ・同じ所有プロセス・同じ種別・`AutomationId`・名前の要素があるときだけその要素に解決する（`RuntimeId` が一致するもの、なければ一意に一致するもの）。応答には要求された `element_id` を使う。見つからない要素と、上限を超えた最古の Snapshot の `element_id` は `stale` エラーで拒否する。
+- ブラウザ（`chrome` / `msedge` / `firefox`）で `use_dom=true` の場合、Chromium 系は UIA の `RootWebArea`、Firefox は IA2 フォールバックでページ内容を取得する。
+- モーダルダイアログ検出時はそのウィンドウの蓄積ノードをクリアする。
+- ウィンドウ列挙は `EnumWindows` + `Progman` + `Shell_TrayWnd` を使い、現在の仮想デスクトップのみを対象とし、自サーバーのオーバーレイを除外する。
+- 子要素の走査順は文書順とする。
+- 取得エラー時は `"Error capturing desktop state: {e}. Please try again."` をテキストで返す。
 
 ## 7. Screenshot
 
-Snapshot の固定版: use_vision=true, use_ui_tree=false, use_dom=false。params: use_annotation(default false), width/height_reference_line, display。
-UI Tree セクションの代わりに固定文: "UI Tree: Skipped for fast screenshot-only capture. Call Snapshot when you need interactive or scrollable elements."
-応答は [テキスト, PNG]。キャップ・スケール処理は Snapshot と同一。
+UI ツリーを省略して高速にスクリーンショットを取得する。
+
+| param | type | default |
+|---|---|---|
+| use_annotation | bool | false（インターフェース互換のため受け付けるが現在は無視） |
+| width_reference_line / height_reference_line | int? | null（グリッド線。両方指定で有効） |
+| display | [int]? | null（対象ディスプレイ index。`window` と併用不可） |
+| window | string? | null（タイトル曖昧一致で 1 ウィンドウのみ撮影。他ウィンドウに隠れていても可） |
+
+- `window` 未指定時は `Snapshot` の `use_vision=true, use_ui_tree=false, use_dom=false` と同等で、UI Tree セクションの代わりに固定文 `"UI Tree: Skipped for fast screenshot-only capture. Call Snapshot when you need interactive or scrollable elements."` を出力する。
+- `window` 指定時は `PrintWindow(PW_RENDERFULLCONTENT)` でそのウィンドウだけを撮影する（最小化時はエラー）。ウィンドウが自己描画できない場合は画面領域のキャプチャへフォールバックし、`Screenshot Backend` 行にその旨を記載する。常に `Screenshot Window`・`Screenshot Region`・`Screenshot Coordinate Transform` を出力する。
+- 応答は `[テキスト, PNG 画像]`。キャップ・スケール・座標変換案内・真っ黒警告の仕様は `Snapshot` と同一。取得エラー時は `"Error capturing screenshot: {e}. Please try again."` をテキストで返す。
 
 ## 8. Click
 
+座標または要素 id でコントロールをクリックする。
+
 | param | type | default |
 |---|---|---|
-| loc | [x,y]? | null |
-| label | int? | null |
-| button | left/right/middle | left |
-| clicks | int | 1（0=hover, 2=double） |
+| loc | [x,y]? | null（`loc` / `label` どちらか必須） |
+| label | int? | null（保持中 Snapshot の要素 id） |
+| button | `left` \| `right` \| `middle` | `"left"` |
+| clicks | int | 1（0=hover, 1=single, 2=double, 3=triple） |
+| modifier | string? | null（`shift` / `ctrl` / `alt` / `win`。クリック中のみ押下し、終了時に必ず解放） |
+| headed | bool | false（共通） |
 
-loc/label どちらか必須。応答 `"{Hover|Single|Double} {button} clicked at ({x},{y})."`
+- `headed=false` では、通常の左シングルクリック（`button=left`, `clicks=1`, `modifier=null`）のみ受け付け、UI Automation で対象要素を押下する。他のボタン・複数回クリック・ホバー・修飾キーはエラーで拒否する。テキスト入力欄は `Type` を使うよう促して拒否する。
+- `headed=true` では実マウスで入力する。応答は `"{Hover|Single|Double|Triple} {button} clicked at ({x},{y})."`。
 
 ## 8.1 InvokeElement
 
+UI Automation パターンで要素を直接操作する。
+
 | param | type | default |
 |---|---|---|
-| element_id / element_ids | uint64? / [uint64]? | 少なくとも一方。複数は順に実行し、失敗したらそこで止める |
-| action | enum | auto（invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse / double_click） |
+| element_id / element_ids | uint64? / [uint64]? | `element_id`・`element_ids`・`find`/`role` のいずれか必須（id 指定と `find`/`role` の併用は不可） |
+| action | enum | `"auto"`（`invoke` / `select` / `add_to_selection` / `toggle` / `check` / `uncheck` / `expand` / `collapse` / `double_click`） |
+| find | string? | null（id の代わりに名前または automation id の部分一致で検索。完全一致を優先） |
+| role | string? | null（control type で絞り込む。`find` と併用可、単独指定も可） |
+| window | string? | null（`find`/`role` の検索対象ウィンドウ。省略時は直近 Snapshot のウィンドウ） |
 | wait_for / wait_for_gone | string? | null（実行後、アプリにこの文字列が現れる／消えるまで待つ） |
-| wait_timeout | float | 10.0（両方の待機を合わせた上限。0<t≤120） |
-| fallback_to_click | bool | false（`headed=true` が必要） |
-| report_text | bool? | null（短時間だけ確認。`true` は最長 0.4 秒、`false` は確認を省略） |
+| wait_timeout | float | 10.0（両方の待機を合わせた上限。`0 < t <= 120`） |
+| fallback_to_click | bool | false（対応パターンがないときに検証済み座標クリックへフォールバック。`headed=true` 必須） |
+| report_text | bool? | null（既定は短時間確認。`true` は最長 0.4 秒ポーリング、`false` は変化テキストと新規要素一覧を省略） |
+| headed | bool | false（共通） |
 
-- 要素は所有ウィンドウ内で RuntimeId により再解決する。RuntimeId で見つからない場合は、ControlType・AutomationId・Name の組が取得時も現在もウィンドウ内に 1 つだけのときに限り、それを同じ要素とみなす。
-- 所有ウィンドウの HWND が取得時と別のプロセス（PID または開始時刻が違う）のものになっていれば拒否する。
-- `auto` は Invoke、SelectionItem.Select、Toggle、ExpandCollapse の順で、利用できる UIA パターンを実行する。`check` / `uncheck` / `expand` / `collapse` は、すでにその状態なら何も送らない。
-- 対象ウィンドウの最後の Snapshot から新たに表示された要素名と入力値を最大 15 件報告する。入力値は 200 文字まで。`wait_for` や `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていれば、その結果を再利用する。操作前の要素 id は引き続き使える。
-- 座標クリックは明示指定時だけ許可し、保存された中心が現在の所有ウィンドウと要素 bounds 内にあることを検証する。
-
-応答は表示文に加えて `structuredContent` で返す。
+- 要素は所有ウィンドウ内で `RuntimeId` により再解決する。見つからない場合は、`ControlType`・`AutomationId`・`Name` の組が取得時も現在もウィンドウ内に 1 つだけのときに限り同じ要素とみなす。
+- 所有ウィンドウの HWND が取得時と別のプロセス（PID または開始時刻が異なる）のものになっていれば拒否する。
+- `element_ids` に複数指定した場合は順に実行し、失敗した要素で停止する。
+- `find` / `role` 指定時は対象ウィンドウを再取得して Snapshot として保持する。一致が 1 件かつ走査完了時のみ実行し、0 件・複数件・走査タイムアウト時は何も実行せず候補を最大 10 件（id 付き）列挙して拒否する。
+- `auto` は `Invoke` → `SelectionItem.Select` → `Toggle` → `ExpandCollapse` の順で利用できるパターンを実行する。`check` / `uncheck` / `expand` / `collapse` はすでにその状態なら何も送らない。
+- `report_text != false` のとき、対象ウィンドウの最後の Snapshot から新たに現れたテキスト（要素名と入力値、入力値は 200 文字まで）を最大 15 件報告する。同時にウィンドウを再取得して Snapshot として保持し、新たに出現した名前付き・AutomationId 付きコントロールを最大 25 件（id 付き）報告する。`wait_for` / `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていればその結果を再利用する。
+- `fallback_to_click=true` は明示指定時だけ許可し、保存された中心が現在の所有ウィンドウと要素 bounds 内にあることを検証する。
+- 応答は表示文に加えて `structuredContent` で返す。
 
 | field | 内容 |
 |---|---|
@@ -188,179 +250,270 @@ loc/label どちらか必須。応答 `"{Hover|Single|Double} {button} clicked a
 | elements[] | 要求順に `element_id`、`sent`（`yes` / `no` / `unknown`）、`confirmed`、分かる場合は `action` と `state` |
 | waits[] | `text`、`gone`、`met` |
 | opened_windows[] | 開いたウィンドウのタイトル |
-| message | 表示文（disposition の行を除く） |
+| new_elements[] | 新たに現れたコントロール（最大 25 件: `element_id`, `control_type`, `name`, 任意で `automation_id`, `state`） |
+| new_elements_not_listed | 25 件を超えた分の件数（超過時のみ） |
+| message | 表示文（disposition 行および新規要素リストを除く） |
 | disposition, retry_safe | 全体方針の disposition。要素ごとの `sent` と `confirmed` から決める |
 
-- `confirmed` は、状態を読み戻せた場合、ウィンドウが開いた場合、操作前の状態では成立しない待機が成立した場合に true にする。
-- エラー時は表示文の末尾にも `sent` と `confirmed` を書く。エラーの表示文だけをモデルに渡すクライアントがあるため。
-- 入力ロックは操作の送信までとし、待機とテキストの報告の間は保持しない。その間、同じプロセスへの操作と、マウス・キーボードを使う操作は待たせる。
+- `confirmed` は、状態を読み戻せた場合、ウィンドウが開いた場合、閉じたウィンドウを確認した場合、または操作前の状態では成立しない待機が成立した場合に `true` にする。
+- エラー時は表示文の末尾にも各要素の `sent` と `confirmed` を書く。
+- 入力ロックは操作の送信までとし、待機とテキスト報告の間は保持しない。その間、同じプロセスへの操作と、マウス・キーボードを使う操作は待たせる。
 
 ## 8.2 マウス入力
 
-Rust では SendInput（MOUSEEVENTF_ABSOLUTE は仮想スクリーン基準に正規化）。double click は GetDoubleClickTime()/2 の間隔。click 間 sleep 0.05s、操作後は既定 0.02s（`WINDOWS_MCP_INPUT_SETTLE_MS` で変更可能）。
+`headed=true` 時のマウス操作は `SendInput` で行う（`MOUSEEVENTF_ABSOLUTE` + `MOUSEEVENTF_VIRTUALDESK` で仮想スクリーン全体に正規化）。
+
+- ダブル・トリプルクリックの間隔は `GetDoubleClickTime() / 2`。
+- クリック時のボタン押下時間は既定 15ms（`WINDOWS_MCP_CLICK_HOLD_MS` で 0–1000ms に変更可能）。
+- 操作後の待機時間は既定 20ms（`WINDOWS_MCP_INPUT_SETTLE_MS` で 0–5000ms に変更可能）。
 
 ## 9. Type
+
+テキスト入力欄へ文字を入力する。
 
 | param | type | default |
 |---|---|---|
 | text | string | 必須 |
 | loc / label | | どちらか必須 |
-| clear | bool | false（Ctrl+A → Backspace） |
-| caret_position | start/idle/end | idle（Home/End キー） |
-| press_enter | bool | false |
+| clear | bool | false |
+| caret_position | `start` \| `idle` \| `end` | `"idle"` |
+| press_enter | bool | false（`headed=true` 必須） |
+| headed | bool | false（共通） |
 
-応答 `"Typed {text} at ({x},{y})."`
-手順: クリックでフォーカス → caret → clear → 入力。クリックから 1 秒たっても、アクティブなウィンドウが変わらず、クリック先のアプリにもキー入力が届かない場合は、入力せずにエラーにする。UTF-8 で 20 バイト以上かつ改行・タブ・復帰なしなら、テキスト形式のみのクリップボードでペースト（元内容を保存→復元）。部分入力はエラー、確認不能は警告を返し、二重送信を避ける。それ以外は 1 文字ずつ送信 (interval 0.005s)。\n→Enter、\t→Tab。press_enter で最後に Enter。
+- `headed=false`: UI Automation で値を設定して読み戻す。`clear=true` で置換、`caret_position=start` で先頭追記、それ以外は末尾追記。パスワード欄の値は読み返さない。コンボボックスは一致する項目を選択し、スライダーは数値へ移動する。`press_enter=true` は拒否する。
+- `headed=true`: クリックでフォーカス → キャレット移動（`start`=Home / `end`=End）→ `clear=true` なら Ctrl+A → Backspace → 入力。クリックから 1 秒経ってもアクティブウィンドウが変わらずクリック先アプリにもキー入力が届かない場合は入力せずにエラーにする（`label` 指定時は覆われていない部分をクリックする）。UTF-8 で 20 バイト以上かつ `\n`・`\t`・`\r` を含まない文字列は、クリップボードがテキスト形式のみのときにペーストで入力し（元の内容を保存して復元。外部で変更された場合は上書きしない）、それ以外は 1 文字ずつ `KEYEVENTF_UNICODE` で送信する（間隔 5ms。`\n`→Enter、`\t`→Tab）。部分入力はエラー、確認不能は警告を返し、二重送信を避ける。応答は `"Typed {text} at ({x},{y})."`。
 
 ## 10. Scroll
 
+画面やスクロール領域をスクロールする。
+
 | param | type | default |
 |---|---|---|
-| loc / label | | 任意（省略時カーソル位置） |
-| type | horizontal/vertical | vertical |
-| direction | up/down/left/right | down |
-| wheel_times | int | 1 |
+| loc / label | | `headed=false` では必須、`headed=true` では任意（省略時は現在カーソル位置） |
+| type | `horizontal` \| `vertical` | `"vertical"` |
+| direction | `up` \| `down` \| `left` \| `right` | `"down"` |
+| wheel_times | int | 1（0..=100） |
+| modifier | string? | null（`shift` / `ctrl` / `alt` / `win`。`headed=true` 必須） |
+| headed | bool | false（共通） |
 
-WHEEL_DELTA=120 単位、notch 間 0.05s。horizontal は Shift 押下 + 縦ホイールで代替。
-応答 `"Scrolled {type} {direction} by {wheel_times} wheel times at ({x},{y})."` 不正組合せはエラー文字列を返す（raise しない）。
+- `type` と `direction` の不正な組み合わせはエラー文字列を返す（`isError` にはしない）。
+- `headed=false`: 最寄りのスクロール可能コンテナを UI Automation でスクロールし、到達した位置を報告する。`modifier` は拒否する。
+- `headed=true`: `WHEEL_DELTA=120` 単位、notch 間隔 50ms。`horizontal` は Shift 押下 + 縦ホイールで代替する。応答は `"Scrolled {type} {direction} by {wheel_times} wheel times at ({x},{y})."`。
 
 ## 11. Move
+
+マウスカーソルを移動またはドラッグする。`headed=true` が必須。
 
 | param | type | default |
 |---|---|---|
 | loc / label | | どちらか必須 |
 | drag | bool | false |
-| from_loc | [x,y]? | null（drag=true 時のみ。省略時は現カーソル位置から） |
-| duration | float? | null（0–10 秒。drag=true 時のみ） |
+| from_loc | [x,y]? | null（`drag=true` 時のみ。省略時は現在カーソル位置） |
+| duration | float? | null（0–10 秒。`drag=true` 時のみ） |
+| headed | bool | false（共通） |
 
-- move: SetCursorPos で即時移動。応答 `"Moved the mouse pointer to ({x},{y})."`
-- drag: mouse-down → 移動（duration 指定時は 0.01s 刻み最大 200 ステップ線形補間）→ mouse-up。例外時も mouse-up を保証。応答 `"Dragged from ({sx},{sy}) to ({x},{y})[ over {d:.3f} seconds]."`
-- from_loc/duration を drag=false で渡すと ValueError。
+- `drag=false` で `from_loc` または `duration` を渡すとエラー。
+- `drag=false`: `SetCursorPos` で即時移動する。応答は `"Moved the mouse pointer to ({x},{y})."`。
+- `drag=true`: mouse-down → 移動（`duration` 指定時は線形補間）→ mouse-up。エラー時もガードにより mouse-up を保証する。応答は `"Dragged from ({sx},{sy}) to ({x},{y})[ over {d:.3f} seconds]."`。
 
 ## 12. Shortcut
 
-param: shortcut: string（例 "ctrl+shift+esc"）。`+` 分割 → エイリアス（backspace→Back, capslock→Capital, scrolllock→Scroll, windows/command→Win, option→Alt）→ 同時押しチョードとして送信。応答 `"Pressed {shortcut}."`
-
-## 13. Wait
-
-param: duration: int 秒。sleep。応答 `"Waited for {duration} seconds."`
-（Rust 版スキャフォールドでは 1–60 範囲チェック追加済み — 維持してよい）
-
-## 14. WaitFor
+キーボードショートカットを送信する。`headed=true` が必須。
 
 | param | type | default |
 |---|---|---|
-| condition | string | 必須: text_exists / text_gone / active_window / window_open / element_exists / element_enabled / focused_element（別名 text/gone/window/open/element/enabled/focused、`-`→`_`、小文字化） |
-| text | string? | 条件による必須 |
-| window_name | string? | active_window（前面に来るまで）と window_open（前面かどうかを問わず開くまで）では待つタイトル。他の条件では調べるウィンドウ（前面でなくてよい。省略時はフォアグラウンド） |
-| timeout | float | 10.0（0<t≤120） |
-| interval | float | 0.1（0<i≤5） |
+| shortcut | string | 必須（例: `"ctrl+shift+esc"`, `"ctrl+plus"`） |
+| headed | bool | false（共通） |
+
+- `+` で分割し、エイリアス（`backspace`→`back`, `capslock`→`capital`, `scrolllock`→`scroll`, `windows`/`command`→`win`, `option`→`alt`, `plus`→`add`, `minus`→`subtract`）を解決して同時押しチョードとして送信する。
+- 応答は `"Pressed {shortcut}."`。
+
+## 13. Wait
+
+指定秒数だけ待機する。
+
+| param | type | default |
+|---|---|---|
+| duration | int 秒 | 必須（1〜60） |
+
+- 応答は `"Waited for {duration} seconds."`。範囲外はエラー。
+
+## 14. WaitFor
+
+条件を満たすかタイムアウトするまでデスクトップを監視する。
+
+| param | type | default |
+|---|---|---|
+| condition | string | 必須: `text_exists` / `text_gone` / `active_window` / `window_open` / `element_exists` / `element_enabled` / `focused_element`（別名 `text`/`gone`/`window`/`open`/`element`/`enabled`/`focused`、`-`→`_`、小文字化） |
+| text | string? | 条件により必須（casefold 部分文字列一致） |
+| window_name | string? | `active_window`（前面に来るまで）と `window_open`（前面かどうかを問わず開くまで）では待つタイトル。他の条件では調べるウィンドウ（前面でなくてよい。省略時はフォアグラウンド） |
+| timeout | float | 10.0（`0 < t <= 120`） |
+| interval | float | 0.1（`0 < i <= 5`） |
 | use_dom | bool | false |
 
-内部で Snapshot 相当（vision なし）をポーリング。マッチは casefold 部分文字列。focused_element は has_focused メタデータ必須。
-成功: `"WaitFor condition '{cond}' satisfied after {elapsed:.2f}s and {n} attempt(s): {detail}."`
-タイムアウト: TimeoutError を raise（isError になる）。
+- 内部で画像なしの Snapshot 相当の走査を繰り返す。要素待機では利用可能な場合に UI Automation の変更通知で早期起床し、既定 `interval` のまま変化がない間は最大 0.4 秒間隔で再確認する。`focused_element` は `has_focused` メタデータを要求する。
+- 成功時の応答は `"WaitFor condition '{cond}' satisfied after {elapsed:.2f}s and {n} attempt(s): {detail}."`。
+- タイムアウト時はエラー（`isError`）を返す。
 
 ## 15. Scrape
+
+Web ページの内容を取得して Markdown 形式で返す。
 
 | param | type | default |
 |---|---|---|
 | url | string | 必須 |
-| query | string? | null |
+| query | string? | null（サンプリング要約時の焦点） |
 | use_dom | bool | false |
 | use_sampling | bool | true |
 
-- use_dom=false: 生 HTTP GET（リダイレクト手動 5 hop まで、各 hop で SSRF 検証: http/https のみ・認証情報 URL 拒否・解決先 IP が private/loopback/link-local 等なら拒否）→ HTML→Markdown 変換。timeout 10s。
-- use_dom=true: ブラウザの DOM スナップショットからテキスト集約 + スクロール位置バナー。未検出時 `"No DOM information found. Please open {url} in browser first."`
-- use_sampling: MCP サンプリング (ctx.sample) で要約。クライアント非対応なら黙って raw 返し。
-- 応答: `"URL: {url}\nContent:\n{content}"`
+- `use_dom=false`: HTTP GET で取得して HTML を Markdown に変換する。タイムアウト 10 秒、本文上限 5 MiB。リダイレクトは手動で最大 5 hop まで追い、各 hop で SSRF を検証する（http/https のみ許可、認証情報付き URL 拒否、解決先 IP が private/loopback/link-local 等なら拒否）。
+- `use_dom=true`: 前面ブラウザの DOM スナップショットからテキストを集約し、スクロール位置バナーを付ける。前景ウィンドウ由来であり要求 URL は未検証である旨を表示する。未検出時は `"No DOM information found. Please open {url} in browser first."`。
+- `use_sampling=true`: MCP サンプリングで要約する。クライアント非対応時は変換済みテキストをそのまま返す。
+- 応答は `"URL: {url}\nContent:\n{content}"`。
 
 ## 16. MultiSelect
 
-locs: [[x,y],...] / labels: [int,...]（併用可、少なくとも一方）、press_ctrl: bool=true。
-Ctrl 押しっぱなし → 各座標クリック（操作後は `WINDOWS_MCP_INPUT_SETTLE_MS`、既定 0.02s）→ Ctrl 解放（無条件）。
-応答 `"Multi-selected elements at:\n(x,y)\n(x,y)..."`
+複数項目を選択する。
+
+| param | type | default |
+|---|---|---|
+| locs | [[x,y],...]? | `locs` / `labels` の少なくとも一方（併用可） |
+| labels | [int,...]? | 要素 id の配列 |
+| press_ctrl | bool | true（追加選択か置換選択か） |
+| headed | bool | false（共通） |
+
+- `headed=false`: UI Automation の選択パターンで各項目を選択する。
+- `headed=true`: `press_ctrl=true` なら Ctrl を押下したまま各座標をクリックし、終了時に必ず Ctrl を解放する。応答は `"Multi-selected elements at:\n(x,y)\n(x,y)..."`。
 
 ## 17. MultiEdit
 
-locs: [[x,y,text],...] / labels: [[label,text],...]。各要素に Type(clear=true) を順次適用。
-応答 `"Multi-edited elements at: (x,y) with text 'text', ..."`
+複数の入力欄のテキストを順に書き換える。
+
+| param | type | default |
+|---|---|---|
+| locs | [[x,y,text],...]? | `locs` / `labels` の少なくとも一方（併用可） |
+| labels | [[id,text],...]? | 要素 id と文字列の組 |
+| headed | bool | false（共通） |
+
+- 各要素へ `Type(clear=true)` 相当を順次適用する。
+- `headed=false` では各欄の値を設定して読み戻す。
+- `headed=true` では欄と欄の間で `input_settle_delay * 3` 待機してキー入力キューの混線を防ぐ。応答は `"Multi-edited elements at: (x,y) with text 'text', ..."`。
 
 ## 18. Clipboard
 
-mode: get/set、text（set 必須）。CF_UNICODETEXT。
-- get: `"Clipboard content:\n{data}"` / `"Clipboard is empty or contains non-text data."`
-- set: `"Clipboard set to: {text 先頭100文字}[...]"` / text なし `"Error: text parameter required for set mode."`
+テキストクリップボードを読み書きする（`CF_UNICODETEXT`）。他プロセスによる一時占有に対してリトライする（最大 25 回、間隔 40ms）。
+
+| param | type | default |
+|---|---|---|
+| mode | `get` \| `set` | 必須 |
+| text | string? | `set` 必須 |
+
+- `get`: `"Clipboard content:\n{data}"` または `"Clipboard is empty or contains non-text data."`。
+- `set`: `"Clipboard set to: {text 先頭100文字}[...]"`。`text` 未指定時は `"Error: text parameter required for set mode."`。
 
 ## 19. Process
 
+実行中のプロセスを一覧取得または終了する。
+
 | param | type | default |
 |---|---|---|
-| mode | list/kill | 必須 |
-| name | string? | list: fuzzy(partial>60) フィルタ / kill: 大小無視**完全一致**（複数可） |
-| pid | int? | kill 優先ターゲット |
-| sort_by | memory/cpu/name | memory |
+| mode | `list` \| `kill` | 必須 |
+| name | string? | `list`: fuzzy(`partial_ratio > 60`) フィルタ / `kill`: 大小文字無視の完全一致（複数可） |
+| pid | int? | `kill` の優先ターゲット |
+| sort_by | `memory` \| `cpu` \| `name` | `"memory"` |
 | limit | int | 20 |
-| force | bool | false（kill vs terminate） |
+| force | bool | false（互換性のため受け取るが無視される。Windows では常に `TerminateProcess` で強制終了する） |
 
-- list: `"Processes ({n} shown):\n"` + PID/Name/CPU%/Memory テーブル（"12.3%", "456.7 MB"）。
-- kill: `"{Force killed|Terminated}: {name} (PID {pid})"` / `"No process with PID {pid} found."` / access denied ヒント等。
+- `list`: 直前 5 秒以内のサンプルを再利用して CPU 使用率を計測し、`"Processes ({n} shown):\n"` + PID / Name / CPU% / Memory テーブル（`"12.3%"`, `"456.7 MB"`）を返す。
+- `kill`: `"Force killed: {name} (PID {pid})"` / `"No process with PID {pid} found."` / 権限不足ヒントなどを返す。
 
 ## 20. Notification
 
-title, message, app_id（全部必須）。WinRT ToastNotificationManager（ToastGeneric テンプレート、text 2 行）。
-応答 `'Notification sent: "{title}" - {message}'`。失敗しても文字列で返す。
-Rust では windows crate の WinRT (Windows.UI.Notifications) 直呼びで可。
-
-## 21. Record
-
-画面・ディスプレイ・1 ウィンドウを GIF に録画する（本リポジトリ独自。元の Python 版にはない）。
-ツール呼び出しは同期なので、録画中に他のツールを動かせるよう start / stop の 2 アクションにする。
+Windows トースト通知を送信する。WinRT の `ToastNotificationManager`（`ToastGeneric` テンプレート、text 2 行）を直接呼び出す。
 
 | param | type | default |
 |---|---|---|
-| action | "start" \| "stop" | 必須 |
-| fps | int | 5（1–10。start のみ） |
-| max_duration | int | 30（1–60 秒。到達で自動停止。start のみ） |
-| display | [int]? | null（Screenshot と同じ。start のみ） |
-| window | string? | null（Screenshot と同じ。display と排他。start のみ） |
-| path | string? | `%TEMP%\desktop-operation\record-YYYYMMDD-HHMMSS.gif`（絶対パス・既存ファイルは拒否。start のみ） |
+| title | string | 必須 |
+| message | string | 必須 |
+| app_id | string | 必須（Application User Model ID） |
 
-- start: 最初のフレームを呼び出し側で撮って検証し、以降は背景スレッドで撮りながら 1 フレームずつ GIF に書く（メモリは録画時間に比例しない）。同時に走る録画は 1 つ。
-- 出力は 1280x720 に収まるよう縮小（`WINDOWS_MCP_SCREENSHOT_SCALE` も効く）。マウスカーソルは映らない。
-- 画面が変わらない間は直前フレームの表示時間を延ばす（同一フレームを保存し直さない）。
+- 応答は `'Notification sent: "{title}" - {message}'`。失敗時もテキストで返す。
+
+## 21. Record
+
+画面、指定ディスプレイ、または 1 ウィンドウをアニメーション GIF に録画する。ツール呼び出しは同期なので、録画中に他のツールを動かせるよう `start` と `stop` の 2 アクションに分ける。
+
+| param | type | default |
+|---|---|---|
+| action | `"start"` \| `"stop"` | 必須 |
+| fps | int | 5（1–10。`start` のみ） |
+| max_duration | int | 30（1–60 秒。到達で自動停止。`start` のみ） |
+| display | [int]? | null（`Screenshot` と同じ。`start` のみ） |
+| window | string? | null（`Screenshot` と同じ。`display` と排他。`start` のみ） |
+| path | string? | `%TEMP%\desktop-operation\record-YYYYMMDD-HHMMSS.gif`（絶対パス・既存ファイルは拒否。`start` のみ） |
+
+- `start`: 最初のフレームを呼び出し側で撮って検証し、以降は背景スレッドで撮りながら 1 フレームずつ GIF に書き出す（メモリ使用量は録画時間に比例しない）。同時に実行できる録画は 1 つまで。
+- 出力は 1280x720 に収まるよう縮小する（`WINDOWS_MCP_SCREENSHOT_SCALE` も適用する）。マウスカーソルは映らない。
+- 画面が変わらない間は直前フレームの表示時間を延ばし、同一フレームを保存し直さない。
 - 取得に失敗したフレームは飛ばし、連続 5 回失敗で録画を終える（それまでの内容は保存される）。
-- stop: 保存先・GIF サイズ・フレーム数・秒数・ファイルサイズを返す。全フレームが黒なら `Recording Warning:` を付ける。
+- `stop`: 保存先・GIF サイズ・フレーム数・秒数・ファイルサイズを返す。全フレームがほぼ真っ黒なら `Recording Warning:` を付ける。
+
+## 22. Doctor
+
+自動化環境の診断結果を JSON で返す。パラメータなし。常に成功応答で返す。
+
+- `checks`: `uia_com`（UIA COM 初期化成否）、`monitor_count`（検出ディスプレイ数）、`dxgi`（DXGI キャプチャ可否）、`powershell`（見つかったシェル名または null）、`administrator`（管理者権限の有無）、`virtual_desktop_api`（仮想デスクトップ API 利用可否）。
+- `blockers`: 動作を阻害する要因の配列（正常時は空配列）。
+
+## 23. CursorPosition
+
+現在のマウスカーソル座標をスクリーン座標で返す。パラメータなし。
+
+- 応答は `"Cursor position: (x, y)"`。すでに実スクリーン座標であるためスケール変換は不要。
+
+## 24. CaretInfo
+
+フォーカス中のテキスト要素からキャレット位置または選択テキスト（最大 200 文字）を返す。パラメータなし。
+
+- UI Automation の `TextPattern` を使う。フォーカス要素が `TextPattern` 非対応、または選択範囲を返さない場合はエラー（`isError`）を返す。
 
 ---
 
-## 環境変数（Rust 版でも維持）
+## 環境変数
 
-- `WINDOWS_MCP_SCREENSHOT_SCALE`: 0.1–1.0、default 1.0
-- `WINDOWS_MCP_SCREENSHOT_BACKEND`: auto/dxcam/mss/pillow → Rust では auto/dxgi/gdi に読み替え
-- `WINDOWS_MCP_PROFILE_SNAPSHOT`: ステージ別タイミングログ
-- テレメトリ関連 (ANONYMIZED_TELEMETRY 等) は不要
+| 環境変数 | 説明 |
+|---|---|
+| `WINDOWS_MCP_BACKGROUND` | 背面モード制御。未設定時は呼び出しごとの `headed=true` のみ入力許可。`1`/`true`/`on` で `headed=true` も拒否、`0`/`false`/`off` で常に入力許可 |
+| `WINDOWS_MCP_SCREENSHOT_SCALE` | スクリーンショット・録画に追加適用する縮小倍率。既定 `1.0`、`0.1`〜`1.0` にクランプ |
+| `WINDOWS_MCP_SCREENSHOT_BACKEND` | 画面キャプチャバックエンド: `auto`（既定。GDI を先に試し失敗時に DXGI へフォールバック）/ `gdi` / `dxgi` |
+| `WINDOWS_MCP_PROFILE_SNAPSHOT` | `1`/`true`/`yes`/`on` で `Snapshot` のステージ別タイミングを stderr へ出力 |
+| `WINDOWS_MCP_INPUT_SETTLE_MS` | 入力操作後の待機時間（ms）。既定 `20`、`0`〜`5000` にクランプ |
+| `WINDOWS_MCP_CLICK_HOLD_MS` | クリック時のボタン押下時間（ms）。既定 `15`、`0`〜`1000` にクランプ |
+| `WINDOWS_MCP_INPUT_OVERLAY` | `0`/`false`/`off` で実入力中に表示する赤い枠線オーバーレイを無効化（キャプチャ対象からは除外） |
+| `WINDOWS_MCP_SESSION_BADGE` | `0`/`false`/`off` で操作中ウィンドウ上端（または画面右下）に表示するセッションバッジを無効化（操作後 15 秒で消灯、キャプチャ対象からは除外） |
+| `WINDOWS_MCP_SESSION_LABEL` | セッションバッジと監査ログに出すラベル名。既定は起動ディレクトリ名とセッション id（または PID）の先頭 |
+| `WINDOWS_MCP_DISABLED_TOOLS` | 無効化するツール名のカンマ区切りリスト（大小文字無視） |
+| `WINDOWS_MCP_AUDIT_LOG` | JSONL 形式の監査ログ出力先パス（タイムスタンプ、セッションラベル、ツール名、成否を記録） |
+| `WINDOWS_MCP_ALLOW_SENSITIVE_FILES` | `1` を設定すると `FileSystem` での機密ファイル名へのアクセスを許可 |
 
-## Snapshot 性能設計（Rust 版の本丸）
+---
 
-- UIA IUIAutomation を COM 直呼び。**CacheRequest に必要プロパティ（Name, ControlType, BoundingRectangle, IsEnabled, IsOffscreen, IsKeyboardFocusable, HasKeyboardFocus, AutomationId, ClassName 等）とパターン（Invoke/Value/Toggle/Scroll/SelectionItem/ExpandCollapse）を登録し、FindAll(TreeScope_Subtree or Children, cached) で一括取得**。要素ごとの cross-process 往復を排除する。
-- 通常操作は foreground または明示 window のみ走査し、全ウィンドウ走査は
-  `scope=all` の発見用途に限定する。全ウィンドウの背景要素はリトライせず、
-  すべての走査は共有 deadline を超えない。
-- `WINDOWS_MCP_PROFILE_SNAPSHOT=1` で window enumeration、UIA、image、total の
-  各時間をstderrへ出力する。4K画像処理はrelease profileで測定・運用する。
-- UI操作後の同期には固定秒数のWaitよりWaitForを優先する。
+## Snapshot 性能設計
+
+- UIA の `IUIAutomation` を COM から直接呼び出す。`CacheRequest` に必要プロパティ（`Name`, `ControlType`, `BoundingRectangle`, `IsEnabled`, `IsOffscreen`, `IsKeyboardFocusable`, `HasKeyboardFocus`, `AutomationId`, `ClassName` 等）とパターン（`Invoke`/`Value`/`Toggle`/`Scroll`/`SelectionItem`/`ExpandCollapse`）を登録し、`FindAllBuildCache` で一括取得して要素ごとのクロスプロセス往復を排除する。
+- 通常操作は `foreground` または明示 `window` のみ走査し、全ウィンドウ走査は `scope=all` の発見用途に限定する。全ウィンドウ走査の背景要素はリトライせず、すべての走査は共有期限を超えない。
+- `WINDOWS_MCP_PROFILE_SNAPSHOT=1` で window enumeration、UIA、image、total の各時間を stderr へ出力する。4K 画像処理は release プロファイルで測定・運用する。
+- UI 操作後の同期には固定秒数の `Wait` より `WaitFor` や `InvokeElement` の `wait_for` を優先する。
 - 走査対象ウィンドウは最大 8 スレッドで並列に走査する（各スレッドが自前の MTA と UIA オブジェクトを持つ）。結果は走査対象の順に後処理する。
-- CacheRequest は `AutomationElementMode_None`（読むのはキャッシュ値のみ）。Value もキャッシュし、200 文字に切り詰めて保持する。ClickablePoint もキャッシュから読み、要素ごとの `GetClickablePoint` 往復はしない。
-- リトライ: COM 一時失敗に指数バックオフ（Python 版 THREAD_MAX_RETRIES=3）。
+- `CacheRequest` は `AutomationElementMode_None` とし、キャッシュ値のみを読む。`Value` もキャッシュして 200 文字に切り詰めて保持する。`ClickablePoint` もキャッシュから読み、要素ごとの `GetClickablePoint` 往復はしない。
+- COM の一時失敗には指数バックオフ（0.5s, 1s, 2s、最大 3 回）でリトライする。
 
-
-## Rust 版の保全・検証契約
+## 保全・検証契約
 
 - MCP からの入力操作は操作全体を直列化する。バッチのラベル対象は実行直前にも再検証し、失敗時は完了件数を返す。
-- Snapshot/Screenshot の構造的な引数エラーは isError。App と FileSystem の失敗も isError。そのほかのツールの業務エラーは文字列応答のまま。同期のシステム操作は blocking pool で実行する。
-- FileSystem copy/move は同一実体・親子パスを拒否する。上書き copy は兄弟領域で完成してから置換し、directory move は置換失敗時に元のコピー先を復元する。
-- write/edit は表現不能文字を拒否する。edit は不正バイトを拒否し、元の BOM と BOM が指定するエンコーディングを保持する。
-- list/search は走査 100000 件を上限とし、配下の読取失敗・走査打切りを表示する。再帰 list の show_hidden=false は dot directory 配下へ降りない。content search は sensitive 名・解決先、10 MiB 超、読取不能のファイルをスキップして件数を表示し、マッチ行は 1000 文字まで返す。
+- 同期のシステム操作は blocking pool で実行する。
+- `FileSystem` の `copy`/`move` は同一実体・ハードリンク別名・親子パスを拒否する。上書き `copy` は一時領域で完成してから置換し、ディレクトリ `move` は置換失敗時に元の移動先を復元する。
+- `FileSystem` の `write`/`edit` は表現不能文字を拒否する。`edit` は不正バイトを拒否し、元の BOM と BOM が指定するエンコーディングを保持する。
+- `FileSystem` の `list`/`search` は走査 100,000 件を上限とし、配下の読取失敗・走査打切りを表示する。再帰 `list` の `show_hidden=false` はドットディレクトリ配下へ降りない。`content_pattern` 検索は機密ファイル、10 MiB 超、読取不能のファイルをスキップして件数を表示し、マッチ行は 1,000 文字まで返す。
 - 長文ペーストはテキスト形式だけのクリップボードで使う。外部で変更されたクリップボードは復元で上書きしない。部分到達は再送せずエラー、確認不能は警告付き応答とする。
-- Scrape の HTTP 本文は最大 5 MiB。DOM 応答は前景ウィンドウ由来であり、要求 URL は未検証と表示する。
+- `Scrape` の HTTP 本文は最大 5 MiB とする。DOM 応答は前景ウィンドウ由来であり、要求 URL は未検証と表示する。

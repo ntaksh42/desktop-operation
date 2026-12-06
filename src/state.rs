@@ -87,6 +87,9 @@ pub struct DesktopState {
     /// Top-level windows targeted by the Snapshot. A later Snapshot of any of them
     /// replaces this one.
     pub windows: Vec<isize>,
+    /// Whether the Snapshot swept the whole desktop (`scope=all`), so its
+    /// windows are a list of applications rather than one application.
+    pub whole_desktop: bool,
     pub interactive_nodes: Vec<ElementNode>,
     pub scrollable_nodes: Vec<ElementNode>,
     /// Text the windows showed, so an action can report what changed. Never
@@ -215,6 +218,7 @@ pub(crate) fn snapshot_target(window: isize) -> Option<isize> {
         .iter()
         .rev()
         .find(|state| state.windows.contains(&window))
+        .filter(|state| !state.whole_desktop)
         .and_then(|state| state.windows.first().copied())
 }
 
@@ -408,6 +412,26 @@ mod tests {
         assert_eq!(resolve_label(1), Ok((2, 2)));
         assert_eq!(resolve_label(2), Ok((3, 3)));
         assert_eq!(resolve_label(3), Err("Label 3 out of range".to_string()));
+        clear_state();
+    }
+
+    #[test]
+    fn a_whole_desktop_sweep_names_no_window_to_read_again() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        set_state(DesktopState {
+            windows: vec![10, 11],
+            ..Default::default()
+        });
+        // A popup of an application is read with the window it was taken of.
+        assert_eq!(snapshot_target(11), Some(10));
+        set_state(DesktopState {
+            windows: vec![20, 21],
+            whole_desktop: true,
+            ..Default::default()
+        });
+        // Another application of the sweep is read on its own.
+        assert_eq!(snapshot_target(21), None);
         clear_state();
     }
 

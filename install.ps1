@@ -48,7 +48,19 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = $PSScriptRoot
 $Repository = 'ntaksh42/desktop-operation'
-$AssetName = 'desktop-operation-windows-x64.zip'
+# The archive built for this computer's processor. PowerShell itself can run
+# emulated as x64 on an ARM64 computer, so ask the OS rather than the process.
+$osArchitecture = try {
+    [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+} catch {
+    if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+}
+$AssetName = if ($osArchitecture -match 'arm64') {
+    'desktop-operation-windows-arm64.zip'
+} else {
+    'desktop-operation-windows-x64.zip'
+}
+$X64AssetName = 'desktop-operation-windows-x64.zip'
 
 # 1. Obtain the release binary. Three sources, see .DESCRIPTION.
 #    Debug builds are too slow for 4K screenshots, so this is always a release build.
@@ -70,7 +82,16 @@ try {
         $prevProgress = $ProgressPreference
         $ProgressPreference = 'SilentlyContinue'
         try {
-            Invoke-WebRequest -Uri "$downloadUrl/$AssetName" -OutFile $zipPath -UseBasicParsing
+            try {
+                Invoke-WebRequest -Uri "$downloadUrl/$AssetName" -OutFile $zipPath -UseBasicParsing
+            } catch {
+                # Releases before ARM64 builds have only the x64 archive, which
+                # Windows on ARM runs emulated.
+                if ([int]$_.Exception.Response.StatusCode -ne 404 -or $AssetName -eq $X64AssetName) { throw }
+                $zipPath = Join-Path $downloadRoot $X64AssetName
+                Write-Host "No ARM64 build in this release; downloading $downloadUrl/$X64AssetName"
+                Invoke-WebRequest -Uri "$downloadUrl/$X64AssetName" -OutFile $zipPath -UseBasicParsing
+            }
         } catch {
             if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
             $legacyAsset = $true

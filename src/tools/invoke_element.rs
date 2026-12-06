@@ -356,6 +356,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             continue;
         }
         let owner = window::root_window(element.owner_handle);
+        crate::badge::set_target(owner);
         match owners.iter().position(|(known, _)| *known == owner) {
             Some(index) => {
                 let last = owners.remove(index);

@@ -32,9 +32,10 @@ reuse an existing `target\release` binary.
 
 ## Release
 
-Pushing a `v*` tag builds on Windows and publishes
-`desktop-operation-windows-x64.zip` (binary + skill + installer) to GitHub
-Releases, which is what `-FromRelease` downloads.
+Pushing a `v*` tag builds on Windows x64 and ARM64 runners and publishes
+`desktop-operation-windows-x64.zip` and `desktop-operation-windows-arm64.zip`
+(binary + skill + installer) to GitHub Releases. `-FromRelease` downloads the
+one for the computer's processor.
 
 ```powershell
 git tag v0.2.0 && git push origin v0.2.0
@@ -74,7 +75,9 @@ keep image context and memory usage bounded.
 | --- | --- |
 | `WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1` | Allows FileSystem access to sensitive names such as `.env*`, `id_rsa*`, `*.pem`, `*.key`, `*.pfx`, and `credentials*`. Access is denied by default. |
 | `WINDOWS_MCP_DISABLED_TOOLS` | Comma-separated tool names to disable, matched case-insensitively. |
-| `WINDOWS_MCP_AUDIT_LOG` | JSONL audit-log path. Each call records only its timestamp, tool name, and success status. |
+| `WINDOWS_MCP_AUDIT_LOG` | JSONL audit-log path. Each call records only its timestamp, session label, tool name, and success status. |
+| `WINDOWS_MCP_SESSION_LABEL` | The name this server shows on its session badge and writes to the audit log. Defaults to the folder the server started in, followed by the start of the client's session id (or the process id). |
+| `WINDOWS_MCP_SESSION_BADGE` | Set to `0`, `false`, or `off` to hide the badge that names the session and tool while a UI tool runs. It sits on the upper edge of the window being acted on, or in the lower right corner when a call names no window, and stays dimmed for 15 seconds after the last call, or until that window closes. Each session gets its own color. Like the input border, it never appears in Screenshot or Snapshot output. |
 | `WINDOWS_MCP_INPUT_SETTLE_MS` | Delay in milliseconds after input actions. Defaults to `20`; values are clamped to `0`–`5000`. |
 | `WINDOWS_MCP_INPUT_OVERLAY` | Set to `0`, `false`, or `off` to suppress the red border shown while the server injects input. The border marks "hands off the desktop": concurrent manual input steals focus mid-action and invalidates DXGI desktop duplication, which then returns black frames. It is excluded from capture, so it never appears in Screenshot or Snapshot output. |
 | `WINDOWS_MCP_BACKGROUND` | By default the server moves the cursor, sends keys, and takes focus only for calls that pass `headed=true`. Set to `1`, `true`, or `on` to refuse `headed` as well, or to `0`, `false`, or `off` to use mouse and keyboard input for every call. See [Background mode](#background-mode). |

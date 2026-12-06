@@ -71,7 +71,7 @@ Input errors distinguish invalid scope combinations and timeout ranges. Invocati
 - Interactive UIA tests remain ignored unless an interactive Windows desktop is available.
 - `cargo test`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo build --release` validate the implementation.
 - Before/after profiling records metadata-only Snapshot, foreground UI-tree Snapshot, all-window Snapshot, and Screenshot timings.
-- A manual Claude E2E check uses the structured profile location and `InvokeElement` for the Settings menu item, then verifies settings content with a foreground Snapshot. Claude's UIA provider advertises ExpandCollapse for the profile button but does not open the popup when that pattern is called, so that one provider-specific step uses the existing validated Click path.
+- A manual end-to-end check uses a structured menu trigger location and `InvokeElement` for a Settings menu item, then verifies settings content with a foreground Snapshot. For UIA providers that advertise ExpandCollapse on a trigger button without opening the popup when that pattern is called, that provider-specific step uses the existing validated Click path.
 
 ## Success criteria
 

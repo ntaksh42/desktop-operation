@@ -16,9 +16,18 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build:
     # Same constraint as the CI workflow: this crate only builds on Windows.
-    runs-on: windows-latest
+    # Each architecture builds and tests on its own runner, so the ARM64 tests
+    # run natively instead of not at all.
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
 
     steps:
     # Checking out the requested tag makes a missing tag fail here, before any
@@ -43,6 +52,16 @@ jobs:
         }
         "tag=$tag" >> $env:GITHUB_OUTPUT
 
+    # The Windows ARM64 runner image does not ship Rust.
+    - name: Install Rust
+      shell: pwsh
+      run: |
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+          Invoke-WebRequest https://win.rustup.rs/aarch64 -OutFile rustup-init.exe
+          ./rustup-init.exe -y --profile minimal --default-toolchain stable
+          "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+        }
+
     - name: Build release binary
       run: cargo build --release --verbose
 
@@ -62,15 +81,32 @@ jobs:
         $skill = Join-Path $stage 'skills/desktop-operation'
         New-Item -ItemType Directory -Force -Path $skill | Out-Null
         Copy-Item '.claude/skills/desktop-operation/*' $skill -Recurse -Force
-        Compress-Archive -Path "$stage/*" -DestinationPath 'dist/desktop-operation-windows-x64.zip' -Force
+        Compress-Archive -Path "$stage/*" -DestinationPath 'dist/desktop-operation-windows-${{ matrix.arch }}.zip' -Force
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: desktop-operation-windows-${{ matrix.arch }}
+        path: dist/desktop-operation-windows-${{ matrix.arch }}.zip
+        if-no-files-found: error
+
+  # One release with both archives, made only when both builds passed.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
 
     - name: Publish release
-      shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.event.inputs.tag || github.ref_name }}
       run: |
-        gh release create '${{ steps.tag.outputs.tag }}' `
-          'dist/desktop-operation-windows-x64.zip' `
-          --repo '${{ github.repository }}' `
-          --title '${{ steps.tag.outputs.tag }}' `
+        gh release create "$TAG" \
+          dist/desktop-operation-windows-x64.zip \
+          dist/desktop-operation-windows-arm64.zip \
+          --repo '${{ github.repository }}' \
+          --title "$TAG" \
           --generate-notes

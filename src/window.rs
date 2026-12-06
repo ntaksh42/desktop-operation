@@ -32,7 +32,7 @@ pub struct WindowInfo {
 }
 
 /// Classes belonging to shell chrome (desktop, taskbar), excluded from enumeration.
-const EXCLUDED_CLASSES: &[&str] = &["Progman", "Shell_TrayWnd"];
+const EXCLUDED_CLASSES: &[&str] = &["Progman", "Shell_TrayWnd", crate::badge::CLASS_NAME];
 
 /// Enumerates visible, titled top-level windows, skipping desktop/taskbar shell windows.
 pub fn list_windows() -> Vec<WindowInfo> {
