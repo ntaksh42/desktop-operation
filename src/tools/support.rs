@@ -94,10 +94,13 @@ pub(crate) fn resolve_label_value(label: i64) -> Result<state::ElementNode, Stri
         return Err(format!("Label {label} out of range"));
     }
     let label = label as u64;
-    if label >= (1u64 << 32) {
-        return state::resolve_element(label);
-    }
-    state::resolve_label_node(label as usize)
+    let node = if label >= (1u64 << 32) {
+        state::resolve_element(label)
+    } else {
+        state::resolve_label_node(label as usize)
+    }?;
+    crate::badge::set_target(node.owner_handle);
+    Ok(node)
 }
 
 /// Resolves a UI element `label` to coordinates, rejecting negative labels
