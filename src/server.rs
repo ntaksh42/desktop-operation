@@ -17,6 +17,10 @@ use std::time::Duration;
 
 use crate::background;
 use crate::deadline::{self, BASE_LIMIT, Outcome, Stall};
+
+/// How long a call runs before a dialog of the application it involves ends
+/// the wait for it (see `deadline::run_watched`).
+const DIALOG_GRACE: Duration = Duration::from_secs(2);
 use crate::delivery::{self, Disposition};
 use crate::params::{BoolOrString, opt_bool};
 use crate::tool_policy::{ToolCall, wait_for_observers, with_input_lock};
@@ -147,17 +151,19 @@ async fn run_action<T: Send + 'static>(
     limit: Duration,
     tool: fn(T) -> Result<String, String>,
 ) -> Result<CallToolResult, McpError> {
-    let (result, disposition) = match deadline::run(limit, move || act_tracked(params, tool)).await
-    {
-        Outcome::Done(done) => done,
-        Outcome::Panicked(error) => (
-            Err(format!("{name} tool panicked: {error}")),
-            Disposition::DeliveryUncertain,
-        ),
-        Outcome::TimedOut(stall) => {
-            return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
-        }
-    };
+    let (result, disposition) =
+        match deadline::run_watched(limit, Some(DIALOG_GRACE), move || act_tracked(params, tool))
+            .await
+        {
+            Outcome::Done(done) => done,
+            Outcome::Panicked(error) => (
+                Err(format!("{name} tool panicked: {error}")),
+                Disposition::DeliveryUncertain,
+            ),
+            Outcome::TimedOut(stall) => {
+                return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
+            }
+        };
     let data = structured(&result, disposition);
     let result = match result {
         Ok(message) => Ok(with_disposition(message, disposition)),
@@ -233,7 +239,9 @@ impl DesktopOperationServer {
         } else {
             0.0
         });
-        let outcome = match deadline::run(limit, move || {
+        // A wait the caller asked for can be for a dialog.
+        let early = (!waits).then_some(DIALOG_GRACE);
+        let outcome = match deadline::run_watched(limit, early, move || {
             params
                 .run(invoke_element::act)
                 .map(|acted| acted.map_or_else(|refused| refused, invoke_element::Acted::observe))
@@ -358,11 +366,14 @@ impl DesktopOperationServer {
         Parameters(CaretInfoParams {}): Parameters<CaretInfoParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("CaretInfo");
-        let result = match deadline::run(BASE_LIMIT, caret_info::caret_info).await {
-            Outcome::Done(result) => result,
-            Outcome::Panicked(error) => Err(format!("CaretInfo tool panicked: {error}")),
-            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
-        };
+        let result =
+            match deadline::run_watched(BASE_LIMIT, Some(DIALOG_GRACE), caret_info::caret_info)
+                .await
+            {
+                Outcome::Done(result) => result,
+                Outcome::Panicked(error) => Err(format!("CaretInfo tool panicked: {error}")),
+                Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+            };
         as_call_result(result, audit)
     }
 
@@ -547,12 +558,15 @@ impl DesktopOperationServer {
         if let Err(error) = snapshot::validate_params(&params) {
             return as_call_result(Err(error), audit);
         }
-        let limit = limit_after(params.timeout_ms.unwrap_or(8_000) as f64 / 1000.0);
-        let result = match deadline::run(limit, move || snapshot::snapshot(&params)).await {
-            Outcome::Done(result) => result,
-            Outcome::Panicked(error) => Err(format!("Snapshot tool panicked: {error}")),
-            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
-        };
+        let budget = Duration::from_millis(params.timeout_ms.unwrap_or(8_000));
+        let limit = BASE_LIMIT + budget;
+        let early = Some(budget + DIALOG_GRACE);
+        let result =
+            match deadline::run_watched(limit, early, move || snapshot::snapshot(&params)).await {
+                Outcome::Done(result) => result,
+                Outcome::Panicked(error) => Err(format!("Snapshot tool panicked: {error}")),
+                Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+            };
         audit.finish(result.is_ok());
         match result {
             Ok(output) => {
