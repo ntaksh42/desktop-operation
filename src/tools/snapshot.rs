@@ -399,10 +399,18 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
 pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<SnapshotResult, String> {
     let handle = match query {
         Some(_) => None,
-        None => Some(
-            state::latest_target()
-                .ok_or("No Snapshot names a window yet; pass window with the window's title")?,
-        ),
+        None => {
+            let target = state::latest_target()
+                .ok_or("No Snapshot names a window yet; pass window with the window's title")?;
+            if !crate::window::exists(target) {
+                return Err(
+                    "The window of the latest Snapshot is closed; pass window with the title of \
+                     the one to look in"
+                        .to_string(),
+                );
+            }
+            Some(target)
+        }
     };
     let use_dom = handle.is_some_and(state::last_used_dom);
     let params = SnapshotParams {

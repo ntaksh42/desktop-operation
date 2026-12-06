@@ -214,12 +214,11 @@ pub(crate) fn snapshot_target(window: isize) -> Option<isize> {
         .and_then(|state| state.windows.first().copied())
 }
 
-/// The window the latest kept Snapshot was taken of, while it is open.
+/// The window the latest kept Snapshot was taken of.
 pub(crate) fn latest_target() -> Option<isize> {
     state_lock()
         .last()
         .and_then(|state| state.windows.first().copied())
-        .filter(|window| crate::window::exists(*window))
 }
 
 pub(crate) fn last_used_dom(handle: isize) -> bool {
@@ -242,7 +241,7 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
     }
     let stale = || {
         format!(
-            "Element id {id} is stale: its Snapshot is no longer retained.              Call Snapshot for that window and use a new id."
+            "Element id {id} is stale: its Snapshot is no longer retained. Call Snapshot for that window and use a new id, or act on it with find."
         )
     };
     let Some(state) = kept
