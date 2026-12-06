@@ -8,6 +8,7 @@
 
 pub mod apps;
 pub mod background;
+pub mod badge;
 pub mod capture;
 pub mod delivery;
 pub mod display;
