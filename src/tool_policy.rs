@@ -2,18 +2,55 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
+use std::time::Duration;
+
+use crate::deadline::{self, Call};
 
 static AUDIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static INPUT_LOCK: Mutex<()> = Mutex::new(());
-/// Processes whose reaction to an action is still being read.
-static OBSERVED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The call holding the input lock, when it runs under `deadline::run`.
+static INPUT_HOLDER: Mutex<Option<Arc<Call>>> = Mutex::new(None);
+/// Processes whose reaction to an action is still being read, with the call
+/// reading it.
+static OBSERVED: Mutex<Vec<(u32, Option<Arc<Call>>)>> = Mutex::new(Vec::new());
 static OBSERVED_LESS: Condvar = Condvar::new();
 
+/// How often a call waiting on another rechecks whether that one was abandoned.
+const ABANDON_POLL: Duration = Duration::from_millis(50);
+
+fn abandoned(call: &Option<Arc<Call>>) -> bool {
+    call.as_ref().is_some_and(|call| call.is_abandoned())
+}
+
 /// Serialize complete MCP input operations, without locking their nested helpers.
+///
+/// A call holding the lock past its limit is stuck in an application, not
+/// sending input, so the calls after it go ahead without the lock: one of
+/// them may be what answers the dialog it waits on.
 pub fn with_input_lock<T>(operation: impl FnOnce() -> T) -> T {
-    let _guard = INPUT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    operation()
+    loop {
+        let guard = match INPUT_LOCK.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(_guard) = guard {
+            *INPUT_HOLDER.lock().unwrap_or_else(PoisonError::into_inner) = deadline::current();
+            struct Release;
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    *INPUT_HOLDER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                }
+            }
+            let _release = Release;
+            return operation();
+        }
+        if abandoned(&INPUT_HOLDER.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return operation();
+        }
+        std::thread::sleep(ABANDON_POLL);
+    }
 }
 
 /// Keeps other calls from acting on some processes until it is dropped, so that
@@ -21,15 +58,16 @@ pub fn with_input_lock<T>(operation: impl FnOnce() -> T) -> T {
 /// is taken under the input lock and outlives it: a call that waits for one
 /// application's answer does not hold up calls to the others.
 #[derive(Debug)]
-pub struct Observation(Vec<u32>);
+pub struct Observation(Vec<u32>, Option<Arc<Call>>);
 
 impl Observation {
     pub fn begin(processes: Vec<u32>) -> Self {
+        let call = deadline::current();
         OBSERVED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(&processes);
-        Self(processes)
+            .extend(processes.iter().map(|&process| (process, call.clone())));
+        Self(processes, call)
     }
 }
 
@@ -37,7 +75,14 @@ impl Drop for Observation {
     fn drop(&mut self) {
         let mut observed = OBSERVED.lock().unwrap_or_else(PoisonError::into_inner);
         for process in &self.0 {
-            if let Some(index) = observed.iter().position(|known| known == process) {
+            if let Some(index) = observed.iter().position(|(known, call)| {
+                known == process
+                    && match (call, &self.1) {
+                        (Some(call), Some(mine)) => Arc::ptr_eq(call, mine),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }) {
                 observed.swap_remove(index);
             }
         }
@@ -46,15 +91,19 @@ impl Drop for Observation {
 }
 
 /// Waits until `process` may be acted on, or with `None` every process, for
-/// input that can reach any of them.
+/// input that can reach any of them. A call abandoned past its limit holds
+/// up nothing.
 pub fn wait_for_observers(process: Option<u32>) {
-    let observed = OBSERVED.lock().unwrap_or_else(PoisonError::into_inner);
-    let _observed = OBSERVED_LESS
-        .wait_while(observed, |observed| match process {
-            Some(process) => observed.contains(&process),
-            None => !observed.is_empty(),
-        })
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut observed = OBSERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    while observed
+        .iter()
+        .any(|(known, call)| process.is_none_or(|process| *known == process) && !abandoned(call))
+    {
+        observed = OBSERVED_LESS
+            .wait_timeout(observed, ABANDON_POLL)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
 }
 
 #[derive(Debug)]

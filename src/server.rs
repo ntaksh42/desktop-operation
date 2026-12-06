@@ -13,7 +13,10 @@ use rmcp::{
 
 use serde::Deserialize;
 
+use std::time::Duration;
+
 use crate::background;
+use crate::deadline::{self, BASE_LIMIT, Outcome, Stall};
 use crate::delivery::{self, Disposition};
 use crate::params::{BoolOrString, opt_bool};
 use crate::tool_policy::{ToolCall, wait_for_observers, with_input_lock};
@@ -96,6 +99,35 @@ fn as_call_result(
     }
 }
 
+/// Answers a call abandoned past its limit with what the desktop showed: the
+/// dialogs waiting for an answer, and a picture of the first.
+fn timed_out(
+    stall: Stall,
+    disposition: Option<Disposition>,
+    audit: ToolCall,
+) -> Result<CallToolResult, McpError> {
+    audit.finish(false);
+    let text = match disposition {
+        Some(disposition) => with_disposition(stall.text.clone(), disposition),
+        None => stall.text.clone(),
+    };
+    let mut content = vec![ContentBlock::text(text)];
+    if let Some(png) = stall.png {
+        content.push(ContentBlock::image(BASE64.encode(png), "image/png"));
+    }
+    let mut result = CallToolResult::error(content);
+    if let Some(disposition) = disposition {
+        result.structured_content = Some(structured(&Err(stall.text), disposition));
+    }
+    Ok(result)
+}
+
+/// How long a call may take: [`BASE_LIMIT`] past the seconds it was asked to
+/// wait.
+fn limit_after(seconds: f64) -> Duration {
+    BASE_LIMIT + Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::ZERO)
+}
+
 /// Runs an action tool with input allowed or not, and judges whether what it
 /// sent reached the application.
 fn act_tracked<T>(
@@ -112,16 +144,20 @@ async fn run_action<T: Send + 'static>(
     name: &'static str,
     audit: ToolCall,
     params: Headed<T>,
+    limit: Duration,
     tool: fn(T) -> Result<String, String>,
 ) -> Result<CallToolResult, McpError> {
-    let (result, disposition) = tokio::task::spawn_blocking(move || act_tracked(params, tool))
-        .await
-        .unwrap_or_else(|error| {
-            (
-                Err(format!("{name} tool panicked: {error}")),
-                Disposition::DeliveryUncertain,
-            )
-        });
+    let (result, disposition) = match deadline::run(limit, move || act_tracked(params, tool)).await
+    {
+        Outcome::Done(done) => done,
+        Outcome::Panicked(error) => (
+            Err(format!("{name} tool panicked: {error}")),
+            Disposition::DeliveryUncertain,
+        ),
+        Outcome::TimedOut(stall) => {
+            return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
+        }
+    };
     let data = structured(&result, disposition);
     let result = match result {
         Ok(message) => Ok(with_disposition(message, disposition)),
@@ -191,19 +227,28 @@ impl DesktopOperationServer {
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("InvokeElement");
         // Other applications can be acted on while this one's answer is awaited.
-        let outcome = tokio::task::spawn_blocking(move || {
+        let waits = params.params.wait_for.is_some() || params.params.wait_for_gone.is_some();
+        let limit = limit_after(if waits {
+            params.params.wait_timeout.unwrap_or(10.0)
+        } else {
+            0.0
+        });
+        let outcome = match deadline::run(limit, move || {
             params
                 .run(invoke_element::act)
                 .map(|acted| acted.map_or_else(|refused| refused, invoke_element::Acted::observe))
         })
         .await
-        .map_err(|e| {
-            (
-                format!("InvokeElement tool panicked: {e}"),
+        {
+            Outcome::Done(outcome) => outcome.map_err(|error| (error, Disposition::NotDelivered)),
+            Outcome::Panicked(error) => Err((
+                format!("InvokeElement tool panicked: {error}"),
                 Disposition::DeliveryUncertain,
-            )
-        })
-        .and_then(|outcome| outcome.map_err(|error| (error, Disposition::NotDelivered)));
+            )),
+            Outcome::TimedOut(stall) => {
+                return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
+            }
+        };
         match outcome {
             Ok(outcome) => {
                 let disposition = outcome.disposition;
@@ -266,9 +311,12 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<WaitForParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("WaitFor");
-        let result = tokio::task::spawn_blocking(move || wait_for::wait_for(params))
-            .await
-            .unwrap_or_else(|e| Err(format!("WaitFor tool panicked: {e}")));
+        let limit = limit_after(params.timeout.unwrap_or(10.0));
+        let result = match deadline::run(limit, move || wait_for::wait_for(params)).await {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("WaitFor tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         as_call_result(result, audit)
     }
 
@@ -281,7 +329,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<ClickParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Click");
-        run_action("Click", audit, params, click::click).await
+        run_action("Click", audit, params, BASE_LIMIT, click::click).await
     }
 
     #[tool(
@@ -310,9 +358,11 @@ impl DesktopOperationServer {
         Parameters(CaretInfoParams {}): Parameters<CaretInfoParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("CaretInfo");
-        let result = tokio::task::spawn_blocking(caret_info::caret_info)
-            .await
-            .unwrap_or_else(|error| Err(format!("CaretInfo tool panicked: {error}")));
+        let result = match deadline::run(BASE_LIMIT, caret_info::caret_info).await {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("CaretInfo tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         as_call_result(result, audit)
     }
 
@@ -325,7 +375,9 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<TypeParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Type");
-        run_action("Type", audit, params, typing::type_text).await
+        // Typed with the keyboard, a long text takes a while.
+        let limit = limit_after(params.params.text.chars().count() as f64 * 0.1);
+        run_action("Type", audit, params, limit, typing::type_text).await
     }
 
     #[tool(
@@ -337,7 +389,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<ScrollParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Scroll");
-        run_action("Scroll", audit, params, scroll::scroll).await
+        run_action("Scroll", audit, params, BASE_LIMIT, scroll::scroll).await
     }
 
     #[tool(
@@ -349,7 +401,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<MoveParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Move");
-        run_action("Move", audit, params, move_mouse::move_mouse).await
+        run_action("Move", audit, params, BASE_LIMIT, move_mouse::move_mouse).await
     }
 
     #[tool(
@@ -361,7 +413,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<ShortcutParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Shortcut");
-        run_action("Shortcut", audit, params, shortcut::shortcut).await
+        run_action("Shortcut", audit, params, BASE_LIMIT, shortcut::shortcut).await
     }
 
     #[tool(
@@ -373,7 +425,14 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<MultiSelectParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("MultiSelect");
-        run_action("MultiSelect", audit, params, multi_select::multi_select).await
+        run_action(
+            "MultiSelect",
+            audit,
+            params,
+            BASE_LIMIT,
+            multi_select::multi_select,
+        )
+        .await
     }
 
     #[tool(
@@ -385,7 +444,14 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<MultiEditParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("MultiEdit");
-        run_action("MultiEdit", audit, params, multi_edit::multi_edit).await
+        run_action(
+            "MultiEdit",
+            audit,
+            params,
+            BASE_LIMIT * 3,
+            multi_edit::multi_edit,
+        )
+        .await
     }
 
     #[tool(
@@ -434,9 +500,12 @@ impl DesktopOperationServer {
         if let Err(error) = screenshot::validate_params(&params) {
             return as_call_result(Err(error), audit);
         }
-        let result = tokio::task::spawn_blocking(move || screenshot::screenshot(&params))
-            .await
-            .unwrap_or_else(|e| Err(format!("Screenshot tool panicked: {e}")));
+        let result = match deadline::run(BASE_LIMIT, move || screenshot::screenshot(&params)).await
+        {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("Screenshot tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         audit.finish(result.is_ok());
         match result {
             Ok(output) => Ok(CallToolResult::success(vec![
@@ -478,9 +547,12 @@ impl DesktopOperationServer {
         if let Err(error) = snapshot::validate_params(&params) {
             return as_call_result(Err(error), audit);
         }
-        let result = tokio::task::spawn_blocking(move || snapshot::snapshot(&params))
-            .await
-            .unwrap_or_else(|e| Err(format!("Snapshot tool panicked: {e}")));
+        let limit = limit_after(params.timeout_ms.unwrap_or(8_000) as f64 / 1000.0);
+        let result = match deadline::run(limit, move || snapshot::snapshot(&params)).await {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("Snapshot tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         audit.finish(result.is_ok());
         match result {
             Ok(output) => {
@@ -582,7 +654,7 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<AppParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("App");
-        run_action("App", audit, params, app::app).await
+        run_action("App", audit, params, BASE_LIMIT, app::app).await
     }
 
     #[tool(

@@ -320,9 +320,114 @@ fn has_visible_child(window: HWND) -> bool {
     found
 }
 
+/// A standard dialog box on screen, read with window messages.
+pub(crate) struct Dialog {
+    pub handle: isize,
+    pub pid: u32,
+    pub title: String,
+    /// Its static text, lines joined with spaces.
+    pub text: String,
+    pub buttons: Vec<String>,
+}
+
+/// The visible standard dialog boxes (`#32770`) on the desktop, such as the
+/// message boxes that applications wait on.
+pub(crate) fn dialogs() -> Vec<Dialog> {
+    crate::window::all_top_level()
+        .into_iter()
+        .map(|handle| HWND(handle as *mut core::ffi::c_void))
+        .filter(|&window| unsafe { IsWindowVisible(window) }.as_bool())
+        .filter(|&window| class_name(window) == "#32770")
+        .map(|window| {
+            let mut children: Vec<HWND> = Vec::new();
+            unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
+                let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
+                list.push(child);
+                BOOL(1)
+            }
+            unsafe {
+                let _ = EnumChildWindows(
+                    Some(window),
+                    Some(collect),
+                    LPARAM(&mut children as *mut Vec<HWND> as isize),
+                );
+            }
+            let mut text = Vec::new();
+            let mut buttons = Vec::new();
+            for child in children {
+                if !unsafe { IsWindowVisible(child) }.as_bool() {
+                    continue;
+                }
+                let Some(label) = window_text(child).map(|label| strip_mnemonic(&label)) else {
+                    continue;
+                };
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                if label.is_empty() {
+                    continue;
+                }
+                match role_of(&class_name(child), style(child)) {
+                    Some(Role::Button) => buttons.push(label),
+                    Some(Role::Label) => text.push(label),
+                    _ => {}
+                }
+            }
+            Dialog {
+                handle: window.0 as isize,
+                pid: crate::window::process_id(window.0 as isize),
+                title: window_text(window).unwrap_or_default(),
+                text: shorten(&text.join(" ")),
+                buttons,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    fn a_message_box_is_read_with_its_text_and_buttons() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MB_OKCANCEL, MessageBoxW, PostMessageW, WM_CLOSE,
+        };
+        use windows::core::w;
+        let shown = std::thread::spawn(|| unsafe {
+            MessageBoxW(
+                None,
+                w!("Save the changes?"),
+                w!("Deadline dialog test"),
+                MB_OKCANCEL,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let dialog = loop {
+            if let Some(dialog) = dialogs()
+                .into_iter()
+                .find(|dialog| dialog.title == "Deadline dialog test")
+            {
+                break dialog;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the message box was not found"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(dialog.handle as *mut core::ffi::c_void)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        shown.join().unwrap();
+        assert_eq!(dialog.text, "Save the changes?");
+        assert_eq!(dialog.buttons.len(), 2, "{:?}", dialog.buttons);
+        assert_eq!(dialog.pid, std::process::id());
+    }
 
     #[test]
     fn mnemonics_are_removed_and_doubled_ampersands_kept() {

@@ -25,6 +25,11 @@ Windows デスクトップ自動化のための MCP サーバー `desktop-operat
     - `delivered_unverified`: 送ったが、結果を読み返していないか、読み返した結果が求めたものと違う。マウスとキーボードの入力は常にこれになる。
     - `partially_delivered`: 複数の操作のうち、前のものを送った後で次の操作が送る前に失敗した。
     - `delivery_uncertain`: 届いたかどうか分からない。
+- 画面を読む・操作するツール（上記 9 つと `Snapshot`、`Screenshot`、`WaitFor`、`CaretInfo`）の 1 回の呼び出しには上限時間を設ける。
+  - 上限は 20 秒に、呼び出しが指定した待ち時間（`InvokeElement` の `wait_timeout`、`WaitFor` の `timeout`、`Snapshot` の `timeout_ms`）を足したものとする。`Type` は 1 文字につき 0.1 秒を足し、`MultiEdit` は 60 秒とする。
+  - 上限を過ぎた呼び出しは、結果を待たずに `isError` で返す。表示文には、そのとき画面にある標準ダイアログ（`#32770`）のタイトル、本文、ボタン名を書き、最初のダイアログの画像を添える。操作系ツールの disposition は `delivery_uncertain` とする。
+  - 打ち切った呼び出しはスレッド上で動き続ける。その呼び出しが持つ入力ロックと、操作対象のプロセスに対する待たせは、後続の呼び出しを止めない。
+  - 打ち切った呼び出しが終わるまで、見つけたダイアログのプロセスは UI Automation を使わず、ウィンドウメッセージで読んで操作する。
 - 曖昧一致（fuzzy マッチ）のしきい値は次のとおりとする。
   - `App` のアプリ名検索とウィンドウタイトル検索は score_cutoff 70。ウィンドウ検索ではクエリがタイトル以下の長さのときに `partial_ratio` も併用し、同点なら最短のタイトルを採用する。
   - `Process` の `list` モードでの名前フィルタは `partial_ratio > 60`。

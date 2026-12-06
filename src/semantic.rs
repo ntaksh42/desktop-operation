@@ -334,6 +334,7 @@ pub(crate) fn has_unfinished_call(pid: u32) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains(&pid)
+        || crate::deadline::is_stalled(pid)
 }
 
 /// [`send`] with the windows open before it already known.
