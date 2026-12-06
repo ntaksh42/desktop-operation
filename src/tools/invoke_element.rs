@@ -158,6 +158,8 @@ pub struct Acted {
     text_poll_budget: Option<Duration>,
     /// Whether the last element acted on was a window's close button.
     closes: bool,
+    /// Controls the action brought up, with ids kept for acting on them.
+    controls: Vec<ElementNode>,
     _observation: Observation,
 }
 
@@ -272,6 +274,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         wait_timeout,
         text_poll_budget,
         closes,
+        controls: Vec::new(),
         _observation: Observation::begin(processes),
     })
 }
@@ -343,7 +346,10 @@ impl Acted {
                 }
                 let read = read.take_if(|_| *window == owner);
                 let report = text_change_report(*window, self.before.as_ref(), patience, read);
-                self.messages.push(report);
+                self.messages.push(report.text);
+                self.messages
+                    .extend(describe_new_controls(&report.controls));
+                self.controls.extend(report.controls);
             }
             // A menu closes before the dialog its item opens is up.
             if !self.closes && !window::is_shown(owner) && self.opened().is_empty() {
@@ -420,6 +426,17 @@ impl Acted {
     fn finish(self, outcome: &str, opened: &[String]) -> Outcome {
         let message = self.messages.join("\n");
         let disposition = disposition(&self.steps, self.failed);
+        let new_elements: Vec<_> = self
+            .controls
+            .iter()
+            .map(|control| {
+                json!({
+                    "element_id": control.element_id,
+                    "control_type": control.control_type,
+                    "name": control.name,
+                })
+            })
+            .collect();
         Outcome {
             disposition,
             ok: outcome == "completed",
@@ -429,6 +446,7 @@ impl Acted {
                 "elements": self.steps,
                 "waits": self.waits,
                 "opened_windows": opened,
+                "new_elements": new_elements,
             }),
             message,
         }
@@ -514,6 +532,9 @@ const OPEN_PATIENCE: Duration = Duration::from_millis(1000);
 /// Most changed lines to report; a window that redrew wholesale needs a
 /// Snapshot, not a list.
 const MAX_REPORTED_TEXT: usize = 15;
+/// Most new controls to list; past that, the window is a new screen to look at
+/// with Snapshot.
+const MAX_REPORTED_CONTROLS: usize = 25;
 
 /// Whether a control that could be used at the last Snapshot is now listed for
 /// its text, because it was disabled. Its name is nothing new.
@@ -526,45 +547,83 @@ fn was_usable(before: &state::DesktopState, node: &ElementNode) -> bool {
         })
 }
 
-/// Describes the text `owner` shows now that it did not show `before`. `read` is a
-/// capture of it from after the action, which saves the first one here.
+/// What an action's window shows afterwards.
+struct WindowReport {
+    text: String,
+    /// Controls that were not there at the window's last Snapshot. Their ids
+    /// are kept, so they can be acted on without another Snapshot.
+    controls: Vec<ElementNode>,
+}
+
+impl WindowReport {
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            controls: Vec::new(),
+        }
+    }
+}
+
+/// Describes the text `owner` shows now that it did not show `before`, and the
+/// controls it shows that it did not. `read` is a capture of it from after the
+/// action, which saves the first one here.
+///
+/// The last capture is kept as the window's Snapshot, so the ids of the new
+/// controls work at once.
 fn text_change_report(
     owner: isize,
     before: Option<&state::DesktopState>,
     patience: Duration,
     mut read: Option<snapshot::SnapshotResult>,
-) -> String {
+) -> WindowReport {
     let deadline = Instant::now() + patience;
     let seen = before
         .map(|state| window_text(state_nodes(state), &state.value_text, owner))
         .unwrap_or_default();
     let blocked = || !window::is_enabled(owner);
     const BLOCKED: &str = "The window is waiting for a dialog to be answered.";
+    // Read again what the caller's Snapshot read: started from a menu, the
+    // capture would leave out the window behind it, and with it the ids the
+    // caller holds for that window.
+    let target = state::snapshot_target(owner)
+        .filter(|target| window::exists(*target))
+        .unwrap_or(owner);
+    let capture_with_ids = || snapshot::capture_window_with_ids(target);
     let mut first = true;
+    // The last capture that gave the controls ids. A capture `read` hands
+    // over was made for its text only.
+    let mut with_ids = None;
+    // `None` while a dialog blocks the window: its text is not the answer.
     let new_text = loop {
         if !window::exists(owner) {
-            return "The window closed.".to_string();
+            return WindowReport::text("The window closed.");
         }
         if blocked() {
-            return BLOCKED.to_string();
+            break None;
         }
         if !first && Instant::now() >= deadline {
-            break Vec::new();
+            break Some(Vec::new());
         }
         first = false;
-        let capture = read
-            .take()
-            .map_or_else(|| snapshot::capture_window_for_polling(owner), Ok);
+        let (capture, gives_ids) = match read.take() {
+            Some(read) => (Ok(read), false),
+            None => (capture_with_ids(), true),
+        };
         let result = match capture {
             Ok(result) => result,
-            Err(_) if !window::is_shown(owner) => return "The window closed.".to_string(),
+            Err(_) if !window::is_shown(owner) => return WindowReport::text("The window closed."),
             Err(error) => {
-                return format!("Window text: could not be read after the action: {error}");
+                return WindowReport::text(format!(
+                    "Window text: could not be read after the action: {error}"
+                ));
             }
         };
         // The dialog can have opened during the capture.
         if window::exists(owner) && blocked() {
-            return BLOCKED.to_string();
+            if gives_ids {
+                with_ids = Some(result);
+            }
+            break None;
         }
         let now = window_text(
             result
@@ -579,14 +638,93 @@ fn text_change_report(
             .into_iter()
             .filter(|text| !seen.contains(text))
             .collect();
+        if gives_ids {
+            with_ids = Some(result);
+        }
         if !new_text.is_empty() {
-            break new_text;
+            break Some(new_text);
         }
         if deadline.saturating_duration_since(Instant::now()) <= TEXT_CHANGE_INTERVAL {
-            break new_text;
+            break Some(new_text);
         }
         std::thread::sleep(TEXT_CHANGE_INTERVAL);
     };
+    let controls = match with_ids.map_or_else(capture_with_ids, Ok) {
+        Ok(capture) if window::exists(owner) => {
+            let nodes = capture
+                .interactive_nodes
+                .iter()
+                .chain(&capture.scrollable_nodes);
+            let controls = new_controls(nodes, before);
+            snapshot::retain(capture);
+            controls
+        }
+        _ => Vec::new(),
+    };
+    let text = match new_text {
+        None => BLOCKED.to_string(),
+        Some(new_text) => describe_new_text(&new_text),
+    };
+    WindowReport { text, controls }
+}
+
+/// The controls among `nodes` that `before` did not have in the same window,
+/// each once: an application's popup can be listed both under its window and
+/// as a window of its own.
+fn new_controls<'a>(
+    nodes: impl Iterator<Item = &'a ElementNode>,
+    before: Option<&state::DesktopState>,
+) -> Vec<ElementNode> {
+    fn identity(node: &ElementNode) -> (isize, &str, &str, &str) {
+        (
+            window::root_window(node.owner_handle),
+            &node.control_type,
+            &node.name,
+            &node.automation_id,
+        )
+    }
+    let known: std::collections::HashSet<_> = before.map_or_else(Default::default, |before| {
+        before.nodes().map(identity).collect()
+    });
+    let mut controls: Vec<ElementNode> = Vec::new();
+    for node in nodes {
+        // A control with neither name nor automation id cannot be told apart
+        // from its siblings by its line.
+        if node.name.trim().is_empty() && node.automation_id.trim().is_empty() {
+            continue;
+        }
+        let listed = controls.iter().any(|control| {
+            control.control_type == node.control_type
+                && control.name == node.name
+                && control.center == node.center
+        });
+        if !listed && !known.contains(&identity(node)) {
+            controls.push(node.clone());
+        }
+    }
+    controls
+}
+
+/// Lists the controls that came up, for acting on them without a Snapshot.
+fn describe_new_controls(controls: &[ElementNode]) -> Option<String> {
+    if controls.is_empty() {
+        return None;
+    }
+    let mut report = String::from("New controls, ready for InvokeElement:");
+    for control in controls.iter().take(MAX_REPORTED_CONTROLS) {
+        report += "\n  ";
+        report += &snapshot::control_line(control);
+    }
+    let more = controls.len().saturating_sub(MAX_REPORTED_CONTROLS);
+    if more > 0 {
+        report +=
+            &format!("\n  (and {more} more; Snapshot the window with find or role for the rest)");
+    }
+    Some(report)
+}
+
+/// Says which text appeared.
+fn describe_new_text(new_text: &[String]) -> String {
     if new_text.is_empty() {
         return "Window text: no change since the last Snapshot.".to_string();
     }
@@ -751,5 +889,47 @@ mod tests {
         };
         assert!(was_usable(&before, &known));
         assert!(!was_usable(&before, &shown));
+    }
+
+    #[test]
+    fn new_controls_are_those_the_window_did_not_have_listed_once() {
+        let control = |owner: isize, name: &str, center: (i32, i32)| ElementNode {
+            owner_handle: owner,
+            control_type: "menuitem".into(),
+            name: name.into(),
+            center,
+            ..Default::default()
+        };
+        let before = state::DesktopState {
+            interactive_nodes: vec![control(1, "File", (10, 10))],
+            ..Default::default()
+        };
+        let now = [
+            control(1, "File", (10, 10)),
+            control(1, "Save", (20, 40)),
+            // The menu's own window lists the same item again.
+            control(2, "Save", (20, 40)),
+            control(2, "Open", (20, 20)),
+            // Named like a known control, but in another window.
+            control(2, "File", (20, 60)),
+            control(2, "", (20, 80)),
+            ElementNode {
+                automation_id: "Pin".into(),
+                ..control(2, "", (20, 100))
+            },
+        ];
+        let names: Vec<_> = new_controls(now.iter(), Some(&before))
+            .into_iter()
+            .map(|control| (control.owner_handle, control.name))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (1, "Save".into()),
+                (2, "Open".into()),
+                (2, "File".into()),
+                (2, "".into())
+            ]
+        );
     }
 }

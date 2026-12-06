@@ -123,7 +123,7 @@ Errors (not empty results) when the focused element does not support TextPattern
 | wait_for_gone | string? | null | then wait until it no longer does |
 | wait_timeout | float | 10.0 | seconds for both waits, up to 120 |
 | fallback_to_click | bool | false | allow validated coordinate click when no semantic action exists; needs `headed` |
-| report_text | bool? | null | briefly check for new text by default. `true` allows up to 400 ms of polling without another confirmation. `false` skips the text report |
+| report_text | bool? | null | briefly check for new text by default. `true` allows up to 400 ms of polling without another confirmation. `false` skips the text report and the list of new controls |
 
 Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. Use `wait_for` or `wait_for_gone` when the action must produce a delayed result. Element ids stay valid afterwards.
 
