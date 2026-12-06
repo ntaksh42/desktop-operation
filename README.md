@@ -32,9 +32,10 @@ reuse an existing `target\release` binary.
 
 ## Release
 
-Pushing a `v*` tag builds on Windows and publishes
-`desktop-operation-windows-x64.zip` (binary + skill + installer) to GitHub
-Releases, which is what `-FromRelease` downloads.
+Pushing a `v*` tag builds on Windows x64 and ARM64 runners and publishes
+`desktop-operation-windows-x64.zip` and `desktop-operation-windows-arm64.zip`
+(binary + skill + installer) to GitHub Releases. `-FromRelease` downloads the
+one for the computer's processor.
 
 ```powershell
 git tag v0.2.0 && git push origin v0.2.0
