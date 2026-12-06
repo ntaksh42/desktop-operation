@@ -118,7 +118,7 @@ Errors (not empty results) when the focused element does not support TextPattern
 |---|---|---|---|
 | element_id | uint64? | null | from a retained Snapshot or an earlier InvokeElement's new controls; give ids or find/role, not both |
 | element_ids | [uint64]? | null | several ids invoked in order, after element_id; stops at the first failure and reports what ran |
-| action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse; the last four do nothing when the element is already so |
+| action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse / double_click; check, uncheck, expand and collapse do nothing when the element is already so. `double_click` is for a row or picture that acts only when double-clicked, such as a parts list that adds the part to a layout: it selects the row when it can, then posts the double-click message and the release to the window under the element's center. It does not move the cursor, and sends no press first, because a list that gets a posted press starts a drag. A window whose class does not take double-clicks is refused |
 | wait_for | string? | null | then wait until the application shows this text |
 | wait_for_gone | string? | null | then wait until it no longer does |
 | wait_timeout | float | 10.0 | seconds for both waits, up to 120 |

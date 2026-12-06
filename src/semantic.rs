@@ -85,6 +85,9 @@ pub enum ElementAction {
     Expand,
     /// Make sure it is closed; leaves it alone when it is.
     Collapse,
+    /// Double-click it with posted mouse messages, for a row or picture that
+    /// does something only when double-clicked. The cursor does not move.
+    DoubleClick,
 }
 
 /// What an action did.
@@ -155,6 +158,8 @@ const CALL_POLL: Duration = Duration::from_millis(30);
 /// How long a posted click gets to open a window. The click itself gives no
 /// sign of being done.
 const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(50);
+/// How long a row selected before a double-click is left to be taken in.
+const SELECTION_SETTLE: Duration = Duration::from_millis(300);
 
 pub(crate) fn poll_until(timeout: Duration, mut reached: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
@@ -398,6 +403,9 @@ fn begin(identity: &ElementNode) {
 /// Performs `action` on a Snapshot element.
 pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performed, String> {
     begin(identity);
+    if action == ElementAction::DoubleClick {
+        return double_click(identity);
+    }
     if let Some(window) = identity.native_window {
         return perform_native(identity, native_control(identity, window)?, action);
     }
@@ -429,7 +437,91 @@ pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performe
         ElementAction::Uncheck => toggle(element, identity, Some(false)),
         ElementAction::Expand => expand(element, identity, Some(true)),
         ElementAction::Collapse => expand(element, identity, Some(false)),
+        ElementAction::DoubleClick => unreachable!("double-clicks are handled above"),
     }
+}
+
+/// Double-clicks an element by posting mouse messages to the window under its
+/// center. UI Automation has no pattern for it, and some applications act
+/// only on a double-click, such as adding a part to a layout from a list.
+fn double_click(identity: &ElementNode) -> Result<Performed, String> {
+    let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
+    let id = identity.element_id;
+    let name = &identity.name;
+    let (host, (x, y)) = match identity.native_window {
+        Some(window) => {
+            if !identity.owner_is_same() || !window::exists(window) {
+                return Err(refuse(format!("Element {id} ({name:?}) is gone")));
+            }
+            let rect = window::get_window_rect(window)
+                .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is gone")))?;
+            (window, ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2))
+        }
+        None => {
+            let automation = client().map_err(refuse)?;
+            let element = ready_element(&automation, identity)?;
+            let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|error| {
+                refuse(format!("Element {id} ({name:?}) has no place: {error}"))
+            })?;
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return Err(refuse(format!(
+                    "Element {id} ({name:?}) is not shown, so there is nothing to double-click"
+                )));
+            }
+            let host = hosting_window(&automation, &element)
+                .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is in no window")))?;
+            // The first press of a person's double-click selects the row, and
+            // the application then acts on the selected one. That press is not
+            // posted (see `post_double_click`), so the row is selected here.
+            if let Some(item) =
+                pattern::<IUIAutomationSelectionItemPattern>(&element, UIA_SelectionItemPatternId)
+                && !unsafe { item.CurrentIsSelected() }.is_ok_and(|value| value.as_bool())
+            {
+                unsafe { item.Select() }.map_err(|error| {
+                    refuse(format!(
+                        "Element {id} ({name:?}) could not be selected: {error}"
+                    ))
+                })?;
+                // Some applications take in a new selection a moment later and,
+                // doing so, drop a double-click that came in between.
+                std::thread::sleep(SELECTION_SETTLE);
+            }
+            (
+                host,
+                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
+            )
+        }
+    };
+    let root = window::root_window(identity.owner_handle);
+    if !window::is_enabled(root) {
+        return Err(refuse(format!(
+            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog first"
+        )));
+    }
+    let watch = OpenedWindows::since_now(root);
+    crate::native::post_double_click(host, x, y)?;
+    let mut sent = Sent::default();
+    poll_until(POSTED_CLICK_SETTLE, || {
+        sent = watch.look();
+        sent.moved_on()
+    });
+    Ok(sent.done("double_click", None))
+}
+
+/// The window of the element itself, or of the nearest element above it that
+/// has one. A list's rows have none of their own.
+fn hosting_window(automation: &IUIAutomation, element: &IUIAutomationElement) -> Option<isize> {
+    let walker = unsafe { automation.RawViewWalker() }.ok()?;
+    let mut current = element.clone();
+    for _ in 0..16 {
+        if let Ok(handle) = unsafe { current.CurrentNativeWindowHandle() }
+            && !handle.0.is_null()
+        {
+            return Some(handle.0 as isize);
+        }
+        current = unsafe { walker.GetParentElement(&current) }.ok()?;
+    }
+    None
 }
 
 fn unsupported(identity: &ElementNode, what: &str) -> String {
@@ -890,6 +982,7 @@ fn action_name(action: ElementAction) -> &'static str {
         ElementAction::Select | ElementAction::AddToSelection => "select",
         ElementAction::Toggle | ElementAction::Check | ElementAction::Uncheck => "toggle",
         ElementAction::Expand | ElementAction::Collapse => "expand_collapse",
+        ElementAction::DoubleClick => "double_click",
     }
 }
 

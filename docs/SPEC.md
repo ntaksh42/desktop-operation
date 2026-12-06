@@ -168,7 +168,7 @@ loc/label どちらか必須。応答 `"{Hover|Single|Double} {button} clicked a
 | param | type | default |
 |---|---|---|
 | element_id / element_ids | uint64? / [uint64]? | 少なくとも一方。複数は順に実行し、失敗したらそこで止める |
-| action | enum | auto（invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse） |
+| action | enum | auto（invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse / double_click） |
 | wait_for / wait_for_gone | string? | null（実行後、アプリにこの文字列が現れる／消えるまで待つ） |
 | wait_timeout | float | 10.0（両方の待機を合わせた上限。0<t≤120） |
 | fallback_to_click | bool | false（`headed=true` が必要） |

@@ -90,6 +90,11 @@ public class FocusFreeForm : Form {
         rows.Items.Add("row one");
         rows.Items.Add("row two");
         rows.SelectedIndexChanged += delegate { status.Text = "rows " + rows.SelectedItems.Count; };
+        // Raised by the list itself on a double-click. DoubleClick is not: it
+        // asks where the real cursor is.
+        rows.ItemActivate += delegate {
+            status.Text = "double " + (rows.SelectedItems.Count == 1 ? rows.SelectedItems[0].Text : "none");
+        };
         panel.Controls.Add(rows);
 
         // A WPF slider: WinForms' TrackBar only offers a value its accessibility

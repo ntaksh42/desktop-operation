@@ -24,7 +24,7 @@ use desktop_operation::tools::scroll::{self, ScrollParams};
 use desktop_operation::tools::snapshot::{self, SnapshotParams};
 use desktop_operation::tools::typing::{self, TypeParams};
 use desktop_operation::tools::wait_for::{self, WaitForParams};
-use desktop_operation::{background, window};
+use desktop_operation::{background, input_sim, window};
 use harness::desktop_lock;
 use harness::mcp::{McpServer, result_text};
 use serde_json::{Value, json};
@@ -402,6 +402,26 @@ fn selecting_tells_the_application() {
     press(app.id("menuitem", "Open thing")).unwrap();
     app.wait("menu open");
     app.assert_stayed_behind(Duration::ZERO);
+}
+
+/// A row that does something only when double-clicked, as a parts list that
+/// adds the part to a layout, is double-clicked with its window behind and
+/// without starting a drag.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_row_is_double_clicked_without_the_mouse() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Double");
+    app.snapshot();
+    let cursor = input_sim::get_cursor_pos();
+    let message = act(app.id("listitem", "row two"), ElementAction::DoubleClick).unwrap();
+    assert!(message.contains("double_click"), "{message}");
+    app.wait("double row two");
+    assert_eq!(input_sim::get_cursor_pos(), cursor);
+    app.assert_stayed_behind(Duration::ZERO);
+    // The list is not left waiting for a drag to end.
+    press(app.id("button", "Press")).unwrap();
+    app.wait("pressed 1");
 }
 
 #[test]
