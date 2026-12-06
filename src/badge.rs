@@ -1,24 +1,27 @@
-//! A small label in the corner of the screen that says which session is
-//! operating the desktop and with which tool.
+//! A small label that says which session is operating the desktop and with
+//! which tool, next to the window it acts on.
 //!
 //! Several agent sessions can run this server at once, each its own process,
 //! and most of their actions happen in the background with no cursor moving.
 //! The badge lets the person at the computer tell them apart. Each process has
-//! one badge; badges of other processes already on screen are stacked over, not
-//! covered. Like the input border, it is excluded from capture, transparent to
+//! one badge. It sits on the upper edge of the window being acted on, or, when
+//! a call names no window, in the lower right corner of the screen, stacked
+//! over the badges of other processes already there. Like the input border, it is excluded from capture, transparent to
 //! the mouse, and never takes focus.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DT_CALCRECT, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    HFONT, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    GetMonitorInfoW, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -46,9 +49,16 @@ const UI_TOOLS: &[&str] = &[
     "Shortcut",
     "Type",
 ];
-/// How long the badge stays after the last call ends, so a quick call is
-/// still seen.
-const LINGER: Duration = Duration::from_millis(1500);
+/// How long the badge stays, marked idle, after the last call ends. An agent
+/// thinks for seconds between calls, and the badge should not blink out each
+/// time.
+const IDLE_HIDE: Duration = Duration::from_secs(15);
+/// How often an idle badge checks that its window is still there.
+const IDLE_TICK: Duration = Duration::from_millis(300);
+/// What an idle badge says in place of a tool name.
+const IDLE_TEXT: &str = "待機中";
+/// Text color of an idle badge: dimmed.
+const IDLE_COLOR: u32 = 0x0090_9090;
 /// Background (0x00BBGGRR): near black.
 const BACKGROUND: u32 = 0x0020_1C1C;
 /// Session colors (0x00BBGGRR), told apart on a dark background: blue,
@@ -76,6 +86,13 @@ static BADGE_TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Bumped on every show, so a pending hide for an older call does nothing.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The window the badge sits on, or 0 while it sits in the screen corner.
+static ANCHOR: AtomicIsize = AtomicIsize::new(0);
+/// Whether no call is under way and the badge only says the session is idle.
+static IDLE: AtomicBool = AtomicBool::new(false);
+/// How long a call has to name its window before the badge goes to the
+/// corner, so a call that names one does not flash there first.
+const ANCHOR_GRACE: Duration = Duration::from_millis(150);
 
 /// True unless the operator turned the badge off.
 fn badge_enabled() -> bool {
@@ -161,7 +178,7 @@ unsafe fn text_size(dc: windows::Win32::Graphics::Gdi::HDC, text: &str) -> (i32,
     (size.right - size.left, size.bottom - size.top)
 }
 
-/// Shows the badge until dropped, plus [`LINGER`].
+/// Shows the badge until dropped, then marked idle for [`IDLE_HIDE`].
 #[derive(Debug)]
 pub struct BadgeGuard {
     shown: bool,
@@ -176,12 +193,44 @@ pub fn begin(tool: &str) -> BadgeGuard {
         return BadgeGuard { shown: false };
     };
     ACTIVE.fetch_add(1, Ordering::SeqCst);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    IDLE.store(false, Ordering::SeqCst);
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut text) = BADGE_TEXT.lock() {
         *text = badge_text(tool).encode_utf16().collect();
     }
-    place(hwnd);
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if visible {
+        // Shown for an earlier call: keep its place, with the new text.
+        place(hwnd, ANCHOR.load(Ordering::SeqCst));
+    } else {
+        thread::spawn(move || {
+            thread::sleep(ANCHOR_GRACE);
+            if GENERATION.load(Ordering::SeqCst) == generation
+                && ACTIVE.load(Ordering::SeqCst) > 0
+                && let Some(hwnd) = badge_window()
+                && !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            {
+                place(hwnd, 0);
+            }
+        });
+    }
     BadgeGuard { shown: true }
+}
+
+/// Moves the badge onto `window`, the window a call is acting on. Does nothing
+/// while no call shows the badge.
+pub fn set_target(window: isize) {
+    if window == 0 || ACTIVE.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let Some(hwnd) = badge_window() else {
+        return;
+    };
+    let window = crate::window::root_window(window);
+    if ANCHOR.load(Ordering::SeqCst) == window && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return;
+    }
+    place(hwnd, window);
 }
 
 impl Drop for BadgeGuard {
@@ -190,17 +239,53 @@ impl Drop for BadgeGuard {
             return;
         }
         let generation = GENERATION.load(Ordering::SeqCst);
-        thread::spawn(move || {
-            thread::sleep(LINGER);
-            if ACTIVE.load(Ordering::SeqCst) == 0
-                && GENERATION.load(Ordering::SeqCst) == generation
-                && let Some(hwnd) = badge_window()
-            {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-            }
-        });
+        thread::spawn(move || idle(generation));
+    }
+}
+
+/// Keeps the badge up, dimmed and marked idle, until a call starts again, its
+/// window closes, or [`IDLE_HIDE`] passes. It follows its window if that moves.
+fn idle(generation: u64) {
+    let Some(hwnd) = badge_window() else {
+        return;
+    };
+    let current =
+        || ACTIVE.load(Ordering::SeqCst) == 0 && GENERATION.load(Ordering::SeqCst) == generation;
+    if !current() {
+        return;
+    }
+    IDLE.store(true, Ordering::SeqCst);
+    if let Ok(mut text) = BADGE_TEXT.lock() {
+        *text = badge_text(IDLE_TEXT).encode_utf16().collect();
+    }
+    let since = std::time::Instant::now();
+    let mut shown_at = None;
+    loop {
+        if !current() {
+            return;
+        }
+        let anchor = ANCHOR.load(Ordering::SeqCst);
+        let gone = anchor != 0 && !crate::window::is_shown(anchor);
+        if gone || since.elapsed() >= IDLE_HIDE {
+            break;
+        }
+        // Redrawn once for the idle text, then only when its window moved.
+        let at = (anchor != 0)
+            .then(|| frame(anchor))
+            .flatten()
+            .map(|r| (r.left, r.top, r.right, r.bottom));
+        if shown_at.is_none() || at != shown_at.flatten() {
+            place(hwnd, anchor);
+            shown_at = Some(at);
+        }
+        thread::sleep(IDLE_TICK);
+    }
+    if current() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        ANCHOR.store(0, Ordering::SeqCst);
+        IDLE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -231,9 +316,10 @@ fn font() -> HFONT {
     }
 }
 
-/// Sizes the badge to its text and puts it in the lower right corner of the
-/// primary work area, above any other session's badge already shown there.
-fn place(hwnd: HWND) {
+/// Sizes the badge to its text and puts it on the upper edge of `anchor`, or
+/// with `anchor` 0 in the lower right corner of the primary work area, above
+/// any other session's badge already shown there.
+fn place(hwnd: HWND, anchor: isize) {
     let text = BADGE_TEXT
         .lock()
         .map(|t| String::from_utf16_lossy(&t))
@@ -251,6 +337,16 @@ fn place(hwnd: HWND) {
     };
     let width = dot_w + text_w + pad_x * 2 + stripe;
     let height = text_h + pad_y * 2;
+    let anchored = (anchor != 0)
+        .then(|| frame(anchor).map(|frame| (frame, work_area(anchor))))
+        .flatten();
+    if let Some((frame, area)) = anchored {
+        let (left, top) = beside(frame, area, width, height, scaled(4));
+        ANCHOR.store(anchor, Ordering::SeqCst);
+        show_at(hwnd, left, top, width, height);
+        return;
+    }
+    let was_in_corner = ANCHOR.swap(0, Ordering::SeqCst) == 0;
     let mut area = RECT::default();
     unsafe {
         let _ = SystemParametersInfoW(
@@ -261,7 +357,7 @@ fn place(hwnd: HWND) {
         );
     }
     let margin = scaled(12);
-    let top = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    let top = if was_in_corner && unsafe { IsWindowVisible(hwnd) }.as_bool() {
         // Already shown: stay in its row, so badges do not keep pushing each
         // other up.
         let mut own = RECT::default();
@@ -279,11 +375,15 @@ fn place(hwnd: HWND) {
             .collect();
         free_row(area.bottom - margin, height, scaled(6), &others)
     };
+    show_at(hwnd, area.right - margin - width, top, width, height);
+}
+
+fn show_at(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) {
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            area.right - margin - width,
+            left,
             top,
             width,
             height,
@@ -291,6 +391,49 @@ fn place(hwnd: HWND) {
         );
         let _ = InvalidateRect(Some(hwnd), None, true);
     }
+}
+
+/// The visible frame of `window`, without the invisible resize borders.
+fn frame(window: isize) -> Option<RECT> {
+    let hwnd = HWND(window as *mut _);
+    let mut rect = RECT::default();
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_err() && unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
+/// The work area of the monitor `window` is on.
+fn work_area(window: isize) -> RECT {
+    let monitor = unsafe { MonitorFromWindow(HWND(window as *mut _), MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    info.rcWork
+}
+
+/// Where a badge of `width` x `height` goes for a window with `frame`: right
+/// aligned just above it, or, when the screen has no room above (a maximized
+/// window), inside its lower edge, where it covers no title bar buttons.
+fn beside(frame: RECT, area: RECT, width: i32, height: i32, gap: i32) -> (i32, i32) {
+    let left = (frame.right - width).max(frame.left).max(area.left);
+    let above = frame.top - gap - height;
+    let top = if above >= area.top {
+        above
+    } else {
+        frame.bottom.min(area.bottom) - gap - height
+    };
+    (left, top)
 }
 
 /// The top of the lowest row of `height` above `bottom` that overlaps none of
@@ -361,7 +504,8 @@ unsafe extern "system" fn wnd_proc(
             &mut dot_area,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
-        SetTextColor(hdc, COLORREF(TEXT));
+        let idle = IDLE.load(Ordering::SeqCst);
+        SetTextColor(hdc, COLORREF(if idle { IDLE_COLOR } else { TEXT }));
         let mut text = BADGE_TEXT.lock().map(|t| t.clone()).unwrap_or_default();
         let mut area = RECT {
             left: left + text_size(hdc, DOT).0,
@@ -462,6 +606,38 @@ mod tests {
         let colors: std::collections::HashSet<u32> =
             (0..32).map(|i| color_for(&format!("app #{i}"))).collect();
         assert!(colors.len() >= 6, "{colors:?}");
+    }
+
+    #[test]
+    fn a_badge_sits_above_its_window_or_inside_a_maximized_one() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let window = RECT {
+            left: 100,
+            top: 200,
+            right: 600,
+            bottom: 700,
+        };
+        assert_eq!(beside(window, area, 300, 30, 4), (300, 166));
+        let maximized = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(beside(maximized, area, 300, 30, 4), (1620, 1006));
+        // Wider than a narrow window: it starts at the window's left edge.
+        let narrow = RECT {
+            left: 100,
+            top: 200,
+            right: 250,
+            bottom: 700,
+        };
+        assert_eq!(beside(narrow, area, 300, 30, 4).0, 100);
     }
 
     #[test]
