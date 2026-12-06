@@ -82,21 +82,36 @@ impl ScanOptions {
 /// Whether two same-titled windows are two views of one application rather
 /// than two applications.
 ///
-/// The same process is the simple case. The other is a packaged (UWP) app:
+/// The same process is the simple case, unless the two are windows of one
+/// kind with titles of their own that differ: Windows 11 Notepad and File
+/// Explorer show each document or folder in its own window of one process,
+/// and naming one of them means that one. A popup or a dialog is of another
+/// kind and still belongs to its window.
+///
+/// The other case is a packaged (UWP) app:
 /// Windows shows it through an `ApplicationFrameWindow` owned by
 /// `ApplicationFrameHost.exe` with the app's own `CoreWindow` hosted inside,
 /// so the pair carries one title across two processes.
 fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> bool {
     if a.pid == b.pid {
-        return a.class_name != "ApplicationFrameWindow"
-            || b.class_name != "ApplicationFrameWindow"
-            || a.title == b.title;
+        // ApplicationFrameHost frames every packaged app in one process.
+        if a.class_name == "ApplicationFrameWindow" && b.class_name == "ApplicationFrameWindow" {
+            return a.title == b.title;
+        }
+        let separate_documents = a.class_name == b.class_name
+            && !a.title.is_empty()
+            && !b.title.is_empty()
+            && a.title != b.title;
+        return !separate_documents;
     }
     let frame_and_core = |x: &window::SnapshotWindow, y: &window::SnapshotWindow| {
         x.class_name == "ApplicationFrameWindow" && y.class_name.starts_with("Windows.UI.Core")
     };
     !a.title.is_empty() && a.title == b.title && (frame_and_core(a, b) || frame_and_core(b, a))
 }
+
+/// Most window titles a failed lookup suggests.
+const MAX_SUGGESTED_TITLES: usize = 5;
 
 /// Finds the one window whose title best matches `query`.
 pub(crate) fn find_window<'a>(
@@ -127,8 +142,9 @@ pub(crate) fn find_window<'a>(
             }
             (candidate, score)
         })
-        .filter(|(_, score)| *score >= 70.0)
         .collect();
+    let (mut scored, mut misses): (Vec<_>, Vec<_>) =
+        scored.drain(..).partition(|(_, score)| *score >= 70.0);
     // Partial matching scores every title containing the query at 100, so
     // ties are now common ("GitHub" against two open tabs). Prefer the
     // shortest title among equals: it is the one the query covers most of,
@@ -139,7 +155,25 @@ pub(crate) fn find_window<'a>(
             .then_with(|| a.0.title.chars().count().cmp(&b.0.title.chars().count()))
     });
     let Some((best, best_score)) = scored.first() else {
-        return Err(format!("Window not found: {query}"));
+        // A title changes with what the window shows ("*draft - Notepad"
+        // once edited), so name the windows that are there.
+        misses.retain(|(candidate, _)| !candidate.title.trim().is_empty());
+        misses.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut titles: Vec<String> = Vec::new();
+        for (candidate, _) in misses {
+            let title = format!("{:?}", candidate.title);
+            if !titles.contains(&title) {
+                titles.push(title);
+            }
+        }
+        if titles.is_empty() {
+            return Err(format!("Window not found: {query}"));
+        }
+        titles.truncate(MAX_SUGGESTED_TITLES);
+        return Err(format!(
+            "Window not found: {query}. Closest open windows: {}",
+            titles.join(", ")
+        ));
     };
     let best_len = best.title.chars().count();
     // Two equally good matches are not always two answers. A packaged
@@ -755,31 +789,47 @@ const STACKED_NODE_TOLERANCE: i32 = 12;
 /// reporting one control twice puts both copies on the identical pixel — which
 /// Files' address bar and filename field both do.
 ///
+/// A wrapper that offers no action of its own gives way to the control it
+/// holds when that one does: Calculator's function panels put each toggle
+/// button inside a list item of the same name, and only the button opens its
+/// flyout.
+///
 /// Candidates are grouped by name rather than compared against everything kept
 /// so far. The scan used to be quadratic, which a DOM capture makes expensive:
 /// `use_dom=true` feeds this every text node on the page.
 struct KeptNode {
     center: (i32, i32),
     control_type: String,
+    /// Where the node that stands for it is in the list.
+    index: usize,
+    acts: bool,
+    bounds: (i32, i32, i32, i32),
 }
 
 /// How far apart two nodes of the same type and name can sit and still be one
 /// control the provider reported twice, rather than two adjacent controls.
 const EXACT_DUPLICATE_TOLERANCE: i32 = 2;
 
+/// Whether `inner` lies within `outer`, both `(left, top, right, bottom)`.
+fn contains(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
+    outer.0 <= inner.0 && outer.1 <= inner.1 && inner.2 <= outer.2 && inner.3 <= outer.3
+}
+
 fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
     // Keyed by name, so a candidate is only compared against the handful of
     // nodes sharing its name instead of everything kept so far.
     let mut kept: std::collections::HashMap<String, Vec<KeptNode>> =
         std::collections::HashMap::new();
-    nodes.retain(|node| {
+    let mut keep = vec![true; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
         let name = node.name.trim();
         if name.is_empty() {
-            return true;
+            continue;
         }
         let (x, y) = node.center;
+        let acts = !node.supported_actions.is_empty();
         let entries = kept.entry(name.to_string()).or_default();
-        let duplicate = entries.iter().any(|kept| {
+        let duplicate = entries.iter_mut().find(|kept| {
             let tolerance = if kept.control_type == node.control_type {
                 EXACT_DUPLICATE_TOLERANCE
             } else {
@@ -787,15 +837,29 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
             };
             (kept.center.0 - x).abs() <= tolerance && (kept.center.1 - y).abs() <= tolerance
         });
-        if duplicate {
-            return false;
+        match duplicate {
+            // Only what lies inside the wrapper is what it wraps. The wrapper's
+            // place stays what later nodes are compared with, so the swap does
+            // not reach further than the wrapper did.
+            Some(wrapper)
+                if acts && !wrapper.acts && contains(wrapper.bounds, node.bounding_box) =>
+            {
+                keep[wrapper.index] = false;
+                wrapper.index = index;
+                wrapper.acts = true;
+            }
+            Some(_) => keep[index] = false,
+            None => entries.push(KeptNode {
+                center: (x, y),
+                control_type: node.control_type.clone(),
+                index,
+                acts,
+                bounds: node.bounding_box,
+            }),
         }
-        entries.push(KeptNode {
-            center: (x, y),
-            control_type: node.control_type.clone(),
-        });
-        true
-    });
+    }
+    let mut flags = keep.into_iter();
+    nodes.retain(|_| flags.next().unwrap_or(true));
 }
 
 /// The short report `find`, `role` and `summary` return instead of the desktop
@@ -2318,6 +2382,58 @@ window \"Calc\"
     }
 
     #[test]
+    fn a_wrapper_without_an_action_gives_way_to_the_control_it_holds() {
+        // Calculator: a list item "三角関数" holds the toggle button that opens
+        // the flyout, and only the button does anything.
+        let mut button = named_node("三角関数", "button", (157, 284));
+        button.supported_actions = vec![state::SupportedAction::Toggle];
+        button.bounding_box = (110, 266, 204, 302);
+        let mut item = named_node("三角関数", "listitem", (154, 281));
+        item.bounding_box = (106, 262, 206, 302);
+        let mut nodes = vec![item, button, named_node("関数", "listitem", (300, 281))];
+        dedupe_stacked_nodes(&mut nodes);
+        let kept: Vec<_> = nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.control_type.as_str()))
+            .collect();
+        assert_eq!(kept, [("三角関数", "button"), ("関数", "listitem")]);
+    }
+
+    #[test]
+    fn a_control_beside_a_wrapper_neither_replaces_it_nor_reaches_further() {
+        // The button is not inside the list item, so the item stays; and the
+        // combo box 20 px from the item is compared with the item, as before.
+        let mut item = named_node("Font", "listitem", (0, 0));
+        item.bounding_box = (-5, -5, 5, 5);
+        let mut button = named_node("Font", "button", (10, 0));
+        button.supported_actions = vec![state::SupportedAction::Invoke];
+        button.bounding_box = (5, -5, 15, 5);
+        let combo = named_node("Font", "combobox", (20, 0));
+        let mut nodes = vec![item, button, combo];
+        dedupe_stacked_nodes(&mut nodes);
+        let kept: Vec<_> = nodes
+            .iter()
+            .map(|node| node.control_type.as_str())
+            .collect();
+        assert_eq!(kept, ["listitem", "combobox"]);
+
+        // Inside it, the button stands for the item, from the item's place.
+        let mut item = named_node("Font", "listitem", (0, 0));
+        item.bounding_box = (-12, -12, 12, 12);
+        let mut button = named_node("Font", "button", (10, 0));
+        button.supported_actions = vec![state::SupportedAction::Invoke];
+        button.bounding_box = (5, -5, 12, 5);
+        let combo = named_node("Font", "combobox", (20, 0));
+        let mut nodes = vec![item, button, combo];
+        dedupe_stacked_nodes(&mut nodes);
+        let kept: Vec<_> = nodes
+            .iter()
+            .map(|node| node.control_type.as_str())
+            .collect();
+        assert_eq!(kept, ["button", "combobox"]);
+    }
+
+    #[test]
     fn the_same_name_far_away_is_a_different_control() {
         // "Code" also appears as a button elsewhere on the page; distance is
         // what separates a repeated label from a stacked duplicate.
@@ -2635,6 +2751,43 @@ window \"Calc\"
         assert_eq!(
             selected.iter().map(|w| w.handle).collect::<Vec<_>>(),
             vec![2]
+        );
+    }
+
+    #[test]
+    fn a_window_not_found_names_the_closest_open_ones() {
+        let windows = vec![
+            snapshot_window(1, "*edited - Notepad"),
+            snapshot_window(2, ""),
+            snapshot_window(3, "Calculator"),
+        ];
+        let error = find_window("Save As", &windows).unwrap_err();
+        assert!(error.starts_with("Window not found: save as."), "{error}");
+        assert!(
+            error.ends_with(r#"Closest open windows: "*edited - Notepad", "Calculator""#),
+            "{error}"
+        );
+        assert_eq!(find_window("x", &[]).unwrap_err(), "Window not found: x");
+    }
+
+    #[test]
+    fn explicit_window_leaves_out_other_documents_of_the_same_process() {
+        let notepad = |handle, title: &str| {
+            window::SnapshotWindow::new(handle, title.to_string(), "Notepad".to_string(), 7)
+        };
+        let windows = vec![
+            notepad(1, "a.txt - Notepad"),
+            notepad(2, "b.txt - Notepad"),
+            window::SnapshotWindow::new(3, "Save As".to_string(), "#32770".to_string(), 7),
+        ];
+        let options = ScanOptions::resolve(None, Some("a.txt".to_string()), None).unwrap();
+        let selected = select_scan_targets(&options, None, &windows).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|window| window.handle)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
         );
     }
 

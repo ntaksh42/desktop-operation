@@ -65,6 +65,15 @@ public class FocusFreeForm : Form {
         combo.SelectedIndexChanged += delegate { status.Text = "combo " + combo.SelectedItem; };
         panel.Controls.Add(combo);
 
+        // A combo box with a text field, like a file dialog's name: TextUpdate
+        // comes only from the field's own messages, which is what such a
+        // dialog reads the name from.
+        ComboBox path = new ComboBox { AccessibleName = "Path", DropDownStyle = ComboBoxStyle.DropDown, Width = 140 };
+        path.Items.AddRange(new object[] { "recent.txt" });
+        path.Text = "default.txt";
+        path.TextUpdate += delegate { status.Text = "path edited " + path.Text; };
+        panel.Controls.Add(path);
+
         TreeView tree = new TreeView { Size = new Size(140, 90) };
         tree.Nodes.Add("parent").Nodes.Add("child");
         tree.AfterSelect += delegate(object sender, TreeViewEventArgs e) { status.Text = "tree " + e.Node.Text; };

@@ -239,3 +239,46 @@ fn a_new_capture_drops_the_closed_windows_elements() {
         "a fresh capture still lists the closed window's controls"
     );
 }
+
+/// Pressing a window's close button is answered by the window going: the
+/// response says it closed and counts that as the press having worked.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn pressing_the_close_button_reports_the_window_closed() {
+    let _desktop = desktop_lock();
+    let app = TestApp::launch("Vanishing Close Button");
+    app.wait_until_on_top(Duration::from_secs(3))
+        .expect("the test window never reached the foreground");
+    capture_button(&app);
+    let handle = app.hwnd();
+    let close = state::current_state()
+        .expect("Snapshot published no state")
+        .interactive_nodes
+        .into_iter()
+        .find(|node| {
+            window::root_window(node.owner_handle) == handle
+                && node.control_type == "button"
+                && node.automation_id == "Close"
+        })
+        .expect("the title bar's close button was not captured");
+
+    let outcome = desktop_operation::tools::invoke_element::act(InvokeElementParams {
+        element_id: Some(close.element_id),
+        ..Default::default()
+    })
+    .unwrap_or_else(|refused| panic!("the press was refused: {}", refused.message))
+    .observe();
+    assert!(outcome.ok, "{}", outcome.message);
+    assert!(
+        outcome.message.contains("The window closed."),
+        "{}",
+        outcome.message
+    );
+    assert_eq!(
+        outcome.disposition,
+        desktop_operation::delivery::Disposition::DeliveredVerified,
+        "{}",
+        outcome.message
+    );
+    assert!(wait_until_gone(handle), "the window did not close");
+}

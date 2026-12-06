@@ -226,9 +226,9 @@ Needs `headed`. `shortcut: string` — keys joined by `+`, e.g. `"ctrl+c"`, `"al
 
 | param | type | default | notes |
 |---|---|---|---|
-| condition | string | required | text_exists / text_gone / active_window / element_exists / element_enabled / focused_element (aliases: text / gone / window / element / enabled / focused) |
+| condition | string | required | text_exists / text_gone / active_window (in front) / window_open (in front or not) / element_exists / element_enabled / focused_element (aliases: text / gone / window / open / element / enabled / focused) |
 | text | string? | | target for text/element conditions (casefold substring) |
-| window_name | string? | | the title for active_window; for the others, the window to look in, which need not be in front (default: the foreground window) |
+| window_name | string? | | the title for active_window and window_open; for the others, the window to look in, which need not be in front (default: the foreground window) |
 | timeout | float | 10.0 | 0 < timeout ≤ 120 |
 | interval | float | 0.1 | 0 < interval ≤ 5 |
 | use_dom | bool | false | |

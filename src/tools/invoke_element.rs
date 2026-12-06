@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::delivery::Disposition;
 use crate::params::{BoolOrString, ListOrString, opt_bool};
-use crate::semantic::{self, Delivery, ElementAction, NOT_SENT, OpenedWindows};
+use crate::semantic::{self, Delivery, ElementAction, NOT_SENT, OpenedWindows, poll_until};
 use crate::state::{self, ElementNode, SupportedAction};
 use crate::tool_policy::Observation;
 use crate::tools::click::{self, ClickButton, ClickParams};
@@ -156,6 +156,8 @@ pub struct Acted {
     waits: Vec<Wait>,
     wait_timeout: Duration,
     text_poll_budget: Option<Duration>,
+    /// Whether the last element acted on was a window's close button.
+    closes: bool,
     _observation: Observation,
 }
 
@@ -253,6 +255,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     }
     let mut processes: Vec<u32> = owners.iter().map(|(_, pid)| *pid).collect();
     processes.dedup();
+    let closes = stopped.is_none()
+        && elements.last().is_some_and(|element| {
+            element.control_type == "button" && element.automation_id.eq_ignore_ascii_case("close")
+        });
     Ok(Acted {
         messages,
         steps,
@@ -265,6 +271,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         waits,
         wait_timeout,
         text_poll_budget,
+        closes,
         _observation: Observation::begin(processes),
     })
 }
@@ -312,6 +319,16 @@ impl Acted {
             }
         }
 
+        // A window takes a moment to go after its close button is pressed.
+        if self.closes {
+            poll_until(CLOSE_PATIENCE, || !window::is_shown(owner));
+        }
+        if self.closes
+            && !window::is_shown(owner)
+            && let Some(last) = self.steps.last_mut()
+        {
+            last.confirmed = true;
+        }
         if let Some(budget) = self.text_poll_budget {
             let settled = !self.waits.is_empty() || self.steps.iter().all(|step| step.confirmed);
             let patience = if settled {
@@ -320,9 +337,17 @@ impl Acted {
                 budget
             };
             for (window, _) in &self.owners {
+                if !window::is_shown(*window) {
+                    self.messages.push("The window closed.".to_string());
+                    continue;
+                }
                 let read = read.take_if(|_| *window == owner);
                 let report = text_change_report(*window, self.before.as_ref(), patience, read);
                 self.messages.push(report);
+            }
+            // A menu closes before the dialog its item opens is up.
+            if !self.closes && !window::is_shown(owner) && self.opened().is_empty() {
+                poll_until(OPEN_PATIENCE, || !self.opened().is_empty());
             }
         }
         // Many applications open a window after the action returned.
@@ -330,13 +355,21 @@ impl Acted {
         let unnamed: Vec<String> = opened
             .iter()
             .filter(|title| {
-                let named = format!("{title:?}");
-                !self.messages.iter().any(|message| message.contains(&named))
+                !self
+                    .messages
+                    .iter()
+                    .any(|message| names_opened(message, title))
             })
             .cloned()
             .collect();
         if !unnamed.is_empty() {
             self.messages.push(semantic::describe_opened(&unnamed));
+        }
+        // A window or dialog that opened is an answer, too.
+        if !opened.is_empty()
+            && let Some(last) = self.steps.last_mut()
+        {
+            last.confirmed |= last.sent == Delivery::Yes;
         }
         self.finish("completed", &opened)
     }
@@ -402,6 +435,17 @@ impl Acted {
     }
 }
 
+/// Whether `message` already says that the window `title` opened. A menu item
+/// is often named like the dialog it opens, so the title alone does not say so.
+fn names_opened(message: &str, title: &str) -> bool {
+    let named = format!("{title:?}");
+    message.split("Opened window ").skip(1).any(|rest| {
+        rest.split("; Snapshot it")
+            .next()
+            .is_some_and(|titles| titles.contains(&named))
+    })
+}
+
 /// What became of a batch, from what became of each element and of the action
 /// that stopped it, if one did.
 fn disposition(steps: &[Step], failed: Option<Delivery>) -> Disposition {
@@ -463,6 +507,10 @@ const TEXT_CHANGE_TIMEOUT: Duration = Duration::from_millis(400);
 /// The default observation window, also used after explicit confirmation.
 const DEFAULT_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEXT_CHANGE_INTERVAL: Duration = Duration::from_millis(60);
+/// How long a window gets to go after its close button was pressed.
+const CLOSE_PATIENCE: Duration = Duration::from_millis(1500);
+/// How long a menu that closed gets for the window its item opens.
+const OPEN_PATIENCE: Duration = Duration::from_millis(1000);
 /// Most changed lines to report; a window that redrew wholesale needs a
 /// Snapshot, not a list.
 const MAX_REPORTED_TEXT: usize = 15;
@@ -509,6 +557,7 @@ fn text_change_report(
             .map_or_else(|| snapshot::capture_window_for_polling(owner), Ok);
         let result = match capture {
             Ok(result) => result,
+            Err(_) if !window::is_shown(owner) => return "The window closed.".to_string(),
             Err(error) => {
                 return format!("Window text: could not be read after the action: {error}");
             }
@@ -616,6 +665,16 @@ fn invoke_one(
 mod tests {
     use super::*;
     use crate::state::{ElementNode, SupportedAction};
+
+    #[test]
+    fn a_menu_item_named_like_its_dialog_does_not_say_it_opened() {
+        let acted = r#"invoke element 7 ("Save As")."#;
+        assert!(!names_opened(acted, "Save As"));
+        let opened = semantic::describe_opened(&["Save As".to_string(), "Other".to_string()]);
+        assert!(names_opened(&opened, "Save As"));
+        assert!(names_opened(&format!("{acted} {opened}"), "Other"));
+        assert!(!names_opened(&opened, "Save"));
+    }
 
     fn element(bounds: (i32, i32, i32, i32), center: (i32, i32)) -> ElementNode {
         ElementNode {

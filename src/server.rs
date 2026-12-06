@@ -122,13 +122,39 @@ async fn run_action<T: Send + 'static>(
                 Disposition::DeliveryUncertain,
             )
         });
+    let data = structured(&result, disposition);
     let result = match result {
         Ok(message) => Ok(with_disposition(message, disposition)),
         Err(message) => Err(with_disposition(message, disposition)),
     };
     let mut answer = as_call_result(result, audit)?;
-    answer.structured_content = Some(disposition.data());
+    answer.structured_content = Some(data);
     Ok(answer)
+}
+
+/// The data an action answers with: its disposition and what it reported.
+/// Clients that show `structuredContent` in place of the text would otherwise
+/// see only the disposition. A report that is a JSON object gives its fields;
+/// any other gives `message`.
+fn structured(result: &Result<String, String>, disposition: Disposition) -> serde_json::Value {
+    let message = match result {
+        Ok(message) | Err(message) => message,
+    };
+    let mut data = match serde_json::from_str::<serde_json::Value>(message) {
+        Ok(serde_json::Value::Object(object)) => object,
+        _ => {
+            let mut object = serde_json::Map::new();
+            object.insert(
+                "message".to_string(),
+                serde_json::Value::from(message.as_str()),
+            );
+            object
+        }
+    };
+    if let serde_json::Value::Object(fields) = disposition.data() {
+        data.extend(fields);
+    }
+    serde_json::Value::Object(data)
 }
 
 /// Starts a tool's text with its disposition. A text that is a JSON object
@@ -200,8 +226,13 @@ impl DesktopOperationServer {
                 Ok(result)
             }
             Err((error, disposition)) => {
-                let mut result = as_call_result(Err(with_disposition(error, disposition)), audit)?;
-                result.structured_content = Some(disposition.data());
+                let error = Err(error);
+                let data = structured(&error, disposition);
+                let mut result = as_call_result(
+                    error.map_err(|error| with_disposition(error, disposition)),
+                    audit,
+                )?;
+                result.structured_content = Some(data);
                 Ok(result)
             }
         }
@@ -227,7 +258,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "WaitFor",
-        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/element_exists/element_enabled/focused_element (aliases: text/gone/window/element/enabled/focused). text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
+        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/window_open/element_exists/element_enabled/focused_element (aliases: text/gone/window/open/element/enabled/focused). active_window waits for a window in front; window_open for one that is open, in front or not, such as a dialog opened behind the user's window. text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn wait_for_tool(
@@ -436,7 +467,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Snapshot",
-        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids for InvokeElement. The server retains up to 16 Snapshots and retires older Snapshots with overlapping window targets. use_vision=true adds an annotated screenshot of the named window when window is set and display is omitted. To keep the response small, use summary=true for counts or narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for one window and 8000 for scope=all.",
+        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids for InvokeElement. The server retains up to 16 Snapshots; a newer Snapshot of the same windows takes over the older one's ids, which keep naming their controls when it found them again. use_vision=true adds an annotated screenshot of the named window when window is set and display is omitted. To keep the response small, use summary=true for counts or narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for one window and 8000 for scope=all.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn snapshot(
@@ -638,3 +669,39 @@ impl DesktopOperationServer {
                     it. When an error says the action may have taken effect, look before repeating."
 )]
 impl ServerHandler for DesktopOperationServer {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_action_answers_with_its_report_as_data() {
+        let text = structured(
+            &Ok("Typed \"x\".".to_string()),
+            Disposition::DeliveredVerified,
+        );
+        assert_eq!(
+            text,
+            json!({"message": "Typed \"x\".", "disposition": "delivered_verified", "retry_safe": false})
+        );
+        let error = structured(
+            &Err("No such window".to_string()),
+            Disposition::NotDelivered,
+        );
+        assert_eq!(error["message"], json!("No such window"));
+        assert_eq!(error["retry_safe"], json!(true));
+    }
+
+    #[test]
+    fn a_json_report_gives_its_fields() {
+        let data = structured(
+            &Ok(r#"{"outcome": "completed"}"#.to_string()),
+            Disposition::DeliveredUnverified,
+        );
+        assert_eq!(
+            data,
+            json!({"outcome": "completed", "disposition": "delivered_unverified", "retry_safe": false})
+        );
+    }
+}

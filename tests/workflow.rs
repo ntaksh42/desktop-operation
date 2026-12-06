@@ -159,11 +159,11 @@ fn several_actions_run_off_one_capture() {
     );
 }
 
-/// A new capture retires the previous one's ids, and the old ones have to be
-/// refused rather than resolving against whatever now sits at that index.
+/// A new capture of the same window keeps the previous one's ids working:
+/// each is looked up again by the control it named, never by its index.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
-fn ids_from_a_superseded_capture_are_refused() {
+fn ids_from_a_superseded_capture_name_the_same_control() {
     let _desktop = desktop_lock();
     let app = TestApp::launch("Workflow Stale Ids");
 
@@ -173,15 +173,18 @@ fn ids_from_a_superseded_capture_are_refused() {
     // A second capture supersedes the first.
     let _second = look(&app);
 
-    let error = invoke_element(InvokeElementParams {
+    let message = invoke_element(InvokeElementParams {
         element_id: Some(stale),
         fallback_to_click: None,
         ..Default::default()
     })
-    .expect_err("an id from a superseded capture should be refused");
-    assert!(
-        error.contains("stale"),
-        "the refusal should say the id is stale: {error}"
+    .expect("an id from a superseded capture should still name its button");
+    // The answer names the element by the id it was asked for.
+    assert!(message.contains(&format!("element {stale} ")), "{message}");
+    assert_eq!(
+        app.wait_for_event(SETTLE, |event| matches!(event, Event::ButtonClicked)),
+        Some(Event::ButtonClicked),
+        "the button was not activated"
     );
 }
 

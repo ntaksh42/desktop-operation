@@ -143,7 +143,7 @@ const CALL_POLL: Duration = Duration::from_millis(30);
 /// sign of being done.
 const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(50);
 
-fn poll_until(timeout: Duration, mut reached: impl FnMut() -> bool) -> bool {
+pub(crate) fn poll_until(timeout: Duration, mut reached: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if reached() {
@@ -753,9 +753,9 @@ pub fn set_value(
             ));
         }
     }
-    if identity.control_type == "combobox"
-        && edit == ValueEdit::Replace
-        && let Some(picked) = pick_from_combo_box(&automation, &element, identity, text)?
+    let is_combo_box = identity.control_type == "combobox" && edit == ValueEdit::Replace;
+    if is_combo_box
+        && let Some(picked) = pick_from_combo_box(&automation, &element, identity, text, false)?
     {
         return Ok(picked);
     }
@@ -784,7 +784,11 @@ pub fn set_value(
     // where the opposite prints a secret.
     let secret = unsafe { element.CurrentIsPassword() }.map_or(true, |secret| secret.as_bool());
     let read = || unsafe { value.CurrentValue() }.map(|value| value.to_string());
-    let native = native.filter(|control| control.kind == Kind::Edit);
+    let native = native.and_then(|control| match control.kind {
+        Kind::Edit => Some(control),
+        Kind::ComboBox => control.combo_field(),
+        _ => None,
+    });
     let wanted = if edit == ValueEdit::Replace {
         Some(text.to_string())
     } else if secret {
@@ -801,8 +805,22 @@ pub fn set_value(
     };
     match (native, &wanted) {
         (Some(field), _) => field.edit_text(text, edit)?,
-        (None, Some(wanted)) => unsafe { value.SetValue(&BSTR::from(wanted.as_str())) }
-            .map_err(|error| format!("SetValue failed: {}. {MAYBE_SENT}", error.message()))?,
+        (None, Some(wanted)) => {
+            if let Err(error) = unsafe { value.SetValue(&BSTR::from(wanted.as_str())) } {
+                // A XAML combo box with a text field refuses a value: the
+                // field is for typing, and its items are what it takes.
+                if is_combo_box
+                    && let Some(picked) =
+                        pick_from_combo_box(&automation, &element, identity, text, true)?
+                {
+                    return Ok(picked);
+                }
+                return Err(format!(
+                    "SetValue failed: {}. {MAYBE_SENT}",
+                    error_text(&error)
+                ));
+            }
+        }
         (None, None) => {
             return Err(format!(
                 "A password field can only be replaced; pass clear=true. {NOT_SENT}"
@@ -854,7 +872,7 @@ fn set_range_value(
         ));
     }
     unsafe { range.SetValue(wanted) }
-        .map_err(|error| format!("SetValue failed: {}. {MAYBE_SENT}", error.message()))?;
+        .map_err(|error| format!("SetValue failed: {}. {MAYBE_SENT}", error_text(&error)))?;
     let mut now = None;
     let confirmed = poll_until(VERIFY_TIMEOUT, || {
         now = unsafe { range.CurrentValue() }.ok();
@@ -868,21 +886,34 @@ fn set_range_value(
     })
 }
 
+/// A COM error's message, or its code when it came without one.
+fn error_text(error: &windows::core::Error) -> String {
+    let message = error.message();
+    let message = message.trim();
+    if message.is_empty() {
+        format!("HRESULT {:#010X}", error.code().0)
+    } else {
+        message.to_string()
+    }
+}
+
 /// Picks the item named `text` from a combo box without a text field of its
 /// own: a web page's `select` takes a value and ignores it. `None` when the
-/// combo box is to be written into instead.
+/// combo box is to be written into instead. With `with_field`, one with a text
+/// field is picked from too, for when writing into it was refused.
 fn pick_from_combo_box(
     automation: &IUIAutomation,
     element: &IUIAutomationElement,
     identity: &ElementNode,
     text: &str,
+    with_field: bool,
 ) -> Result<Option<WrittenValue>, String> {
     let Some(list) =
         pattern::<IUIAutomationExpandCollapsePattern>(element, UIA_ExpandCollapsePatternId)
     else {
         return Ok(None);
     };
-    if !uia::find_by_type(automation, element, UIA_EditControlTypeId).is_empty() {
+    if !with_field && !uia::find_by_type(automation, element, UIA_EditControlTypeId).is_empty() {
         return Ok(None);
     }
     let value = || {

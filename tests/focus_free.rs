@@ -371,6 +371,12 @@ fn lists_and_combo_boxes_are_selected_and_scrolled() {
     app.wait("combo green");
     app.snapshot();
     act(app.id("combobox", "Combo"), ElementAction::Collapse).unwrap();
+
+    // A combo box with a text field is typed into through the field, so that
+    // the application hears of the new text and not only shows it.
+    let path = app.id("combobox", "Path");
+    type_text(path, r"C:\work\saved.txt", true).unwrap();
+    app.wait(r"path edited C:\work\saved.txt");
     app.assert_stayed_behind(Duration::ZERO);
 }
 
@@ -782,7 +788,7 @@ fn element_wait_observes_a_button_enabled_after_it_starts() {
 
 /// A Snapshot of one window leaves the ids of another window's Snapshot
 /// usable, so that two callers sharing the server can work side by side. A
-/// newer Snapshot of the same window replaces its ids.
+/// newer Snapshot of the same window takes over its ids.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn snapshots_of_two_windows_keep_both_sets_of_ids() {
@@ -804,12 +810,9 @@ fn snapshots_of_two_windows_keep_both_sets_of_ids() {
     second.wait("pressed 1");
 
     snapshot_over_mcp(&mut server, 6, &first);
-    let stale = server.call_tool(7, "InvokeElement", json!({"element_id": first_press}));
-    assert!(result_text(&stale).contains("is stale"), "{stale}");
-    assert_eq!(
-        stale["result"]["structuredContent"]["disposition"],
-        "not_delivered"
-    );
+    let again = server.call_tool(7, "InvokeElement", json!({"element_id": first_press}));
+    assert_eq!(again["result"]["isError"], json!(false), "{again}");
+    first.wait("pressed 2");
     let pressed = server.call_tool(8, "InvokeElement", json!({"element_id": second_press}));
     assert_eq!(pressed["result"]["isError"], json!(false), "{pressed}");
     second.wait("pressed 2");

@@ -104,6 +104,27 @@ fn active_window_matches_the_foreground_title() {
     assert_satisfied_quickly(result, "active_window", start.elapsed());
 }
 
+/// `window_open` finds a window that opened behind the user's, which
+/// `active_window` never would.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn window_open_finds_a_window_behind_the_foreground() {
+    let _desktop = desktop_lock();
+    let title = "WaitFor Behind";
+    let _app = TestApp::launch_behind(title);
+
+    let start = Instant::now();
+    let result = wait_for(WaitForParams {
+        condition: "window_open".to_string(),
+        text: None,
+        window_name: Some(title.to_string()),
+        timeout: Some(6.0),
+        interval: Some(0.2),
+        use_dom: None,
+    });
+    assert_satisfied_quickly(result, "window_open", start.elapsed());
+}
+
 /// A condition that never becomes true has to time out and say what it was
 /// looking for, rather than returning as if it had matched.
 #[test]

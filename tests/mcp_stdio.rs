@@ -105,12 +105,15 @@ fn an_action_says_whether_it_reached_the_application() {
     let mut server = McpServer::spawn("");
     server.initialize();
     let not_sent = |response: &Value| {
-        assert_eq!(
-            response["result"]["structuredContent"],
-            json!({"disposition": "not_delivered", "retry_safe": true}),
+        let data = &response["result"]["structuredContent"];
+        assert_eq!(data["disposition"], json!("not_delivered"), "{response}");
+        assert_eq!(data["retry_safe"], json!(true), "{response}");
+        let text = result_text(response);
+        // The report is in the data too, for clients that show only the data.
+        assert!(
+            text.ends_with(data["message"].as_str().unwrap_or("<none>")),
             "{response}"
         );
-        let text = result_text(response);
         assert!(
             text.starts_with("disposition: not_delivered (retry: safe)\n"),
             "{text}"

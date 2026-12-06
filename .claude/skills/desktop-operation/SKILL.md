@@ -26,7 +26,7 @@ After acting, check the effect in the response: `InvokeElement` gives the state 
 
 ## Rules that prevent common failures
 
-- **Pass the ids Snapshot prints, everywhere.** Use them in `element_id` or in `label` for `Click`, `Type`, `Scroll`, and other input tools. The server keeps up to 16 Snapshots. A new scan replaces retained Snapshots that cover any of the same windows. If an id is stale, capture its window again. Small positional labels and background coordinates refer to the latest Snapshot. Use ids when callers share the server.
+- **Pass the ids Snapshot prints, everywhere.** Use them in `element_id` or in `label` for `Click`, `Type`, `Scroll`, and other input tools. The server keeps up to 16 Snapshots. A new scan of the same windows takes over the ids of the earlier one: each still names its control when the new scan found that control again. If an id is stale, capture its window again. Small positional labels and background coordinates refer to the latest Snapshot. Use ids when callers share the server.
 - **Convert screenshot coordinates before acting on them.** Images may be downscaled (1920x1080 cap x `WINDOWS_MCP_SCREENSHOT_SCALE`), and the capture origin is not always (0, 0). Always apply the formula the output itself reports:
   - `Screenshot Coordinate Scale: S` — multiply: `screen = (image_x × S, image_y × S)`.
   - `Screenshot Coordinate Transform: screen = (origin_x + image_x × S, origin_y + image_y × S)` — apply the offset too. This appears whenever the capture starts at a non-zero desktop origin: a monitor left of or above the primary (where `origin_x`/`origin_y` are **negative** — keep the sign), or a `display`-restricted capture. Multiplying without the offset lands the click on the wrong monitor.
