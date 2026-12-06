@@ -327,6 +327,8 @@ pub struct SnapshotResult {
     pub informative_nodes: Vec<state::ElementNode>,
     /// Top-level windows targeted by the UI tree scan.
     pub scanned_windows: Vec<isize>,
+    /// Whether the scan swept the whole desktop (`scope=all`).
+    pub whole_desktop: bool,
     /// Non-empty `ValuePattern` values, as `(owner window, value)` in document
     /// order: what input fields hold, for reporting what an action changed.
     pub value_text: Vec<(isize, String)>,
@@ -427,6 +429,7 @@ pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
     state::set_state(state::DesktopState {
         generation: result.generation,
         windows: result.scanned_windows,
+        whole_desktop: result.whole_desktop,
         interactive_nodes: result.interactive_nodes,
         scrollable_nodes: result.scrollable_nodes,
         informative_nodes: result.informative_nodes,
@@ -2181,6 +2184,7 @@ fn capture_inner(
             scrollable_nodes,
             informative_nodes,
             scanned_windows,
+            whole_desktop: scan_options.scope == SnapshotScope::All,
             value_text,
             use_dom,
             dom_found,
@@ -2227,6 +2231,7 @@ fn capture_inner(
             scrollable_nodes,
             informative_nodes,
             scanned_windows,
+            whole_desktop: scan_options.scope == SnapshotScope::All,
             value_text,
             use_dom,
             dom_found,
@@ -2344,6 +2349,7 @@ fn capture_inner(
         scrollable_nodes,
         informative_nodes,
         scanned_windows,
+        whole_desktop: scan_options.scope == SnapshotScope::All,
         value_text,
         use_dom,
         dom_found,
