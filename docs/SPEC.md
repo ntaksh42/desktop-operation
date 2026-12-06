@@ -225,7 +225,7 @@ UI Automation パターンで要素を直接操作する。
 | param | type | default |
 |---|---|---|
 | element_id / element_ids | uint64? / [uint64]? | `element_id`・`element_ids`・`find`/`role` のいずれか必須（id 指定と `find`/`role` の併用は不可） |
-| action | enum | `"auto"`（`invoke` / `select` / `add_to_selection` / `toggle` / `check` / `uncheck` / `expand` / `collapse`） |
+| action | enum | `"auto"`（`invoke` / `select` / `add_to_selection` / `toggle` / `check` / `uncheck` / `expand` / `collapse` / `double_click`） |
 | find | string? | null（id の代わりに名前または automation id の部分一致で検索。完全一致を優先） |
 | role | string? | null（control type で絞り込む。`find` と併用可、単独指定も可） |
 | window | string? | null（`find`/`role` の検索対象ウィンドウ。省略時は直近 Snapshot のウィンドウ） |

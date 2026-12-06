@@ -61,6 +61,9 @@ pub struct RawElement {
     pub value: String,
     /// What the control is set to: `checked`, `selected`, `expanded` and so on.
     pub states: Vec<&'static str>,
+    /// The control's own window, when it was read through window messages
+    /// because UI Automation could not read it (see `win32_tree`).
+    pub native_window: Option<isize>,
 }
 
 /// Longest value kept per element. Values are read to report what changed,
@@ -496,6 +499,7 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
                 String::new()
             },
             states,
+            native_window: None,
         }
     }
 }

@@ -342,7 +342,8 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let elements = ids
         .iter()
         .map(|id| state::resolve_element(*id))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("{}. {NOT_SENT}", error.trim_end_matches('.')))?;
     let mut messages = Vec::with_capacity(elements.len());
     let mut steps: Vec<Step> = Vec::with_capacity(elements.len());
     let mut owners: Vec<(isize, u32)> = Vec::new();
@@ -814,6 +815,15 @@ fn text_change_report(
         }
         std::thread::sleep(TEXT_CHANGE_INTERVAL);
     };
+    // A window a dialog blocks shows UI Automation almost none of its
+    // controls. Kept as its Snapshot, that read would take the place of the
+    // caller's and leave the ids the caller holds for the window naming nothing.
+    if blocked() {
+        return WindowReport {
+            text: BLOCKED.to_string(),
+            controls: Vec::new(),
+        };
+    }
     let controls = match with_ids.map_or_else(capture_with_ids, Ok) {
         Ok(capture) if window::exists(owner) => {
             let nodes = capture

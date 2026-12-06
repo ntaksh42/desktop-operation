@@ -3,17 +3,25 @@
 //! without telling the application, marks edited text as unmodified, and runs a
 //! button's handler inside the call that pressed it.
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomationElement};
 use windows::Win32::UI::Controls::{
     COMBOBOXINFO, EM_REPLACESEL, EM_SETSEL, GetComboBoxInfo, TCM_GETCURSEL, TCM_SETCURFOCUS,
     TCM_SETCURSEL, TCS_BUTTONS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CB_SHOWDROPDOWN,
     CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
-    CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE, GetDlgCtrlID, GetParent, GetWindowLongPtrW,
-    LBN_SELCHANGE, LBS_NOTIFY, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND,
+    CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent,
+    GetWindowLongPtrW, IsWindow, LBN_SELCHANGE, LBS_NOTIFY, PostMessageW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_COMMAND,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GCL_STYLE,
+    GetClassLongPtrW, GetClientRect, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
 };
 
 use crate::semantic::{MAYBE_SENT, NOT_SENT, ValueEdit};
@@ -61,6 +69,39 @@ impl Control {
         let class = unsafe { element.CurrentClassName() }.ok()?.to_string();
         let kind = kind_of_class(&class)?;
         (!window.0.is_null()).then_some(Self { kind, window })
+    }
+
+    /// The control `window`, read through its messages by `win32_tree`.
+    pub fn from_window(window: isize) -> Option<Self> {
+        let window = HWND(window as *mut _);
+        let mut buffer = [0u16; 256];
+        let length = unsafe { GetClassNameW(window, &mut buffer) };
+        let class = String::from_utf16_lossy(&buffer[..length.max(0) as usize]);
+        let kind = kind_of_class(&class)?;
+        Some(Self { kind, window })
+    }
+
+    /// Whether the control still exists and takes input.
+    pub fn is_usable(self) -> bool {
+        unsafe { IsWindow(Some(self.window)).as_bool() && IsWindowEnabled(self.window).as_bool() }
+    }
+
+    /// A check box's or radio button's state: 0 off, 1 on, 2 partly on.
+    pub fn check_state(self) -> Result<isize, String> {
+        crate::win32_tree::check_state(self.window)
+            .map(|state| state as isize)
+            .ok_or_else(|| format!("The control did not answer. {NOT_SENT}"))
+    }
+
+    /// Whether this is an edit control that hides what it holds.
+    pub fn is_password(self) -> bool {
+        const ES_PASSWORD: i32 = 0x20;
+        self.kind == Kind::Edit && self.style() & ES_PASSWORD != 0
+    }
+
+    /// The control's text, or `None` when it did not answer.
+    pub fn text(self) -> Option<String> {
+        crate::win32_tree::window_text(self.window)
     }
 
     /// The list box, combo box or tab control an item belongs to: its parent, or
@@ -260,6 +301,85 @@ impl Control {
     pub fn drop_down(self, open: bool) -> Result<(), String> {
         self.send(CB_SHOWDROPDOWN, open as usize, 0).map(|_| ())
     }
+}
+
+/// Double-clicks the point `(x, y)` of the screen inside `host` by posting the
+/// window under it the second half of a person's double-click: the
+/// double-click message and the release. The cursor does not move and nothing
+/// comes to the front.
+///
+/// Lists and canvases that act on a double-click alone, such as a parts list
+/// whose row is added to a layout by double-clicking it, offer UI Automation
+/// nothing that does the same. The first press of a double-click is left out:
+/// a list that gets a posted press asks the real mouse whether a drag began,
+/// and as its button is not down there, starts one that waits for a release
+/// that never comes. Returns before the application has handled it.
+pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), String> {
+    let host = HWND(host as *mut _);
+    if !unsafe { IsWindow(Some(host)).as_bool() } {
+        return Err(format!("The window is gone. {NOT_SENT}"));
+    }
+    let target = deepest_window_at(host, x, y);
+    // Without this class style the window never gets a double-click message
+    // and tells two presses apart itself, which posted ones cannot imitate.
+    if unsafe { GetClassLongPtrW(target, GCL_STYLE) } as u32 & CS_DBLCLKS.0 == 0 {
+        return Err(format!(
+            "The window under the control does not take double-clicks; use Click with clicks=2 and headed=true. {NOT_SENT}"
+        ));
+    }
+    let mut point = POINT { x, y };
+    if !unsafe { ScreenToClient(target, &mut point) }.as_bool() {
+        return Err(format!(
+            "The point could not be placed in the window. {NOT_SENT}"
+        ));
+    }
+    let mut client = RECT::default();
+    unsafe { GetClientRect(target, &mut client) }
+        .map_err(|error| format!("The window has no client area: {error}. {NOT_SENT}"))?;
+    if point.x < client.left
+        || point.y < client.top
+        || point.x >= client.right
+        || point.y >= client.bottom
+    {
+        return Err(format!(
+            "The control's center ({x}, {y}) is outside the window that shows it. {NOT_SENT}"
+        ));
+    }
+    let at = LPARAM(((point.y as u16 as u32) << 16 | point.x as u16 as u32) as i32 as isize);
+    let messages = [
+        (WM_LBUTTONDBLCLK, WPARAM(MK_LBUTTON.0 as usize)),
+        (WM_LBUTTONUP, WPARAM(0)),
+    ];
+    for (index, (message, wparam)) in messages.into_iter().enumerate() {
+        if let Err(error) = unsafe { PostMessageW(Some(target), message, wparam, at) } {
+            let sent = if index == 0 { NOT_SENT } else { MAYBE_SENT };
+            return Err(format!(
+                "The double-click was cut short: {}. {sent}",
+                error.message()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The innermost shown child of `window` at the screen point `(x, y)`: the
+/// window that would get a click there if nothing covered it.
+fn deepest_window_at(window: HWND, x: i32, y: i32) -> HWND {
+    let mut current = window;
+    for _ in 0..32 {
+        let mut point = POINT { x, y };
+        if !unsafe { ScreenToClient(current, &mut point) }.as_bool() {
+            break;
+        }
+        let child = unsafe {
+            ChildWindowFromPointEx(current, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+        };
+        if child.0.is_null() || child == current {
+            break;
+        }
+        current = child;
+    }
+    current
 }
 
 fn wide(text: &str) -> Vec<u16> {
