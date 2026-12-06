@@ -190,6 +190,9 @@ pub(crate) fn find_window<'a>(
     }) {
         return Err(format!("Window query is ambiguous: {query}"));
     }
+    // Known from here on, so that a dialog of the application ends a wait
+    // that stops anywhere in reading it.
+    crate::deadline::involve(best.pid);
     Ok(best)
 }
 
@@ -203,6 +206,7 @@ fn select_scan_targets<'a>(
             .iter()
             .find(|candidate| candidate.handle == handle)
             .ok_or_else(|| "The window is no longer open".to_string())?;
+        crate::deadline::involve(target.pid);
         let mut application_windows = vec![target];
         application_windows.extend(
             windows.iter().filter(|candidate| {

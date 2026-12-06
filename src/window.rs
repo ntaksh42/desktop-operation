@@ -401,7 +401,11 @@ pub fn is_point_occluded(x: i32, y: i32, owner_handle: isize) -> bool {
 
 /// Finds one fuzzy-name match, refusing to act when equally good windows exist.
 pub fn find_by_name(name: &str) -> Result<Option<WindowInfo>, String> {
-    find_in_windows_by_name(name, &list_windows()).map(|window| window.cloned())
+    let found = find_in_windows_by_name(name, &list_windows()).map(|window| window.cloned())?;
+    if let Some(window) = &found {
+        crate::deadline::involve(window.pid);
+    }
+    Ok(found)
 }
 
 fn find_in_windows_by_name<'a>(
