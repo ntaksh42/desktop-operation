@@ -800,14 +800,20 @@ const STACKED_NODE_TOLERANCE: i32 = 12;
 struct KeptNode {
     center: (i32, i32),
     control_type: String,
-    /// Where it is in the list.
+    /// Where the node that stands for it is in the list.
     index: usize,
     acts: bool,
+    bounds: (i32, i32, i32, i32),
 }
 
 /// How far apart two nodes of the same type and name can sit and still be one
 /// control the provider reported twice, rather than two adjacent controls.
 const EXACT_DUPLICATE_TOLERANCE: i32 = 2;
+
+/// Whether `inner` lies within `outer`, both `(left, top, right, bottom)`.
+fn contains(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
+    outer.0 <= inner.0 && outer.1 <= inner.1 && inner.2 <= outer.2 && inner.3 <= outer.3
+}
 
 fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
     // Keyed by name, so a candidate is only compared against the handful of
@@ -832,14 +838,15 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
             (kept.center.0 - x).abs() <= tolerance && (kept.center.1 - y).abs() <= tolerance
         });
         match duplicate {
-            Some(wrapper) if acts && !wrapper.acts => {
+            // Only what lies inside the wrapper is what it wraps. The wrapper's
+            // place stays what later nodes are compared with, so the swap does
+            // not reach further than the wrapper did.
+            Some(wrapper)
+                if acts && !wrapper.acts && contains(wrapper.bounds, node.bounding_box) =>
+            {
                 keep[wrapper.index] = false;
-                *wrapper = KeptNode {
-                    center: (x, y),
-                    control_type: node.control_type.clone(),
-                    index,
-                    acts,
-                };
+                wrapper.index = index;
+                wrapper.acts = true;
             }
             Some(_) => keep[index] = false,
             None => entries.push(KeptNode {
@@ -847,6 +854,7 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
                 control_type: node.control_type.clone(),
                 index,
                 acts,
+                bounds: node.bounding_box,
             }),
         }
     }
@@ -2379,17 +2387,50 @@ window \"Calc\"
         // the flyout, and only the button does anything.
         let mut button = named_node("三角関数", "button", (157, 284));
         button.supported_actions = vec![state::SupportedAction::Toggle];
-        let mut nodes = vec![
-            named_node("三角関数", "listitem", (154, 281)),
-            button,
-            named_node("関数", "listitem", (300, 281)),
-        ];
+        button.bounding_box = (110, 266, 204, 302);
+        let mut item = named_node("三角関数", "listitem", (154, 281));
+        item.bounding_box = (106, 262, 206, 302);
+        let mut nodes = vec![item, button, named_node("関数", "listitem", (300, 281))];
         dedupe_stacked_nodes(&mut nodes);
         let kept: Vec<_> = nodes
             .iter()
             .map(|node| (node.name.as_str(), node.control_type.as_str()))
             .collect();
         assert_eq!(kept, [("三角関数", "button"), ("関数", "listitem")]);
+    }
+
+    #[test]
+    fn a_control_beside_a_wrapper_neither_replaces_it_nor_reaches_further() {
+        // The button is not inside the list item, so the item stays; and the
+        // combo box 20 px from the item is compared with the item, as before.
+        let mut item = named_node("Font", "listitem", (0, 0));
+        item.bounding_box = (-5, -5, 5, 5);
+        let mut button = named_node("Font", "button", (10, 0));
+        button.supported_actions = vec![state::SupportedAction::Invoke];
+        button.bounding_box = (5, -5, 15, 5);
+        let combo = named_node("Font", "combobox", (20, 0));
+        let mut nodes = vec![item, button, combo];
+        dedupe_stacked_nodes(&mut nodes);
+        let kept: Vec<_> = nodes
+            .iter()
+            .map(|node| node.control_type.as_str())
+            .collect();
+        assert_eq!(kept, ["listitem", "combobox"]);
+
+        // Inside it, the button stands for the item, from the item's place.
+        let mut item = named_node("Font", "listitem", (0, 0));
+        item.bounding_box = (-12, -12, 12, 12);
+        let mut button = named_node("Font", "button", (10, 0));
+        button.supported_actions = vec![state::SupportedAction::Invoke];
+        button.bounding_box = (5, -5, 12, 5);
+        let combo = named_node("Font", "combobox", (20, 0));
+        let mut nodes = vec![item, button, combo];
+        dedupe_stacked_nodes(&mut nodes);
+        let kept: Vec<_> = nodes
+            .iter()
+            .map(|node| node.control_type.as_str())
+            .collect();
+        assert_eq!(kept, ["button", "combobox"]);
     }
 
     #[test]
