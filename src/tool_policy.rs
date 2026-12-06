@@ -61,6 +61,7 @@ pub fn wait_for_observers(process: Option<u32>) {
 pub struct ToolCall {
     name: &'static str,
     finished: bool,
+    _badge: crate::badge::BadgeGuard,
 }
 
 impl ToolCall {
@@ -72,6 +73,7 @@ impl ToolCall {
         Ok(Self {
             name,
             finished: false,
+            _badge: crate::badge::begin(name),
         })
     }
 
@@ -109,6 +111,7 @@ fn write_audit(tool: &str, ok: bool) {
     };
     let record = serde_json::json!({
         "ts": chrono::Utc::now().to_rfc3339(),
+        "session": crate::badge::session_label(),
         "tool": tool,
         "ok": ok,
     });
@@ -185,7 +188,8 @@ mod tests {
         assert_eq!(record["tool"], "CursorPosition");
         assert_eq!(record["ok"], true);
         assert!(record["ts"].is_string());
-        assert_eq!(record.as_object().unwrap().len(), 3);
+        assert!(record["session"].is_string());
+        assert_eq!(record.as_object().unwrap().len(), 4);
         std::fs::remove_file(path).unwrap();
     }
 }
