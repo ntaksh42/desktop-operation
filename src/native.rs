@@ -362,6 +362,172 @@ pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), Strin
     Ok(())
 }
 
+/// Which mouse button a posted click uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostedButton {
+    Left,
+    Right,
+}
+
+/// The top-level window a posted input at the screen point `(x, y)` goes to:
+/// the window the latest Snapshot was taken of when it spans the point, even
+/// behind other windows, or else the window shown there.
+pub(crate) fn host_at(x: i32, y: i32) -> Option<isize> {
+    let inside = |handle: isize| {
+        crate::window::get_window_rect(handle).is_some_and(|(left, top, width, height)| {
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        })
+    };
+    crate::state::latest_target()
+        .filter(|&handle| crate::window::is_shown(handle) && inside(handle))
+        .or_else(|| crate::window::root_window_at(x, y))
+}
+
+/// Clicks the screen point `(x, y)` inside `host` by posting the window under
+/// it a press and a release, as a person's click would bring. The cursor does
+/// not move and nothing comes to the front, so it works on a window behind
+/// others. Returns the window that got the click, before the application has
+/// handled it.
+///
+/// A control that asks the real mouse whether a drag began, as some lists do
+/// on a press, sees its button up and takes the click as a plain one.
+pub(crate) fn post_click(
+    host: isize,
+    x: i32,
+    y: i32,
+    button: PostedButton,
+) -> Result<HWND, String> {
+    use windows::Win32::System::SystemServices::MK_RBUTTON;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+    let host = HWND(host as *mut _);
+    if !unsafe { IsWindow(Some(host)).as_bool() } {
+        return Err(format!("The window is gone. {NOT_SENT}"));
+    }
+    if !crate::window::is_enabled(crate::window::root_window(host.0 as isize)) {
+        return Err(format!(
+            "The window is blocked by a dialog; answer the dialog first. {NOT_SENT}"
+        ));
+    }
+    let target = deepest_window_at(host, x, y);
+    let at = client_point(target, x, y)?;
+    let (down, up, held) = match button {
+        PostedButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON.0),
+        PostedButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON.0),
+    };
+    let messages = [
+        (WM_MOUSEMOVE, WPARAM(0)),
+        (down, WPARAM(held as usize)),
+        (up, WPARAM(0)),
+    ];
+    for (index, (message, wparam)) in messages.into_iter().enumerate() {
+        if let Err(error) = unsafe { PostMessageW(Some(target), message, wparam, at) } {
+            let sent = if index == 0 { NOT_SENT } else { MAYBE_SENT };
+            return Err(format!(
+                "The click was cut short: {}. {sent}",
+                error.message()
+            ));
+        }
+    }
+    Ok(target)
+}
+
+/// The window that has the keyboard focus in the thread of `window`. That
+/// window need not be in front: each thread keeps its own focus, which a
+/// posted click moves.
+pub(crate) fn thread_focus(window: HWND) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }
+        .ok()
+        .map(|_| info.hwndFocus)
+        .filter(|focus| !focus.0.is_null())
+}
+
+/// Whether `window` is `inside` or one of its descendants.
+pub(crate) fn is_within(window: HWND, inside: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+    window == inside || unsafe { IsChild(inside, window) }.as_bool()
+}
+
+/// Types `text` into `window` by posting it the characters, and Enter after
+/// them when `enter`.
+pub(crate) fn post_typing(window: HWND, text: &str, enter: bool) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+    let post = |message: u32, wparam: usize, lparam: isize, first: bool| {
+        unsafe { PostMessageW(Some(window), message, WPARAM(wparam), LPARAM(lparam)) }.map_err(
+            |error| {
+                let sent = if first { NOT_SENT } else { MAYBE_SENT };
+                format!("The typing was cut short: {}. {sent}", error.message())
+            },
+        )
+    };
+    let mut first = true;
+    for unit in text.encode_utf16() {
+        post(WM_CHAR, unit as usize, 1, first)?;
+        first = false;
+    }
+    if enter {
+        // The application's own message loop turns the key into its character,
+        // as it does for a person's key.
+        let scan = unsafe { MapVirtualKeyW(VK_RETURN.0 as u32, MAPVK_VK_TO_VSC) } as isize;
+        post(WM_KEYDOWN, VK_RETURN.0 as usize, 1 | scan << 16, first)?;
+        post(
+            WM_KEYUP,
+            VK_RETURN.0 as usize,
+            1 | scan << 16 | 1 << 30 | 1 << 31,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// The window a posted input at the screen point `(x, y)` inside `host` goes
+/// to, when the point is in its client area.
+pub(crate) fn window_at(host: isize, x: i32, y: i32) -> Result<HWND, String> {
+    let host = HWND(host as *mut _);
+    if !unsafe { IsWindow(Some(host)).as_bool() } {
+        return Err(format!("The window is gone. {NOT_SENT}"));
+    }
+    let target = deepest_window_at(host, x, y);
+    client_point(target, x, y)?;
+    Ok(target)
+}
+
+/// The screen point `(x, y)` as the `lParam` of a mouse message to `window`,
+/// when it falls in its client area.
+fn client_point(window: HWND, x: i32, y: i32) -> Result<LPARAM, String> {
+    let mut point = POINT { x, y };
+    if !unsafe { ScreenToClient(window, &mut point) }.as_bool() {
+        return Err(format!(
+            "The point could not be placed in the window. {NOT_SENT}"
+        ));
+    }
+    let mut client = RECT::default();
+    unsafe { GetClientRect(window, &mut client) }
+        .map_err(|error| format!("The window has no client area: {error}. {NOT_SENT}"))?;
+    if point.x < client.left
+        || point.y < client.top
+        || point.x >= client.right
+        || point.y >= client.bottom
+    {
+        return Err(format!(
+            "({x}, {y}) is outside the window that shows it. {NOT_SENT}"
+        ));
+    }
+    Ok(LPARAM(
+        ((point.y as u16 as u32) << 16 | point.x as u16 as u32) as i32 as isize,
+    ))
+}
+
 /// The innermost shown child of `window` at the screen point `(x, y)`: the
 /// window that would get a click there if nothing covered it.
 fn deepest_window_at(window: HWND, x: i32, y: i32) -> HWND {
@@ -389,6 +555,62 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A posted click focuses an edit box that is not in front and posted
+    /// characters and Enter land in it, without the real mouse or keyboard.
+    #[test]
+    fn posted_click_and_typing_reach_an_edit_box() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextW, MSG, PM_REMOVE,
+            PeekMessageW, TranslateMessage, WINDOW_STYLE, WS_BORDER, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+        let edit = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("EDIT"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_MULTILINE as u32),
+                40,
+                40,
+                240,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("edit window");
+        let pump = || {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        let mut client = RECT::default();
+        unsafe { GetClientRect(edit, &mut client) }.unwrap();
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(edit, &mut origin) }.unwrap();
+        let (x, y) = (origin.x + 10, origin.y + 10);
+        let target = post_click(edit.0 as isize, x, y, PostedButton::Left).expect("click");
+        assert_eq!(target, edit);
+        pump();
+        assert_eq!(thread_focus(edit), Some(edit));
+        post_typing(edit, "ab", true).expect("typing");
+        pump();
+        let mut buffer = [0u16; 64];
+        let length = unsafe { GetWindowTextW(edit, &mut buffer) } as usize;
+        let text = String::from_utf16_lossy(&buffer[..length]);
+        unsafe {
+            let _ = DestroyWindow(edit);
+        }
+        assert_eq!(text, "ab\r\n");
+    }
 
     #[test]
     fn controls_are_recognized_inside_toolkit_class_names() {

@@ -330,7 +330,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Click",
-        description = "Presses the control at coordinates [x, y] or with a Snapshot id (label). Without headed=true a plain single left click goes through UI Automation, like InvokeElement: the mouse does not move and no window comes forward. Coordinates then refer to the windows in the last Snapshot. With headed=true it is a real mouse click, which is also what right and middle buttons, clicks other than 1 (0=hover only, 2=double, 3=triple) and modifier (shift/ctrl/alt/win held during the click) need. Provide either loc or label."
+        description = "Presses the control at coordinates [x, y] or with a Snapshot id (label). Without headed=true a plain single left click goes through UI Automation, like InvokeElement: the mouse does not move and no window comes forward. Coordinates then refer to the windows in the last Snapshot. Where UI Automation has nothing to press and loc is given, and for a right click, the click is posted to the window at that point instead, still without the mouse; controls that read the real mouse ignore it. With headed=true it is a real mouse click, which is also what middle buttons, clicks other than 1 (0=hover only, 2=double, 3=triple) and modifier (shift/ctrl/alt/win held during the click) need. Provide either loc or label."
     )]
     async fn click(
         &self,
@@ -379,7 +379,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Type",
-        description = "Enters text into the field at coordinates [x, y] or with a Snapshot id (label). Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; with it, the field is clicked and typed into, which press_enter needs and caret_position 'idle' (where the click lands) and 'end' then tell apart. Provide either loc or label."
+        description = "Enters text into the field at coordinates [x, y] or with a Snapshot id (label). Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; press_enter then posts a click and Enter to that point. Where UI Automation cannot write the field and loc is given, a click and the characters are posted to the window at that point instead (no clear). With headed=true the field is clicked and typed into, and caret_position 'idle' (where the click lands) and 'end' then tell apart. Provide either loc or label."
     )]
     async fn type_tool(
         &self,

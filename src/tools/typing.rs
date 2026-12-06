@@ -97,21 +97,98 @@ pub fn type_text(params: TypeParams) -> Result<String, String> {
 }
 
 /// Background-mode `Type`: sets the field's value through UI Automation
-/// instead of clicking and sending keys.
+/// instead of clicking and sending keys. A field UI Automation cannot write,
+/// such as a cell of a grid drawn by the application, gets a posted click and
+/// posted characters at `loc` instead; Enter is always posted.
 fn type_in_background(params: TypeParams) -> Result<String, String> {
-    if opt_bool(&params.press_enter, false)? {
-        crate::background::ensure_input_allowed("press_enter").map_err(|error| {
-            format!("{error} To submit, press the form's button. Nothing was sent.")
-        })?;
-    }
+    let press_enter = opt_bool(&params.press_enter, false)?;
     let clear = opt_bool(&params.clear, false)?;
     let edit = background_edit(clear, params.caret_position.unwrap_or(CaretPosition::Idle));
-    let node = resolve_node_required(params.loc, params.label, PointTarget::Text)?;
-    let value = set_value_report(&node, &params.text, edit)?;
+    let written = resolve_node_required(params.loc.clone(), params.label, PointTarget::Text)
+        .and_then(|node| set_value_report(&node, &params.text, edit).map(|value| (node, value)));
+    match written {
+        Ok((node, value)) => {
+            if !press_enter {
+                return Ok(format!(
+                    "Typed into {} (background mode). {value}",
+                    describe_node(&node)
+                ));
+            }
+            let point = resolve_point_required(params.loc, params.label)?;
+            posted_enter(point).map_err(|error| {
+                format!("The text was set ({value}), but Enter was not: {error}")
+            })?;
+            return Ok(format!(
+                "Typed into {} and posted Enter (background mode). {value}",
+                describe_node(&node)
+            ));
+        }
+        // Only where UI Automation had no way to write: an error that may
+        // have reached the application, or that refuses on purpose (a
+        // read-only or password field), stands.
+        Err(error) if params.loc.is_none() || !semantic::has_no_uia_route(&error) => {
+            return Err(error);
+        }
+        Err(_) => {}
+    }
+    if clear {
+        return Err(format!(
+            "UI Automation cannot write this field, and clear is not available when \
+             typing by posted messages. Type without clear, or pass headed=true. {}",
+            semantic::NOT_SENT
+        ));
+    }
+    let point = resolve_point_required(params.loc, params.label)?;
+    posted_keys(point, &params.text, press_enter)?;
+    let enter = if press_enter { " and Enter" } else { "" };
     Ok(format!(
-        "Typed into {} (background mode). {value}",
-        describe_node(&node)
+        "Clicked ({},{}) and typed {:?}{enter} by posting messages, without the mouse or \
+         keyboard (background mode); the text went where that click put the caret. \
+         Look before repeating it.",
+        point.0, point.1, params.text
     ))
+}
+
+/// Focuses what is at the screen point by a posted click, then posts `text`
+/// and, when `enter`, the Enter key to it. Nothing is typed when the click
+/// left the keyboard focus elsewhere, such as in another field of the window.
+fn posted_keys((x, y): (i32, i32), text: &str, enter: bool) -> Result<(), String> {
+    use crate::native::{PostedButton, host_at, is_within, post_click, post_typing, thread_focus};
+    let host = host_at(x, y)
+        .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
+    crate::badge::set_target(host);
+    crate::delivery::attempt_instead();
+    let target = post_click(host, x, y, PostedButton::Left)?;
+    // The click has to move the focus before the characters arrive; some
+    // controls open their editor on it.
+    let mut focus = None;
+    crate::semantic::poll_until(Duration::from_millis(500), || {
+        focus = thread_focus(target).filter(|&focus| is_within(focus, target));
+        focus.is_some()
+    });
+    let Some(focus) = focus else {
+        crate::delivery::observed(false);
+        return Err(format!(
+            "The click at ({x},{y}) was posted, but the keyboard focus did not move into the              control there, so no text was typed. {}",
+            crate::semantic::MAYBE_SENT
+        ));
+    };
+    post_typing(focus, text, enter)
+        .map_err(|error| error.replace(semantic::NOT_SENT, crate::semantic::MAYBE_SENT))?;
+    std::thread::sleep(input_sim::input_settle_delay());
+    crate::delivery::observed(false);
+    Ok(())
+}
+
+/// Posts Enter to the control at the screen point, after its text was set.
+fn posted_enter((x, y): (i32, i32)) -> Result<(), String> {
+    let host = crate::native::host_at(x, y)
+        .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
+    let target = crate::native::window_at(host, x, y)?;
+    crate::delivery::attempt();
+    crate::native::post_typing(target, "", true)?;
+    std::thread::sleep(input_sim::input_settle_delay());
+    Ok(())
 }
 
 /// How background mode applies `clear` and `caret_position`: there is no caret

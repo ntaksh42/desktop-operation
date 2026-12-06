@@ -31,6 +31,16 @@ pub(crate) const MAYBE_SENT: &str =
     "It may have taken effect: look at the window before repeating the action.";
 /// Ends one for an action the application got and did not carry out.
 pub(crate) const WAS_SENT: &str = "The action was sent.";
+/// Says, before [`NOT_SENT`], that UI Automation has no way to act at the
+/// place, as opposed to refusing to: a disabled control, a text field, a window
+/// that does not respond. Only these errors may be answered by posting input.
+pub(crate) const NO_UIA_ROUTE: &str = "UI Automation has no way to do it there.";
+
+/// Whether `error` says UI Automation could not act at all, so that the same
+/// input may be posted to the window instead.
+pub(crate) fn has_no_uia_route(error: &str) -> bool {
+    error.ends_with(NOT_SENT) && error.contains(NO_UIA_ROUTE)
+}
 
 /// Whether an action reached the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -533,7 +543,7 @@ fn unsupported(identity: &ElementNode, what: &str) -> String {
         .map(|action| action.name())
         .collect();
     format!(
-        "Element {} ({:?}) does not support {what}. Its actions: {}. {NOT_SENT}",
+        "Element {} ({:?}) does not support {what}. Its actions: {}. {NO_UIA_ROUTE} {NOT_SENT}",
         identity.element_id,
         identity.name,
         if offers.is_empty() {
@@ -598,7 +608,7 @@ fn default_action(
             })
             .ok_or_else(|| {
                 format!(
-                    "Element {} has no supported semantic UIA action. {NOT_SENT}",
+                    "Element {} has no supported semantic UIA action. {NO_UIA_ROUTE} {NOT_SENT}",
                     identity.element_id
                 )
             })?;
@@ -648,7 +658,8 @@ fn select(
                 } else {
                     call.Select()
                 }
-            })?
+            })
+            .map_err(|error| refused_if_unselected(error, &selected, identity))?
         }
     };
     if let Some(list) = container.filter(|control| control.kind == Kind::ListBox) {
@@ -675,6 +686,36 @@ fn select(
         )),
         Err(_) => Ok(sent.done("select", None)),
     }
+}
+
+/// A selection the application answered with an error, as some tab controls
+/// do, said nothing about whether it took. When the item is still not
+/// selected once it settles, it did not: nothing changed, and the caller may
+/// reach it another way.
+fn refused_if_unselected(
+    error: String,
+    selected: &impl Fn() -> windows::core::Result<bool>,
+    identity: &ElementNode,
+) -> String {
+    // A call that timed out or ended without a result may still be carried
+    // out later; only one the application answered with an error is over.
+    if !error.starts_with("The application reported:") || !error.ends_with(MAYBE_SENT) {
+        return error;
+    }
+    let mut now = Ok(false);
+    poll_until(VERIFY_TIMEOUT, || {
+        now = selected();
+        now != Ok(false)
+    });
+    if now != Ok(false) {
+        return error;
+    }
+    format!(
+        "{} Element {} ({:?}) is still not selected, so it took no effect. {NO_UIA_ROUTE} {NOT_SENT}",
+        error.trim_end_matches(MAYBE_SENT).trim_end(),
+        identity.element_id,
+        identity.name
+    )
 }
 
 pub(crate) fn toggle_state_name(state: ToggleState) -> &'static str {
@@ -1635,7 +1676,7 @@ fn recorded_node_at(
 
 fn nothing_at(x: i32, y: i32, target: PointTarget) -> String {
     format!(
-        "The control at ({x},{y}) offers no {} through UI Automation. {NOT_SENT}",
+        "The control at ({x},{y}) offers no {} through UI Automation. {NO_UIA_ROUTE} {NOT_SENT}",
         if target == PointTarget::Text {
             "writable text"
         } else {
@@ -1734,6 +1775,50 @@ unsafe fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only errors saying UI Automation could not act let input be posted
+    /// instead; refusals and errors that may have reached the application
+    /// do not.
+    #[test]
+    fn only_a_missing_uia_route_lets_input_be_posted() {
+        assert!(has_no_uia_route(&nothing_at(1, 2, PointTarget::Action)));
+        assert!(has_no_uia_route(&nothing_at(1, 2, PointTarget::Text)));
+        let field = ElementNode {
+            name: "Name".to_string(),
+            ..Default::default()
+        };
+        assert!(!has_no_uia_route(&field_not_pressable(&field, 1, 2)));
+        assert!(!has_no_uia_route(&format!(
+            "The application reported: x. {MAYBE_SENT}"
+        )));
+        assert!(!has_no_uia_route(&format!(
+            "The window at (1,2) is not responding. {NOT_SENT}"
+        )));
+    }
+
+    #[test]
+    fn a_selection_that_timed_out_stays_maybe_sent() {
+        let identity = ElementNode::default();
+        let unselected = || Ok(false);
+        let timed_out =
+            format!("The application has not finished the action after 10s. {MAYBE_SENT}");
+        assert_eq!(
+            refused_if_unselected(timed_out.clone(), &unselected, &identity),
+            timed_out
+        );
+        let refused = refused_if_unselected(
+            format!("The application reported: bad parameter. {MAYBE_SENT}"),
+            &unselected,
+            &identity,
+        );
+        assert!(has_no_uia_route(&refused), "{refused}");
+        let selected = || Ok(true);
+        let error = format!("The application reported: bad parameter. {MAYBE_SENT}");
+        assert_eq!(
+            refused_if_unselected(error.clone(), &selected, &identity),
+            error
+        );
+    }
 
     #[test]
     fn line_ends_do_not_make_a_written_value_different() {

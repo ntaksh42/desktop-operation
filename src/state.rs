@@ -67,6 +67,9 @@ pub struct ElementNode {
     pub unique: bool,
     /// Captured for its text. Never addressed by label or id.
     pub informative: bool,
+    /// A control kept for its text because it was disabled (greyed out) in a
+    /// window that otherwise takes input.
+    pub disabled: bool,
     /// What the control is set to, as shown to the caller: `checked`,
     /// `selected`, `expanded`, and their opposites.
     pub states: Vec<&'static str>,

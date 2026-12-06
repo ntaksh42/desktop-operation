@@ -321,13 +321,22 @@ fn has_visible_child(window: HWND) -> bool {
 }
 
 /// Whether one of `pids` shows a standard dialog box (`#32770`).
-pub(crate) fn has_dialog(pids: &[u32]) -> bool {
-    crate::window::all_top_level().into_iter().any(|handle| {
-        let window = HWND(handle as *mut core::ffi::c_void);
-        unsafe { IsWindowVisible(window) }.as_bool()
-            && pids.contains(&crate::window::process_id(handle))
-            && class_name(window) == "#32770"
+pub(crate) fn has_dialog(pids: &[u32], except: &[isize]) -> bool {
+    open_dialogs().into_iter().any(|handle| {
+        !except.contains(&handle) && pids.contains(&crate::window::process_id(handle))
     })
+}
+
+/// The visible standard dialog boxes (`#32770`) on the desktop. Only window
+/// classes are read, which sends no message to their applications.
+pub(crate) fn open_dialogs() -> Vec<isize> {
+    crate::window::all_top_level()
+        .into_iter()
+        .filter(|&handle| {
+            let window = HWND(handle as *mut core::ffi::c_void);
+            unsafe { IsWindowVisible(window) }.as_bool() && class_name(window) == "#32770"
+        })
+        .collect()
 }
 
 /// A standard dialog box on screen, read with window messages.

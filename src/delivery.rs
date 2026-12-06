@@ -121,6 +121,12 @@ pub fn attempt() {
     update(|record| record.attempts += 1);
 }
 
+/// [`attempt`] for input that replaces an earlier way that sent nothing: the
+/// two are one attempt, so that a failure of both still reads as not sent.
+pub fn attempt_instead() {
+    update(|record| record.attempts = record.attempts.max(1));
+}
+
 /// Records whether the result of an action was read back and showed what was
 /// asked for.
 pub fn observed(confirmed: bool) {

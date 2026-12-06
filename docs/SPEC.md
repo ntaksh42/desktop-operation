@@ -29,7 +29,7 @@ Windows デスクトップ自動化のための MCP サーバー `desktop-operat
   - 上限は 10 秒に、呼び出しが指定した待ち時間（`InvokeElement` の `wait_timeout`、`WaitFor` の `timeout`）を足したものとする。`Snapshot` は 10 秒と、`timeout_ms` に 2 秒を足した時間の長いほうとする。`Type` は 1 文字につき 0.1 秒を足し、`MultiEdit` は 30 秒とする。
   - 上限を過ぎた呼び出しは、結果を待たずに `isError` で返す。表示文には、そのとき画面にある標準ダイアログ（`#32770`）のタイトル、本文、ボタン名を書く。ダイアログの文字は 1 秒まで読み、それ以降のダイアログは文字を読まずに挙げる。操作系ツールの disposition は `delivery_uncertain` とする。
   - 返す前に、呼び出しが読む・操作するプロセスのダイアログ（なければ画面にある最初のダイアログ、ダイアログがなければそのプロセスの窓）を最前面に出し、画面からその範囲を写した画像を添える。最前面に出すのは `headed` の指定によらない。返すまでに画面を読む時間は 3 秒までとし、超えたらダイアログを挙げずに返す。
-  - 呼び出しが読む・操作するプロセスに標準ダイアログが出ていれば、上限を待たずに同じ形で返す。待ち始めるのは開始から 2 秒後（`Snapshot` は `timeout_ms` に 2 秒を足した時間）で、その後は 0.25 秒ごとに確かめる。呼び出し元が待ち（`wait_for`、`wait_for_gone`）を指定した `InvokeElement` と、`WaitFor`、`Screenshot` には適用しない。
+  - 呼び出しが読む・操作するプロセスに、呼び出しの開始後に標準ダイアログが出たら、上限を待たずに同じ形で返す。開始時にすでに出ていたダイアログでは返さない（そのダイアログに答える呼び出しを打ち切らないため）。待ち始めるのは開始から 2 秒後（`Snapshot` は `timeout_ms` に 2 秒を足した時間）で、その後は 0.25 秒ごとに確かめる。呼び出し元が待ち（`wait_for`、`wait_for_gone`）を指定した `InvokeElement` と、`WaitFor`、`Screenshot` には適用しない。
   - 打ち切った呼び出しはスレッド上で動き続ける。その呼び出しが持つ入力ロックと、操作対象のプロセスに対する待たせは、後続の呼び出しを止めない。
   - 打ち切った呼び出しが終わるまで、見つけたダイアログのプロセスは UI Automation を使わず、ウィンドウメッセージで読んで操作する。
 - 曖昧一致（fuzzy マッチ）のしきい値は次のとおりとする。
@@ -222,7 +222,12 @@ UI ツリーを省略して高速にスクリーンショットを取得する�
 | modifier | string? | null（`shift` / `ctrl` / `alt` / `win`。クリック中のみ押下し、終了時に必ず解放） |
 | headed | bool | false（共通） |
 
-- `headed=false` では、通常の左シングルクリック（`button=left`, `clicks=1`, `modifier=null`）のみ受け付け、UI Automation で対象要素を押下する。他のボタン・複数回クリック・ホバー・修飾キーはエラーで拒否する。テキスト入力欄は `Type` を使うよう促して拒否する。
+- `headed=false` では、修飾キーなしの左または右のシングルクリックだけを受け付ける。中ボタン・複数回クリック・ホバー・修飾キーはエラーで拒否する。
+  - 左クリックは UI Automation で対象要素を押下する。テキスト入力欄は `Type` を使うよう促して拒否する。
+  - UI Automation の選択（SelectionItem）がアプリのエラーで終わり、少し待っても項目が選ばれていなければ、効果がなかったものとして `Nothing was sent.` で終える。タブなどでは、これで下のメッセージで送るクリックに切り替わる。
+  - UI Automation が何も送らずに失敗し（エラーが `Nothing was sent.` で終わる）、`loc` が指定されている場合は、その点の窓へ `WM_MOUSEMOVE`・ボタンを押す・離すメッセージを送る。右クリックは常にこの方法で送る。カーソルは動かず、窓も前面に出ない。
+  - 送り先は、直近の Snapshot の窓がその点を含めばその窓、なければその点に見える窓の、点の下にある最も深い子ウィンドウとする。窓がダイアログで無効になっていれば送らずにエラーにする。
+  - 本物のマウスの位置やボタン状態を見るコントロール（KV STUDIO のユニット IO 変数の表など）には効かない。応答は「メッセージで送った」と書き、disposition は `delivered_unverified` とする。
 - `headed=true` では実マウスで入力する。応答は `"{Hover|Single|Double|Triple} {button} clicked at ({x},{y})."`。
 
 ## 8.1 InvokeElement
@@ -245,7 +250,7 @@ UI Automation パターンで要素を直接操作する。
 - 要素は所有ウィンドウ内で `RuntimeId` により再解決する。見つからない場合は、`ControlType`・`AutomationId`・`Name` の組が取得時も現在もウィンドウ内に 1 つだけのときに限り同じ要素とみなす。
 - 所有ウィンドウの HWND が取得時と別のプロセス（PID または開始時刻が異なる）のものになっていれば拒否する。
 - `element_ids` に複数指定した場合は順に実行し、失敗した要素で停止する。
-- `find` / `role` 指定時は対象ウィンドウを再取得して Snapshot として保持する。一致が 1 件かつ走査完了時のみ実行し、0 件・複数件・走査タイムアウト時は何も実行せず候補を最大 10 件（id 付き）列挙して拒否する。
+- `find` / `role` 指定時は対象ウィンドウを再取得して Snapshot として保持する。一致が 1 件かつ走査完了時のみ実行し、0 件・複数件・走査タイムアウト時は何も実行せず候補を最大 10 件（id 付き）列挙して拒否する。使える要素が 0 件で、無効（グレーアウト）な要素が一致したときは、それが無効であることと名前を挙げて拒否する。
 - `auto` は `Invoke` → `SelectionItem.Select` → `Toggle` → `ExpandCollapse` の順で利用できるパターンを実行する。`check` / `uncheck` / `expand` / `collapse` はすでにその状態なら何も送らない。
 - `report_text != false` のとき、対象ウィンドウの最後の Snapshot から新たに現れたテキスト（要素名と入力値、入力値は 200 文字まで）を最大 15 件報告する。同時にウィンドウを再取得して Snapshot として保持し、新たに出現した名前付き・AutomationId 付きコントロールを最大 25 件（id 付き）報告する。`wait_for` / `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていればその結果を再利用する。
 - `fallback_to_click=true` は明示指定時だけ許可し、保存された中心が現在の所有ウィンドウと要素 bounds 内にあることを検証する。
@@ -284,10 +289,12 @@ UI Automation パターンで要素を直接操作する。
 | loc / label | | どちらか必須 |
 | clear | bool | false |
 | caret_position | `start` \| `idle` \| `end` | `"idle"` |
-| press_enter | bool | false（`headed=true` 必須） |
+| press_enter | bool | false |
 | headed | bool | false（共通） |
 
-- `headed=false`: UI Automation で値を設定して読み戻す。`clear=true` で置換、`caret_position=start` で先頭追記、それ以外は末尾追記。パスワード欄の値は読み返さない。コンボボックスは一致する項目を選択し、スライダーは数値へ移動する。`press_enter=true` は拒否する。
+- `headed=false`: UI Automation で値を設定して読み戻す。`clear=true` で置換、`caret_position=start` で先頭追記、それ以外は末尾追記。パスワード欄の値は読み返さない。コンボボックスは一致する項目を選択し、スライダーは数値へ移動する。`press_enter=true` では値を設定した後、その点へクリックと Enter キーをメッセージで送る。
+  - UI Automation が何も送らずに失敗し、`loc` が指定されている場合は、その点へクリックをメッセージで送り、0.15 秒後にそのスレッドでフォーカスを持つ窓へ文字を `WM_CHAR` で送る（`press_enter=true` なら続けて Enter の `WM_KEYDOWN` / `WM_KEYUP`）。この経路では `clear=true` を拒否し、`caret_position` は使わない。disposition は `delivered_unverified` とする。
+  - 本物のマウスやキーの状態を見るコントロールには効かない。KV STUDIO のユニット IO 変数の表では、セルの選択が動かず、文字は直前に選ばれていたセルに入った。
 - `headed=true`: クリックでフォーカス → キャレット移動（`start`=Home / `end`=End）→ `clear=true` なら Ctrl+A → Backspace → 入力。クリックから 1 秒経ってもアクティブウィンドウが変わらずクリック先アプリにもキー入力が届かない場合は入力せずにエラーにする（`label` 指定時は覆われていない部分をクリックする）。UTF-8 で 20 バイト以上かつ `\n`・`\t`・`\r` を含まない文字列は、クリップボードがテキスト形式のみのときにペーストで入力し（元の内容を保存して復元。外部で変更された場合は上書きしない）、それ以外は 1 文字ずつ `KEYEVENTF_UNICODE` で送信する（間隔 5ms。`\n`→Enter、`\t`→Tab）。部分入力はエラー、確認不能は警告を返し、二重送信を避ける。応答は `"Typed {text} at ({x},{y})."`。
 
 ## 10. Scroll
