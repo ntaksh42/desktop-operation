@@ -6,7 +6,9 @@ use serde::Deserialize;
 use crate::input_sim::{self, MouseButton};
 use crate::params::ListOrString;
 use crate::semantic::{self, ElementAction, PointTarget};
-use crate::tools::support::{describe_node, resolve_node_required, resolve_point_required};
+use crate::tools::support::{
+    bring_forward, brought_note, describe_node, resolve_node_required, resolve_point_required,
+};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -92,6 +94,12 @@ pub fn click(params: ClickParams) -> Result<String, String> {
         let point = resolve_point_required(params.loc, params.label)?;
         return posted_click(point, button);
     }
+    // A hover needs no window in front.
+    let brought = if clicks == 0 {
+        None
+    } else {
+        bring_forward(params.loc.as_ref(), params.label)?
+    };
     let (x, y) = resolve_point_required(params.loc, params.label)?;
 
     // Tell the human the desktop is being driven; concurrent manual input
@@ -130,8 +138,9 @@ pub fn click(params: ClickParams) -> Result<String, String> {
         3 => "Triple",
         _ => unreachable!("click count validated above"),
     };
+    let front = brought_note(brought);
     Ok(format!(
-        "{clicks_word} {} clicked at ({x},{y}).",
+        "{clicks_word} {} clicked at ({x},{y}).{front}",
         button.label()
     ))
 }

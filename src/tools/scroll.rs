@@ -10,7 +10,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use crate::input_sim;
 use crate::params::ListOrString;
 use crate::semantic::{self, PointTarget};
-use crate::tools::support::{describe_node, resolve_node_required, resolve_point_optional};
+use crate::tools::support::{
+    bring_forward, brought_note, describe_node, resolve_node_required, resolve_point_optional,
+};
 
 const NOTCH_INTERVAL: Duration = Duration::from_millis(50);
 const SHIFT_KEY_WAIT: Duration = Duration::from_millis(50);
@@ -99,6 +101,7 @@ pub fn scroll(params: ScrollParams) -> Result<String, String> {
 
     // Tell the human the desktop is being driven; concurrent manual input
     // steals focus and breaks the capture path.
+    let brought = bring_forward(params.loc.as_ref(), params.label)?;
     let _overlay = crate::overlay::InputOverlay::show();
     let point = resolve_point_optional(params.loc, params.label)?;
     let modifier = input_sim::ModifierGuard::press(params.modifier.as_deref())?;
@@ -155,9 +158,10 @@ pub fn scroll(params: ScrollParams) -> Result<String, String> {
 
     let (x, y) = point.unwrap_or_else(input_sim::get_cursor_pos);
     Ok(format!(
-        "Scrolled {} {} by {wheel_times} wheel times at ({x},{y}).",
+        "Scrolled {} {} by {wheel_times} wheel times at ({x},{y}).{}",
         scroll_type.label(),
-        direction.label()
+        direction.label(),
+        brought_note(brought)
     ))
 }
 

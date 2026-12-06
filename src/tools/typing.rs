@@ -14,7 +14,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::input_sim::{self, MouseButton};
 use crate::params::{BoolOrString, ListOrString, opt_bool};
 use crate::semantic::{self, PointTarget, WrittenValue};
-use crate::tools::support::{describe_node, resolve_node_required, resolve_point_required};
+use crate::tools::support::{
+    bring_forward, brought_note, describe_node, resolve_node_required, resolve_point_required,
+};
 use crate::window;
 
 /// Strings at least this long, with no control characters, are typed via a
@@ -83,6 +85,7 @@ pub fn type_text(params: TypeParams) -> Result<String, String> {
     }
     // Tell the human the desktop is being driven; concurrent manual input
     // steals focus and breaks the capture path.
+    let brought = bring_forward(params.loc.as_ref(), params.label)?;
     let _overlay = crate::overlay::InputOverlay::show();
     let (x, y) = resolve_point_required(params.loc, params.label)?;
     let clear = opt_bool(&params.clear, false)?;
@@ -93,7 +96,11 @@ pub fn type_text(params: TypeParams) -> Result<String, String> {
     let warning = warning
         .map(|warning| format!("\n{warning}"))
         .unwrap_or_default();
-    Ok(format!("Typed {} at ({x},{y}).{warning}", params.text))
+    let front = brought_note(brought);
+    Ok(format!(
+        "Typed {} at ({x},{y}).{front}{warning}",
+        params.text
+    ))
 }
 
 /// Background-mode `Type`: sets the field's value through UI Automation

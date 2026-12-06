@@ -177,6 +177,36 @@ pub(crate) fn resolve_node_required(
     }
 }
 
+/// Before real input at `loc` or the element `label`, brings the window the
+/// input is meant for to the front (see `window::bring_forward_for_click`).
+/// Runs before the point is checked, which refuses an element another window
+/// covers. Returns the title of a window it brought forward.
+pub(crate) fn bring_forward(
+    loc: Option<&ListOrString<i32>>,
+    label: Option<i64>,
+) -> Result<Option<String>, String> {
+    if let Some(label) = label {
+        let node = resolve_label_value(label)?;
+        let (x, y) = node.center;
+        return Ok(crate::window::bring_forward_for_click(
+            x,
+            y,
+            Some(node.owner_handle),
+        ));
+    }
+    Ok(match as_loc_vec(loc.cloned())?.as_deref() {
+        Some(&[x, y]) => crate::window::bring_forward_for_click(x, y, None),
+        _ => None,
+    })
+}
+
+/// The sentence telling that `bring_forward` brought a window forward.
+pub(crate) fn brought_note(brought: Option<String>) -> String {
+    brought.map_or_else(String::new, |title| {
+        format!(" Brought {title:?} to the front first, so the input was not spent activating it.")
+    })
+}
+
 /// Names an element in a message, with its id when it has one.
 pub(crate) fn describe_node(node: &state::ElementNode) -> String {
     if node.element_id == 0 {

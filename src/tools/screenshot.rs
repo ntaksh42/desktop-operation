@@ -259,6 +259,8 @@ pub fn screenshot(params: &ScreenshotParams) -> Result<ScreenshotOutput, String>
         return screenshot_window(query, params);
     }
     crate::background::ensure_desktop_visible("A desktop Screenshot")?;
+    // Coordinates read from the whole desktop are meant for what is on top.
+    window::note_viewed(0);
     let result = snapshot::capture(&SnapshotParams {
         scope: None,
         window: None,
@@ -288,6 +290,7 @@ fn screenshot_window(query: &str, params: &ScreenshotParams) -> Result<Screensho
     let windows = window::list_snapshot_windows();
     let target = snapshot::find_window(query, &windows)?;
     let (captured, bounds, method) = capture::capture_window(target.handle)?;
+    window::note_viewed(target.handle);
     let blank = capture::is_blank(&captured);
 
     let (orig_width, orig_height) = (captured.width(), captured.height());

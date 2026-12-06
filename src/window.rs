@@ -5,6 +5,7 @@
 //! rather than the UIA-based Snapshot tree service.
 
 use std::cell::OnceCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -15,11 +16,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GA_ROOT,
-    GA_ROOTOWNER, GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetGUIThreadInfo, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MoveWindow,
-    SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WM_NULL, WindowFromPoint,
+    GA_ROOTOWNER, GUITHREADINFO, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, MoveWindow, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_NULL,
+    WS_CAPTION, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -582,6 +584,69 @@ pub fn switch_to(handle: isize) {
     }
 }
 
+/// The window the caller last looked at on its own: the window of the latest
+/// `Screenshot(window=...)` or Snapshot. Coordinates read from such an image
+/// are meant for that window even where another one covers it.
+static VIEWED: AtomicIsize = AtomicIsize::new(0);
+
+/// Records that the caller looked at `handle`.
+pub(crate) fn note_viewed(handle: isize) {
+    VIEWED.store(handle, Ordering::Relaxed);
+}
+
+/// How long a window brought to the front gets to become active.
+const FRONT_WAIT: Duration = Duration::from_millis(500);
+
+/// Brings the window a real click at `(x, y)` is meant for to the front, so
+/// that the click is not spent activating it and does not land on a window in
+/// front of it. That is `owner`'s window when the click names an element, else
+/// the last viewed window when it contains the point, else the window at the
+/// point. Returns that window's title when it had to be brought forward.
+pub(crate) fn bring_forward_for_click(x: i32, y: i32, owner: Option<isize>) -> Option<String> {
+    let contains = |handle: isize| {
+        window_rect(handle).is_some_and(|(left, top, width, height)| {
+            x >= left && y >= top && x < left + width && y < top + height
+        })
+    };
+    let viewed = Some(VIEWED.load(Ordering::Relaxed))
+        .filter(|&handle| handle != 0 && is_shown(handle) && contains(handle));
+    let target = owner
+        .map(root_window)
+        .or(viewed)
+        .or_else(|| root_window_at(x, y))?;
+    let hit = root_window_at(x, y);
+    // A menu or drop-down list takes the click as it is, and bringing a window
+    // forward would close it.
+    if is_popup(target)
+        || hit.is_some_and(|hit| {
+            hit != target && is_popup(hit) && process_id(hit) == process_id(target)
+        })
+    {
+        return None;
+    }
+    if root_window(foreground_handle()) == target && hit == Some(target) {
+        return None;
+    }
+    switch_to(target);
+    let until = Instant::now() + FRONT_WAIT;
+    while root_window(foreground_handle()) != target && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (root_window(foreground_handle()) == target).then(|| window_title(HWND(target as *mut _)))
+}
+
+/// Whether `window` is a menu or a drop-down list: a window without a caption
+/// that is a menu or belongs to another window.
+fn is_popup(window: isize) -> bool {
+    let hwnd = HWND(window as *mut _);
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if style & WS_CAPTION.0 == WS_CAPTION.0 {
+        return false;
+    }
+    let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null());
+    owned || window_class_name(hwnd) == "#32768"
+}
+
 /// The top-level window a click at `(x, y)` would reach, if any.
 pub fn root_window_at(x: i32, y: i32) -> Option<isize> {
     let hit = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -748,5 +813,95 @@ mod tests {
         // A start time that could not be read decides nothing.
         assert!(process(7, 100).is(process(7, 0)));
         assert!(!process(7, 0).is(process(8, 0)));
+    }
+
+    /// A plain window titled `title` at `(x, y)`, on its own thread.
+    fn show_window(title: &'static str, x: i32, y: i32) -> isize {
+        show_owned(title, x, y, None)
+    }
+
+    /// A window titled `title` at `(x, y)`, on its own thread: a captionless
+    /// popup of `owner` when one is given.
+    fn show_owned(title: &'static str, x: i32, y: i32, owner: Option<isize>) -> isize {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, GetMessageW, MSG, TranslateMessage, WINDOW_EX_STYLE,
+            WS_BORDER, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("Static"),
+                PCWSTR(wide.as_ptr()),
+                match owner {
+                    Some(_) => WS_POPUP | WS_BORDER | WS_VISIBLE,
+                    None => WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                },
+                x,
+                y,
+                400,
+                300,
+                owner.map(|owner| HWND(owner as *mut _)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            sender.send(window.0 as isize).unwrap();
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        });
+        receiver.recv().unwrap()
+    }
+
+    fn close(window: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        unsafe {
+            let _ = PostMessageW(Some(HWND(window as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    #[test]
+    #[ignore = "takes the foreground of an interactive Windows desktop; run with --ignored"]
+    fn a_real_click_brings_the_viewed_window_forward_first() {
+        let behind = show_window("click target behind", 200, 200);
+        let front = show_window("window in front", 250, 250);
+        switch_to(front);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(root_window_at(300, 300), Some(front));
+
+        // The caller looked at the window behind: the click is meant for it.
+        note_viewed(behind);
+        let brought = bring_forward_for_click(300, 300, None);
+        assert_eq!(brought.as_deref(), Some("click target behind"));
+        assert_eq!(root_window(foreground_handle()), behind);
+        assert_eq!(root_window_at(300, 300), Some(behind));
+
+        // Already in front and under the point: nothing to do.
+        assert_eq!(bring_forward_for_click(300, 300, None), None);
+
+        // A click naming an element goes to the element's window.
+        let brought = bring_forward_for_click(300, 300, Some(front));
+        assert_eq!(brought.as_deref(), Some("window in front"));
+        assert_eq!(root_window(foreground_handle()), front);
+
+        // A drop-down list the window in front opened takes the click as it
+        // is: bringing any window forward would close it.
+        let popup = show_owned("drop-down", 280, 280, Some(front));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(root_window_at(300, 300), Some(popup));
+        note_viewed(behind);
+        assert_eq!(bring_forward_for_click(300, 300, None), None);
+        assert_eq!(bring_forward_for_click(300, 300, Some(popup)), None);
+        assert_eq!(root_window_at(300, 300), Some(popup));
+
+        note_viewed(0);
+        close(popup);
+        close(front);
+        close(behind);
     }
 }
