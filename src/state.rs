@@ -214,6 +214,14 @@ pub(crate) fn snapshot_target(window: isize) -> Option<isize> {
         .and_then(|state| state.windows.first().copied())
 }
 
+/// The window the latest kept Snapshot was taken of, while it is open.
+pub(crate) fn latest_target() -> Option<isize> {
+    state_lock()
+        .last()
+        .and_then(|state| state.windows.first().copied())
+        .filter(|window| crate::window::exists(*window))
+}
+
 pub(crate) fn last_used_dom(handle: isize) -> bool {
     let root = crate::window::root_window(handle);
     state_lock()

@@ -116,16 +116,21 @@ Errors (not empty results) when the focused element does not support TextPattern
 
 | param | type | default | notes |
 |---|---|---|---|
-| element_id | uint64? | null | from a retained Snapshot; one of element_id/element_ids required |
+| element_id | uint64? | null | from a retained Snapshot or an earlier InvokeElement's new controls; give ids or find/role, not both |
 | element_ids | [uint64]? | null | several ids invoked in order, after element_id; stops at the first failure and reports what ran |
 | action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse; the last four do nothing when the element is already so |
 | wait_for | string? | null | then wait until the application shows this text |
 | wait_for_gone | string? | null | then wait until it no longer does |
 | wait_timeout | float | 10.0 | seconds for both waits, up to 120 |
+| find | string? | null | instead of an id: the control whose name or automation id contains this text; an exact match wins. Refused with the candidates' ids when several fit |
+| role | string? | null | control type for find, or alone |
+| window | string? | null | fuzzy title for find and role; defaults to the latest Snapshot's window |
 | fallback_to_click | bool | false | allow validated coordinate click when no semantic action exists; needs `headed` |
 | report_text | bool? | null | briefly check for new text by default. `true` allows up to 400 ms of polling without another confirmation. `false` skips the text report and the list of new controls |
 
-Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. Use `wait_for` or `wait_for_gone` when the action must produce a delayed result. Element ids stay valid afterwards.
+Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. After acting, the window is read again and kept as its Snapshot; the controls that were not there before are listed with their ids (up to 25, leaving out those with neither a name nor an automation id). Earlier ids stay valid. Use `wait_for` or `wait_for_gone` when the action must produce a delayed result.
+
+With `find` or `role` in place of ids, the window is read first and kept as its Snapshot. One fitting control is acted on. Several are refused (`not_delivered`) with up to 10 of them listed as `id=... type "name"` lines; none is refused too.
 
 The result also comes as structured content:
 
@@ -135,7 +140,8 @@ The result also comes as structured content:
 | elements[] | one per requested element, in order: `element_id`, `sent` (`yes` / `no` / `unknown`), `confirmed`, and when known `action` and `state` |
 | waits[] | `text`, `gone`, `met` |
 | opened_windows[] | titles |
-| message | the text of the response, without the disposition line |
+| new_elements[] | controls that appeared: `element_id`, `control_type`, `name`, and when set `automation_id` and `state` |
+| message | the text of the response, without the disposition line and without the list of new controls, which is in `new_elements` |
 | disposition, retry_safe | as above, from the elements' `sent` and `confirmed` |
 
 `confirmed` is true when the state was read back, a window opened, or a wait was met by text that had not been there before. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.

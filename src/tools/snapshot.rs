@@ -394,6 +394,26 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
     capture_inner(&params, uia::ReadMode::Snapshot, Some(handle), None)
 }
 
+/// Like [`capture_window_with_ids`], for the window whose title fuzzily
+/// matches `query`, or else the window of the latest Snapshot.
+pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<SnapshotResult, String> {
+    let handle = match query {
+        Some(_) => None,
+        None => Some(
+            state::latest_target()
+                .ok_or("No Snapshot names a window yet; pass window with the window's title")?,
+        ),
+    };
+    let use_dom = handle.is_some_and(state::last_used_dom);
+    let params = SnapshotParams {
+        window: query.map(str::to_string),
+        use_dom: Some(BoolOrString::Bool(use_dom)),
+        summary: Some(BoolOrString::Bool(true)),
+        ..Default::default()
+    };
+    capture_inner(&params, uia::ReadMode::Snapshot, handle, None)
+}
+
 /// Keeps a capture's element ids, as a Snapshot of its windows does.
 pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
     state::set_state(state::DesktopState {
