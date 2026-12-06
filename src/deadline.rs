@@ -124,7 +124,8 @@ pub async fn run<R: Send + 'static>(
 }
 
 /// [`run`], and once the call has taken `early`, stops waiting for it as soon
-/// as a process it involves shows a standard dialog: the application then
+/// as a process it involves shows a standard dialog that was not open when the
+/// call began: the application then
 /// answers nothing else until the dialog is answered, so the rest of the limit
 /// would be spent waiting for nothing.
 pub async fn run_watched<R: Send + 'static>(
@@ -138,6 +139,15 @@ pub async fn run_watched<R: Send + 'static>(
         abandoned: AtomicBool::new(false),
         involved: Mutex::new(Vec::new()),
     });
+    // A dialog already open is not one this call brought up: the call may be
+    // there to answer it, and reading its owner windows can take a while.
+    // Read before the call starts, so that a dialog it opens at once is new.
+    let open_before = match early {
+        Some(_) => tokio::task::spawn_blocking(crate::win32_tree::open_dialogs)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let worker = Arc::clone(&call);
     let task = tokio::task::spawn_blocking(move || {
         struct Ending(Arc<Call>);
@@ -171,9 +181,10 @@ pub async fn run_watched<R: Send + 'static>(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
+                let open_before = open_before.clone();
                 let blocked = !involved.is_empty()
                     && tokio::task::spawn_blocking(move || {
-                        crate::win32_tree::has_dialog(&involved)
+                        crate::win32_tree::has_dialog(&involved, &open_before)
                     })
                     .await
                     .unwrap_or(false);
@@ -394,6 +405,49 @@ mod tests {
         assert!(stall.text.contains("showed a dialog"), "{}", stall.text);
         assert!(stall.text.contains("Overwrite it?"), "{}", stall.text);
         assert!(dialog.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    async fn a_dialog_open_before_the_call_does_not_end_the_wait() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW, PostMessageW, WM_CLOSE};
+        use windows::core::w;
+        let shown = std::thread::spawn(|| unsafe {
+            MessageBoxW(None, w!("Answer me"), w!("Already open test"), MB_OK)
+        });
+        let dialog = loop {
+            if let Some(dialog) = crate::win32_tree::dialogs(Duration::from_secs(1))
+                .into_iter()
+                .find(|dialog| dialog.title == "Already open test")
+            {
+                break dialog;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let outcome = run_watched(
+            Duration::from_secs(30),
+            Some(Duration::from_millis(300)),
+            move || {
+                involve(std::process::id());
+                std::thread::sleep(Duration::from_millis(1200));
+                "answered"
+            },
+        )
+        .await;
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(dialog.handle as *mut core::ffi::c_void)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        shown.join().unwrap();
+        let Outcome::Done(result) = outcome else {
+            panic!("the wait ended early for a dialog that was already open");
+        };
+        assert_eq!(result, "answered");
     }
 
     #[tokio::test(flavor = "multi_thread")]
