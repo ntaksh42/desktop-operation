@@ -128,19 +128,20 @@ Errors (not empty results) when the focused element does not support TextPattern
 | fallback_to_click | bool | false | allow validated coordinate click when no semantic action exists; needs `headed` |
 | report_text | bool? | null | briefly check for new text by default. `true` allows up to 400 ms of polling without another confirmation. `false` skips the text report and the list of new controls |
 
-Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. After acting, the window is read again and kept as its Snapshot; the controls that were not there before are listed with their ids (up to 25, leaving out those with neither a name nor an automation id). Earlier ids stay valid. Use `wait_for` or `wait_for_gone` when the action must produce a delayed result.
+Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. After acting, the window is read again and kept as its Snapshot. The controls that were not there before are listed with their ids, up to 25, leaving out those with neither a name nor an automation id: in the text under `New controls, ready for InvokeElement:`, and in the data as `new_elements`. An earlier id keeps working when that read finds its control again, as with any new Snapshot. When a window opened and no control was listed (with `report_text=false`, or when every new control is unnamed), the text ends with `Snapshot it with window=<title> for its controls.` Use `wait_for` or `wait_for_gone` when the action must produce a delayed result.
 
-With `find` or `role` in place of ids, the window is read first and kept as its Snapshot. One fitting control is acted on. Several are refused (`not_delivered`) with up to 10 of them listed as `id=... type "name"` lines; none is refused too.
+With `find` or `role` in place of ids, the window is read first and kept as its Snapshot; `window` alone is an error, and an empty `find` or `role` is refused. One fitting control is acted on. Several are refused (`not_delivered`) with up to 10 of them listed as `id=... type "name"` lines, so the next call can pass one; none is refused too. When the read ran out of time (`timeout_ms` of the window), even a single fitting control is refused with its id listed, since another may have been missed. The changes reported after acting are then measured from that read, not from the caller's earlier Snapshot.
 
 The result also comes as structured content:
 
 | field | meaning |
 |---|---|
-| outcome | `completed`; `stopped` at an element that failed; `wait_timed_out`; `refused` before anything was done |
+| outcome | `completed`; `stopped` at an element that failed; `wait_timed_out`; `refused` before anything was done, with only `message` and an empty `elements` besides |
 | elements[] | one per requested element, in order: `element_id`, `sent` (`yes` / `no` / `unknown`), `confirmed`, and when known `action` and `state` |
 | waits[] | `text`, `gone`, `met` |
 | opened_windows[] | titles |
-| new_elements[] | controls that appeared: `element_id`, `control_type`, `name`, and when set `automation_id` and `state` |
+| new_elements[] | controls that appeared, up to 25: `element_id`, `control_type`, `name`, and when set `automation_id` and `state` |
+| new_elements_not_listed | how many more appeared, when over 25 |
 | message | the text of the response, without the disposition line and without the list of new controls, which is in `new_elements` |
 | disposition, retry_safe | as above, from the elements' `sent` and `confirmed` |
 

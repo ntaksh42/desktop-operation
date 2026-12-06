@@ -72,14 +72,40 @@ fn find_by_name(
         .interactive_nodes
         .iter()
         .chain(&capture.scrollable_nodes);
-    let chosen = match fitting(nodes, find, role).as_slice() {
-        [only] => Ok(only.element_id),
-        [] => Err(refuse("No control fits find and role".to_string())),
+    let chosen = choose(&fitting(nodes, find, role), capture.complete);
+    // Kept either way, so that the listed ids, or the one chosen, work.
+    snapshot::retain(capture);
+    chosen
+}
+
+/// The id of the one control in `fit`, or why none is chosen. A window not
+/// read to the end (`complete` false) can hold another control that fits, or
+/// the one whose whole name is `find`, so then none is.
+fn choose(fit: &[&ElementNode], complete: bool) -> Result<u64, String> {
+    let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
+    match fit {
+        // A window not read to the end can hold another control that fits,
+        // or the one whose whole name is `find`.
+        [only] if complete => Ok(only.element_id),
+        [] if complete => Err(refuse("No control fits find and role".to_string())),
+        [] => Err(refuse(
+            "No control fits find and role in the part of the window read before the scan \
+             ran out of time; Snapshot it with a larger timeout_ms"
+                .to_string(),
+        )),
         candidates => {
-            let mut message = refuse(format!(
-                "{} controls fit find and role; pass the element_id of the one meant",
-                candidates.len()
-            ));
+            let mut message = refuse(if complete {
+                format!(
+                    "{} controls fit find and role; pass the element_id of the one meant",
+                    candidates.len()
+                )
+            } else {
+                format!(
+                    "The scan of the window ran out of time, so more controls may fit; {} \
+                     did. Pass the element_id of the one meant",
+                    candidates.len()
+                )
+            });
             for node in candidates.iter().take(MAX_LISTED_CANDIDATES) {
                 message += "\n  ";
                 message += &snapshot::control_line(node);
@@ -90,10 +116,7 @@ fn find_by_name(
             }
             Err(message)
         }
-    };
-    // Kept either way, so that the listed ids, or the one chosen, work.
-    snapshot::retain(capture);
-    chosen
+    }
 }
 
 /// The controls among `nodes` that `find` and `role` name, each once. Those
@@ -267,6 +290,11 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut ids: Vec<u64> = params.element_id.into_iter().collect();
     if let Some(more) = params.element_ids {
         ids.extend(more.into_list()?);
+    }
+    for (name, value) in [("find", &params.find), ("role", &params.role)] {
+        if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
+            return Err(format!("{name} is empty"));
+        }
     }
     let by_name = params.find.is_some() || params.role.is_some();
     if by_name && !ids.is_empty() {
@@ -552,6 +580,7 @@ impl Acted {
         let new_elements: Vec<_> = self
             .controls
             .iter()
+            .take(MAX_REPORTED_CONTROLS)
             .map(|control| {
                 let mut entry = json!({
                     "element_id": control.element_id,
@@ -567,17 +596,22 @@ impl Acted {
                 entry
             })
             .collect();
+        let mut data = json!({
+            "outcome": outcome,
+            "message": message,
+            "elements": self.steps,
+            "waits": self.waits,
+            "opened_windows": opened,
+            "new_elements": new_elements,
+        });
+        let more = self.controls.len().saturating_sub(MAX_REPORTED_CONTROLS);
+        if more > 0 {
+            data["new_elements_not_listed"] = json!(more);
+        }
         Outcome {
             disposition,
             ok: outcome == "completed",
-            data: json!({
-                "outcome": outcome,
-                "message": message,
-                "elements": self.steps,
-                "waits": self.waits,
-                "opened_windows": opened,
-                "new_elements": new_elements,
-            }),
+            data,
             message: text,
         }
     }
@@ -1087,5 +1121,53 @@ mod tests {
         assert_eq!(ids(Some("名前"), None), [2]);
         assert_eq!(ids(None, Some("button")), [4]);
         assert!(ids(Some("印刷"), None).is_empty());
+    }
+
+    #[test]
+    fn a_window_read_only_in_part_chooses_nothing_but_lists_what_fits() {
+        let node = |id: u64, name: &str| ElementNode {
+            element_id: id,
+            control_type: "button".into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let save_as = node(7, "Save As");
+        assert_eq!(choose(&[&save_as], true), Ok(7));
+        let error = choose(&[&save_as], false).unwrap_err();
+        assert!(error.contains("ran out of time"), "{error}");
+        assert!(error.contains("id=7 button \"Save As\""), "{error}");
+        assert!(choose(&[], false).unwrap_err().contains("timeout_ms"));
+        let many: Vec<ElementNode> = (0..12).map(|id| node(id, "Item")).collect();
+        let refs: Vec<&ElementNode> = many.iter().collect();
+        let error = choose(&refs, true).unwrap_err();
+        assert!(error.starts_with("12 controls fit"), "{error}");
+        assert!(
+            error.ends_with("(and 2 more; narrow find or role)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_empty_find_or_ids_with_find_are_refused_before_reading_any_window() {
+        let refused = |params: InvokeElementParams| match act(params) {
+            Err(outcome) => outcome.message,
+            Ok(_) => panic!("acted"),
+        };
+        let blank = refused(InvokeElementParams {
+            find: Some("  ".into()),
+            ..Default::default()
+        });
+        assert_eq!(blank, "find is empty");
+        let both = refused(InvokeElementParams {
+            element_id: Some(1),
+            role: Some("button".into()),
+            ..Default::default()
+        });
+        assert_eq!(both, "Pass element ids or find/role, not both");
+        let window = refused(InvokeElementParams {
+            window: Some("Notepad".into()),
+            ..Default::default()
+        });
+        assert!(window.starts_with("window picks where"), "{window}");
     }
 }
