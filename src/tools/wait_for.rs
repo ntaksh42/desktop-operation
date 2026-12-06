@@ -24,15 +24,15 @@ const FINAL_PROBE_MARGIN: Duration = Duration::from_millis(10);
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WaitForParams {
     #[schemars(
-        description = "Condition to wait for: text_exists, text_gone, active_window, element_exists, element_enabled, or focused_element (aliases: text, gone, window, element, enabled, focused)."
+        description = "Condition to wait for: text_exists, text_gone, active_window (in front), window_open (in front or not), element_exists, element_enabled, or focused_element (aliases: text, gone, window, open, element, enabled, focused)."
     )]
     pub condition: String,
     #[schemars(
-        description = "Text to match (casefold substring). Required for text_exists/text_gone/element_exists/element_enabled; optional for active_window/focused_element."
+        description = "Text to match (casefold substring). Required for text_exists/text_gone/element_exists/element_enabled; optional for active_window/window_open/focused_element."
     )]
     pub text: Option<String>,
     #[schemars(
-        description = "For active_window, the title to wait for. For the other conditions, the window to look in (fuzzy title), which need not be in front; without it they look at the foreground window."
+        description = "For active_window and window_open, the title to wait for. For the other conditions, the window to look in (fuzzy title), which need not be in front; without it they look at the foreground window."
     )]
     pub window_name: Option<String>,
     #[schemars(description = "Maximum seconds to wait (0 < timeout <= 120). Defaults to 10.")]
@@ -51,6 +51,8 @@ enum Condition {
     TextExists,
     TextGone,
     ActiveWindow,
+    /// A window with the title is open, in front or not.
+    WindowOpen,
     ElementExists,
     ElementEnabled,
     FocusedElement,
@@ -64,11 +66,12 @@ fn normalize_condition(raw: &str) -> Result<Condition, String> {
         "text_exists" | "text" => Ok(Condition::TextExists),
         "text_gone" | "gone" => Ok(Condition::TextGone),
         "active_window" | "window" => Ok(Condition::ActiveWindow),
+        "window_open" | "open" => Ok(Condition::WindowOpen),
         "element_exists" | "element" => Ok(Condition::ElementExists),
         "element_enabled" | "enabled" => Ok(Condition::ElementEnabled),
         "focused_element" | "focused" => Ok(Condition::FocusedElement),
         other => Err(format!(
-            "Unknown condition '{other}'. Expected one of: text_exists, text_gone, active_window, element_exists, element_enabled, focused_element."
+            "Unknown condition '{other}'. Expected one of: text_exists, text_gone, active_window, window_open, element_exists, element_enabled, focused_element."
         )),
     }
 }
@@ -222,6 +225,8 @@ fn evaluate_condition(
                 None
             }
         }
+        // Answered from the window list, never from a capture.
+        Condition::WindowOpen => None,
         Condition::ElementExists => {
             let needle = params.text.as_deref().unwrap_or("");
             result
@@ -255,7 +260,7 @@ fn evaluate_condition(
 
 fn timeout_hint(condition: Condition, params: &WaitForParams) -> String {
     let hint = unmet(condition, params);
-    if condition != Condition::ActiveWindow
+    if !matches!(condition, Condition::ActiveWindow | Condition::WindowOpen)
         && params.window_name.is_none()
         && crate::background::reason().is_some()
     {
@@ -281,6 +286,9 @@ fn unmet(condition: Condition, params: &WaitForParams) -> String {
                 .unwrap_or("");
             format!("active window matching '{needle}' not found")
         }
+        Condition::WindowOpen => {
+            format!("no open window matching '{}'", window_needle(params))
+        }
         Condition::ElementExists => {
             format!(
                 "element '{}' not found",
@@ -300,20 +308,38 @@ fn unmet(condition: Condition, params: &WaitForParams) -> String {
     }
 }
 
-fn active_window_match(params: &WaitForParams, title: &str) -> Option<String> {
-    let needle = params
+/// The title a window condition looks for: `window_name`, or else `text`.
+fn window_needle(params: &WaitForParams) -> &str {
+    params
         .window_name
         .as_deref()
         .or(params.text.as_deref())
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+fn active_window_match(params: &WaitForParams, title: &str) -> Option<String> {
+    let needle = window_needle(params);
     casefold_contains(title, needle).then(|| format!("active window '{title}' matches '{needle}'"))
+}
+
+/// The first open window whose title contains the needle, among `titles`.
+fn open_window_match<'a>(
+    params: &WaitForParams,
+    titles: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let needle = window_needle(params);
+    titles
+        .into_iter()
+        .find(|title| !title.is_empty() && casefold_contains(title, needle))
+        .map(|title| format!("window '{title}' is open"))
 }
 
 fn snapshot_timeout_ms(remaining: Duration) -> Option<u64> {
     (remaining >= MIN_SNAPSHOT_BUDGET).then(|| remaining.as_millis().clamp(100, 30_000) as u64)
 }
-fn wait_for_active_window(
+fn wait_for_window(
     params: &WaitForParams,
+    condition: Condition,
     timeout: f64,
     interval: f64,
 ) -> Result<String, String> {
@@ -324,9 +350,14 @@ fn wait_for_active_window(
 
     loop {
         attempt += 1;
-        if let Some(window) = crate::window::foreground_window()
-            && let Some(detail) = active_window_match(params, &window.title)
-        {
+        let found = if condition == Condition::WindowOpen {
+            let windows = crate::window::list_snapshot_windows();
+            open_window_match(params, windows.iter().map(|window| window.title.as_str()))
+        } else {
+            crate::window::foreground_window()
+                .and_then(|window| active_window_match(params, &window.title))
+        };
+        if let Some(detail) = found {
             let elapsed = started.elapsed().as_secs_f64();
             return Ok(format!(
                 "WaitFor condition '{}' satisfied after {elapsed:.2}s and {attempt} attempt(s): {detail}.",
@@ -340,7 +371,7 @@ fn wait_for_active_window(
                 "Timed out after {:.2}s waiting for '{}': {}.",
                 elapsed.as_secs_f64(),
                 params.condition,
-                timeout_hint(Condition::ActiveWindow, params)
+                timeout_hint(condition, params)
             ));
         }
         std::thread::sleep(interval_duration.min(timeout_duration - elapsed));
@@ -375,14 +406,14 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
             params.condition
         ));
     }
-    if condition == Condition::ActiveWindow
-        && params.window_name.as_deref().unwrap_or("").is_empty()
-        && params.text.as_deref().unwrap_or("").is_empty()
-    {
-        return Err("window_name or text is required for condition 'active_window'".to_string());
-    }
-    if condition == Condition::ActiveWindow {
-        return wait_for_active_window(&params, timeout, interval);
+    if matches!(condition, Condition::ActiveWindow | Condition::WindowOpen) {
+        if window_needle(&params).is_empty() {
+            return Err(format!(
+                "window_name or text is required for condition '{}'",
+                params.condition
+            ));
+        }
+        return wait_for_window(&params, condition, timeout, interval);
     }
 
     let watch_elements = !use_dom
@@ -582,6 +613,26 @@ mod tests {
                 .unwrap_err()
                 .contains("window_name or text")
         );
+    }
+
+    #[test]
+    fn an_open_window_is_found_in_front_or_not() {
+        assert_eq!(normalize_condition("open").unwrap(), Condition::WindowOpen);
+        assert_eq!(
+            normalize_condition("Window-Open").unwrap(),
+            Condition::WindowOpen
+        );
+        let mut params = base_params("window_open");
+        params.window_name = Some("save as".to_string());
+        let titles = ["", "notes.txt - Notepad", "Save As"];
+        assert_eq!(
+            open_window_match(&params, titles),
+            Some("window 'Save As' is open".to_string())
+        );
+        assert_eq!(open_window_match(&params, ["notes.txt - Notepad"]), None);
+        params.window_name = None;
+        let error = wait_for(params).unwrap_err();
+        assert!(error.contains("window_name or text is required"), "{error}");
     }
 
     #[test]

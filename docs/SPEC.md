@@ -250,9 +250,9 @@ param: duration: int 秒。sleep。応答 `"Waited for {duration} seconds."`
 
 | param | type | default |
 |---|---|---|
-| condition | string | 必須: text_exists / text_gone / active_window / element_exists / element_enabled / focused_element（別名 text/gone/window/element/enabled/focused、`-`→`_`、小文字化） |
+| condition | string | 必須: text_exists / text_gone / active_window / window_open / element_exists / element_enabled / focused_element（別名 text/gone/window/open/element/enabled/focused、`-`→`_`、小文字化） |
 | text | string? | 条件による必須 |
-| window_name | string? | active_window では待つタイトル。他の条件では調べるウィンドウ（前面でなくてよい。省略時はフォアグラウンド） |
+| window_name | string? | active_window（前面に来るまで）と window_open（前面かどうかを問わず開くまで）では待つタイトル。他の条件では調べるウィンドウ（前面でなくてよい。省略時はフォアグラウンド） |
 | timeout | float | 10.0（0<t≤120） |
 | interval | float | 0.1（0<i≤5） |
 | use_dom | bool | false |

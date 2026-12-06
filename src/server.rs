@@ -258,7 +258,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "WaitFor",
-        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/element_exists/element_enabled/focused_element (aliases: text/gone/window/element/enabled/focused). text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
+        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/window_open/element_exists/element_enabled/focused_element (aliases: text/gone/window/open/element/enabled/focused). active_window waits for a window in front; window_open for one that is open, in front or not, such as a dialog opened behind the user's window. text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn wait_for_tool(

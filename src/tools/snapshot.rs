@@ -110,6 +110,9 @@ fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> b
     !a.title.is_empty() && a.title == b.title && (frame_and_core(a, b) || frame_and_core(b, a))
 }
 
+/// Most window titles a failed lookup suggests.
+const MAX_SUGGESTED_TITLES: usize = 5;
+
 /// Finds the one window whose title best matches `query`.
 pub(crate) fn find_window<'a>(
     query: &str,
@@ -139,8 +142,9 @@ pub(crate) fn find_window<'a>(
             }
             (candidate, score)
         })
-        .filter(|(_, score)| *score >= 70.0)
         .collect();
+    let (mut scored, mut misses): (Vec<_>, Vec<_>) =
+        scored.drain(..).partition(|(_, score)| *score >= 70.0);
     // Partial matching scores every title containing the query at 100, so
     // ties are now common ("GitHub" against two open tabs). Prefer the
     // shortest title among equals: it is the one the query covers most of,
@@ -151,7 +155,25 @@ pub(crate) fn find_window<'a>(
             .then_with(|| a.0.title.chars().count().cmp(&b.0.title.chars().count()))
     });
     let Some((best, best_score)) = scored.first() else {
-        return Err(format!("Window not found: {query}"));
+        // A title changes with what the window shows ("*draft - Notepad"
+        // once edited), so name the windows that are there.
+        misses.retain(|(candidate, _)| !candidate.title.trim().is_empty());
+        misses.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut titles: Vec<String> = Vec::new();
+        for (candidate, _) in misses {
+            let title = format!("{:?}", candidate.title);
+            if !titles.contains(&title) {
+                titles.push(title);
+            }
+        }
+        if titles.is_empty() {
+            return Err(format!("Window not found: {query}"));
+        }
+        titles.truncate(MAX_SUGGESTED_TITLES);
+        return Err(format!(
+            "Window not found: {query}. Closest open windows: {}",
+            titles.join(", ")
+        ));
     };
     let best_len = best.title.chars().count();
     // Two equally good matches are not always two answers. A packaged
@@ -2648,6 +2670,22 @@ window \"Calc\"
             selected.iter().map(|w| w.handle).collect::<Vec<_>>(),
             vec![2]
         );
+    }
+
+    #[test]
+    fn a_window_not_found_names_the_closest_open_ones() {
+        let windows = vec![
+            snapshot_window(1, "*edited - Notepad"),
+            snapshot_window(2, ""),
+            snapshot_window(3, "Calculator"),
+        ];
+        let error = find_window("Save As", &windows).unwrap_err();
+        assert!(error.starts_with("Window not found: save as."), "{error}");
+        assert!(
+            error.ends_with(r#"Closest open windows: "*edited - Notepad", "Calculator""#),
+            "{error}"
+        );
+        assert_eq!(find_window("x", &[]).unwrap_err(), "Window not found: x");
     }
 
     #[test]
