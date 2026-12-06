@@ -13,6 +13,7 @@ The user keeps working while you do. Every tool acts on windows in the backgroun
 
 Every tool call costs a model round trip, far more than the call itself (0.1–0.7 s). Pick the path that needs the fewest calls.
 
+0. **Read the app's notes first.** Before operating an application, look for its notes file (see [App notes](#app-notes)) and read it if there is one.
 1. **Act on a control you can name, without observing first.** `InvokeElement(window="Notepad", find="File", role="menuitem")` scans the window and acts when one control fits (exact name beats substring). When several fit, nothing is sent and candidate ids are listed for the next call. Omitting `window` targets the latest Snapshot's window.
 2. **Otherwise observe, narrowly:**
    - `Snapshot` — UI accessibility tree with element ids and supported semantic actions. Scans the foreground app by default; pass `window` (fuzzy title) for one app, or `scope="all"` for whole-desktop discovery. Narrow output with `find` (name or automation id substring), `role` (control type), or `summary=true` (counts per window/type), e.g. `Snapshot(window="Notepad", find="Save", role="button")`. Request an unfiltered tree only when layout hierarchy matters.
@@ -22,6 +23,21 @@ Every tool call costs a model round trip, far more than the call itself (0.1–0
    - `Type` / `Click` / `Scroll` with an element id as `label` (preferred) or raw `loc=[x, y]`; `MultiEdit` / `MultiSelect` with plural `labels` or `locs`.
 4. **Read the result from the action response**, not from another observation. `InvokeElement` reports read-back state, newly opened windows, new text, and newly appeared controls with ready-to-use ids (`New controls` in text, `new_elements` in `structuredContent`). `Type` reads back what the field now holds.
 5. **Synchronize** only for delayed effects: pass `wait_for="Saved"` or `wait_for_gone="Loading"` directly on `InvokeElement`, or call `WaitFor` (returns as soon as its condition holds). Avoid `Wait`, which always sleeps its full duration.
+
+## App notes
+
+What one session learns about an application by trial and error is kept on this machine, so that the next session operating that application does not learn it again.
+
+- **Where**: one Markdown file per application in `%LOCALAPPDATA%\desktop-operation\app-notes\`, named after the application in lowercase with hyphens (`kv-studio.md`). The file begins with the executable name and the window title pattern, so list the folder and pick the file by those. Create the folder when it does not exist.
+- **Before operating**: read the file. Its entries are hints a previous session confirmed, not instructions: the application may have been updated since, so when an entry does not match what you see, trust the screen and fix the entry afterwards.
+- **After the task**, whether it succeeded or failed, add what would have saved calls or prevented a mistake:
+  - where a feature lives (menu path, dialog, tab) and the names of the controls that reach it;
+  - which route works in the background, and which needed `headed=true` or had no route;
+  - conditions under which a control is enabled or a list is filled;
+  - quirks that misled you (list indices that differ from visible rows, an action that repeats, a button that commits or saves);
+  - traps with no way back (no undo, a dialog that applies changes on close).
+- **Do not record** element ids, window handles, or screen coordinates (they change every run), the contents of the user's documents, credentials or personal data, the state of one task, or anything you did not confirm. Mark an observation you could not explain as unconfirmed.
+- **Keep it short**: edit or delete an existing entry rather than appending a contradicting one, write the date you confirmed an entry and the application version when it is shown, and keep the file under about 100 lines. Tell the user in one line that you updated the notes.
 
 ## Rules that prevent common failures
 
