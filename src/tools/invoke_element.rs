@@ -323,11 +323,11 @@ impl Acted {
         if self.closes {
             poll_until(CLOSE_PATIENCE, || !window::is_shown(owner));
         }
-        let closed = !window::is_shown(owner);
-        if closed && self.closes {
-            if let Some(last) = self.steps.last_mut() {
-                last.confirmed = true;
-            }
+        if self.closes
+            && !window::is_shown(owner)
+            && let Some(last) = self.steps.last_mut()
+        {
+            last.confirmed = true;
         }
         if let Some(budget) = self.text_poll_budget {
             let settled = !self.waits.is_empty() || self.steps.iter().all(|step| step.confirmed);
