@@ -236,11 +236,16 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
             .find(|state| id >> 32 == state.generation as u64)
             .and_then(|state| state.nodes().find(|node| node.element_id == id))
             .ok_or_else(stale)?;
+        // Found again, it keeps the id it was asked for by, so that the answer
+        // names the elements the way the caller did.
         return kept
             .iter()
             .rev()
             .find_map(|state| same_element(state, old))
-            .cloned()
+            .map(|node| ElementNode {
+                element_id: id,
+                ..node.clone()
+            })
             .ok_or_else(stale);
     };
     state
@@ -250,28 +255,31 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
         .ok_or_else(|| format!("Element id {id} was not found"))
 }
 
-/// The element of `state` that `old`, from a Snapshot it replaced, was: the
-/// one with its runtime id, or else the only one of its window with its type,
-/// automation id and name, when `old` was the only one too.
+/// The element of `state` that `old`, from a Snapshot it replaced, was. It has
+/// to be in the same window of the same process, and of the same type,
+/// automation id and name: a virtualized list hands a row's runtime id to
+/// another row when it scrolls, and a closed window's handle can go to another
+/// application. Among those, the one with `old`'s runtime id, or else the only
+/// one, when `old` was the only one too.
 fn same_element<'a>(state: &'a DesktopState, old: &ElementNode) -> Option<&'a ElementNode> {
-    let in_window = || {
-        state
-            .nodes()
-            .filter(|node| node.owner_handle == old.owner_handle)
+    let alike = || {
+        state.nodes().filter(|node| {
+            node.owner_handle == old.owner_handle
+                && node.owner_process == old.owner_process
+                && node.control_type == old.control_type
+                && node.automation_id == old.automation_id
+                && node.name == old.name
+        })
     };
     if !old.runtime_id.is_empty()
-        && let Some(node) = in_window().find(|node| node.runtime_id == old.runtime_id)
+        && let Some(node) = alike().find(|node| node.runtime_id == old.runtime_id)
     {
         return Some(node);
     }
     if !old.unique {
         return None;
     }
-    let mut alike = in_window().filter(|node| {
-        node.control_type == old.control_type
-            && node.automation_id == old.automation_id
-            && node.name == old.name
-    });
+    let mut alike = alike();
     match (alike.next(), alike.next()) {
         (Some(node), None) if node.unique => Some(node),
         _ => None,
@@ -464,9 +472,10 @@ mod tests {
             ],
         );
         let save = resolve_element(old[0]).unwrap();
-        assert_eq!((save.element_id, save.center), (new[1], (11, 11)));
+        assert_eq!((save.element_id, save.center), (old[0], (11, 11)));
         let open = resolve_element(old[1]).unwrap();
-        assert_eq!((open.element_id, open.center), (new[0], (31, 31)));
+        assert_eq!((open.element_id, open.center), (old[1], (31, 31)));
+        assert_eq!(resolve_element(new[1]).unwrap().center, (11, 11));
         let error = resolve_element(old[2]).unwrap_err();
         assert!(
             error.starts_with(&format!("Element id {} is stale", old[2])),
@@ -474,6 +483,41 @@ mod tests {
         );
         // What a bare position and a coordinate refer to is the newest only.
         assert_eq!(combined_state().unwrap().interactive_nodes.len(), 2);
+        clear_state();
+    }
+
+    #[test]
+    fn an_old_id_is_not_moved_to_a_row_that_took_its_runtime_id() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        let mut row_a = control(1, "Row A", vec![9, 1], 10);
+        row_a.unique = false;
+        let old = publish(vec![1], vec![row_a]);
+        // Scrolled: the list gave row A's runtime id to row B.
+        let mut row_b = control(1, "Row B", vec![9, 1], 10);
+        row_b.unique = false;
+        publish(vec![1], vec![row_b]);
+        assert!(resolve_element(old[0]).unwrap_err().contains("is stale"));
+        clear_state();
+    }
+
+    #[test]
+    fn an_old_id_is_not_moved_to_another_process_given_the_handle() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        let process = |start| {
+            Some(ProcessIdentity {
+                pid: 7,
+                started: start,
+            })
+        };
+        let mut ok = control(1, "OK", vec![5], 10);
+        ok.owner_process = process(100);
+        let old = publish(vec![1], vec![ok.clone()]);
+        // The window closed, and another process got its handle.
+        ok.owner_process = process(200);
+        publish(vec![1], vec![ok]);
+        assert!(resolve_element(old[0]).unwrap_err().contains("is stale"));
         clear_state();
     }
 

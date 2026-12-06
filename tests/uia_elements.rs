@@ -154,15 +154,24 @@ fn invoke_element_toggles_a_checkbox_and_the_window_agrees() {
     );
 }
 
+/// A later Snapshot of the window takes over an id only for the control it
+/// named. Once the button reads differently, it is not that control any more,
+/// and its old id has to be refused rather than act on what is there now.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn a_stale_element_id_is_rejected_against_a_live_window() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    use windows::core::w;
+
     let _desktop = desktop_lock();
     let app = TestApp::launch("Stale Ids");
     let nodes = snapshot_app(&app);
     let button = find_named(&nodes, BUTTON_TEXT).expect("the push button was not discovered");
     let stale_id = button.element_id;
 
+    unsafe { SetWindowTextW(HWND(app.button_hwnd() as *mut _), w!("Other Task")) }
+        .expect("could not rename the button");
     // A second Snapshot supersedes the first generation.
     let _ = snapshot_app(&app);
 

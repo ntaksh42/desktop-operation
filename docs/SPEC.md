@@ -138,7 +138,7 @@ desktop
 - `label` には Snapshot が表示する `element_id` を渡す。位置番号の `label` と背面操作の画面座標は、最後に公開した Snapshot を参照する。
 - 各 interactive 要素は Snapshot 世代を含む `element_id`、`parent_id`、所有 HWND、その所有プロセス（PID と開始時刻）、
   RuntimeId、AutomationId、ControlType、bounds、対応 semantic actions を保持する。
-  サーバーは Snapshot を最大 16 件保持する。新しく走査対象になったウィンドウを含む過去の Snapshot と、上限を超えた最古の Snapshot の `element_id` は `stale` エラーで拒否する。
+  サーバーは Snapshot を最大 16 件保持する。同じウィンドウを走査した新しい Snapshot が出ると、過去の Snapshot の `element_id` は、新しい Snapshot に同じウィンドウ・同じ所有プロセス・同じ種別・automation id・名前の要素があるときだけ、その要素に解決する（runtime id が一致するもの、なければ一意に一致するもの）。応答には要求された `element_id` を使う。見つからない要素と、上限を超えた最古の Snapshot の `element_id` は `stale` エラーで拒否する。
 - 注釈画像: interactive_nodes の index を番号としてバウンディングボックス描画。
 - ブラウザ (chrome/msedge/firefox) + use_dom: Chromium は UIA の RootWebArea、Firefox は IA2 フォールバック。
 - モーダルダイアログ検出時はそのウィンドウの蓄積ノードをクリア。

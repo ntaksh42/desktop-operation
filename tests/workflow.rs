@@ -173,12 +173,14 @@ fn ids_from_a_superseded_capture_name_the_same_control() {
     // A second capture supersedes the first.
     let _second = look(&app);
 
-    invoke_element(InvokeElementParams {
+    let message = invoke_element(InvokeElementParams {
         element_id: Some(stale),
         fallback_to_click: None,
         ..Default::default()
     })
     .expect("an id from a superseded capture should still name its button");
+    // The answer names the element by the id it was asked for.
+    assert!(message.contains(&format!("element {stale} ")), "{message}");
     assert_eq!(
         app.wait_for_event(SETTLE, |event| matches!(event, Event::ButtonClicked)),
         Some(Event::ButtonClicked),
