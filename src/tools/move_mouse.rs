@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::input_sim::{self, MouseButton};
 use crate::params::{BoolOrString, ListOrString, opt_bool};
-use crate::tools::support::resolve_point_required;
+use crate::tools::support::{bring_forward, brought_note, resolve_point_required};
 
 const DRAG_START_WAIT: Duration = Duration::from_millis(50);
 
@@ -49,6 +49,16 @@ pub fn move_mouse(params: MoveParams) -> Result<String, String> {
     // Validation order mirrors the Python reference: loc/label first, then
     // from_loc's shape, then the drag-only-options gate, then (only once
     // we know we're dragging) the duration range.
+    let from_loc_given = params.from_loc.is_some();
+    let brought = if drag {
+        // A drag acts on the window it starts in.
+        match (&params.from_loc, from_loc_given) {
+            (Some(from), true) => bring_forward(Some(from), None)?,
+            _ => bring_forward(params.loc.as_ref(), params.label)?,
+        }
+    } else {
+        None
+    };
     let (x, y) = resolve_point_required(params.loc, params.label)?;
 
     let from_loc_vec = match params.from_loc {
@@ -93,10 +103,13 @@ pub fn move_mouse(params: MoveParams) -> Result<String, String> {
     drop(button_guard);
     std::thread::sleep(input_sim::input_settle_delay());
 
+    let front = brought_note(brought);
     match params.duration {
         Some(duration) => Ok(format!(
-            "Dragged from ({start_x},{start_y}) to ({x},{y}) over {duration:.3} seconds."
+            "Dragged from ({start_x},{start_y}) to ({x},{y}) over {duration:.3} seconds.{front}"
         )),
-        None => Ok(format!("Dragged from ({start_x},{start_y}) to ({x},{y}).")),
+        None => Ok(format!(
+            "Dragged from ({start_x},{start_y}) to ({x},{y}).{front}"
+        )),
     }
 }

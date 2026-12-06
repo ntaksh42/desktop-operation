@@ -91,7 +91,7 @@ fn strip_mnemonic(text: &str) -> String {
     out
 }
 
-fn class_name(window: HWND) -> String {
+pub(crate) fn class_name(window: HWND) -> String {
     let mut buffer = [0u16; 256];
     let length = unsafe { GetClassNameW(window, &mut buffer) };
     String::from_utf16_lossy(&buffer[..length.max(0) as usize])
@@ -101,7 +101,7 @@ fn style(window: HWND) -> i32 {
     unsafe { GetWindowLongPtrW(window, GWL_STYLE) as i32 }
 }
 
-fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
+pub(crate) fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
     let mut result = 0usize;
     let answered = unsafe {
         SendMessageTimeoutW(
@@ -135,7 +135,7 @@ pub(crate) fn check_state(window: HWND) -> Option<usize> {
     send(window, BM_GETCHECK, 0, 0)
 }
 
-fn rect_of(window: HWND) -> RECT {
+pub(crate) fn rect_of(window: HWND) -> RECT {
     let mut rect = RECT::default();
     let _ = unsafe { GetWindowRect(window, &mut rect) };
     rect
@@ -270,6 +270,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
             value,
             states,
             native_window: Some(child.0 as isize),
+            list_view: None,
         });
     }
     if !has_control && !allow_empty {
@@ -293,6 +294,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         value: String::new(),
         states: Vec::new(),
         native_window: Some(window.0 as isize),
+        list_view: None,
     };
     Some(Win32Read {
         root,

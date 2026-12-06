@@ -64,6 +64,9 @@ pub struct RawElement {
     /// The control's own window, when it was read through window messages
     /// because UI Automation could not read it (see `win32_tree`).
     pub native_window: Option<isize>,
+    /// The list view whose row this is, when UI Automation gave the row no
+    /// name and it was named from the list view's own text (see `list_view`).
+    pub list_view: Option<isize>,
 }
 
 /// Longest value kept per element. Values are read to report what changed,
@@ -500,6 +503,7 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
             },
             states,
             native_window: None,
+            list_view: None,
         }
     }
 }
@@ -726,6 +730,10 @@ pub(crate) fn walk_window(
                 elements.push(read_element(&element, mode));
             }
         }
+        // An element poll reads no automation ids, which name a row.
+        if mode != ReadMode::ElementPoll {
+            crate::list_view::name_rows(hwnd, &mut elements);
+        }
         Ok((root_raw, elements))
     }
 }
@@ -776,7 +784,7 @@ pub(crate) fn find_matching_element(
             let same_type = element
                 .CurrentControlType()
                 .is_ok_and(|value| control_type_name(value.0) == identity.control_type);
-            let name = element.CurrentName().unwrap_or_default().to_string();
+            let name = live_name(&element, identity);
             let is_item = ITEM_CONTROL_TYPES.contains(&identity.control_type.as_str());
             if same_type && (!is_item || name == identity.name) {
                 return Ok(element);
@@ -806,6 +814,26 @@ pub(crate) fn find_matching_element(
     }
 }
 
+/// What `element` is called now, the way the Snapshot that recorded
+/// `identity` named it: a list view row UI Automation leaves unnamed is named
+/// by its text in the list view.
+unsafe fn live_name(
+    element: &IUIAutomationElement,
+    identity: &crate::state::ElementNode,
+) -> String {
+    let name = unsafe { element.CurrentName() }
+        .unwrap_or_default()
+        .to_string();
+    let Some(list) = identity.list_view.filter(|_| name.trim().is_empty()) else {
+        return name;
+    };
+    unsafe { element.CurrentAutomationId() }
+        .ok()
+        .and_then(|id| crate::list_view::row_of(&id.to_string()))
+        .and_then(|row| crate::list_view::row_name(list, row))
+        .unwrap_or(name)
+}
+
 /// The elements under `root` with `identity`'s type, automation id and name.
 unsafe fn look_alikes(
     automation: &IUIAutomation,
@@ -820,15 +848,23 @@ unsafe fn look_alikes(
             let same = |property, value: &str| {
                 automation.CreatePropertyCondition(property, &VARIANT::from(value))
             };
-            let condition = automation.CreateAndCondition(
-                &same(UIA_AutomationIdPropertyId, &identity.automation_id)?,
-                &same(UIA_NamePropertyId, &identity.name)?,
-            )?;
+            // UI Automation knows a named list view row by its id alone.
+            let condition = if identity.list_view.is_some() {
+                same(UIA_AutomationIdPropertyId, &identity.automation_id)?
+            } else {
+                automation.CreateAndCondition(
+                    &same(UIA_AutomationIdPropertyId, &identity.automation_id)?,
+                    &same(UIA_NamePropertyId, &identity.name)?,
+                )?
+            };
             let found = root.FindAll(TreeScope_Subtree, &condition)?;
             let mut matches = Vec::new();
             for index in 0..found.Length()? {
                 let element = found.GetElement(index)?;
-                if control_type_name(element.CurrentControlType()?.0) == identity.control_type {
+                if control_type_name(element.CurrentControlType()?.0) == identity.control_type
+                    && (identity.list_view.is_none()
+                        || live_name(&element, identity) == identity.name)
+                {
                     matches.push(element);
                 }
             }

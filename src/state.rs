@@ -79,6 +79,9 @@ pub struct ElementNode {
     /// because UI Automation could not read it. Such a control is acted on
     /// through its messages too.
     pub native_window: Option<isize>,
+    /// The list view whose row this is, when the row was named from the list
+    /// view's own text because UI Automation gave it no name.
+    pub list_view: Option<isize>,
 }
 
 /// Flat lists of interactive/scrollable elements from one Snapshot.
@@ -156,6 +159,12 @@ fn superseded_lock() -> MutexGuard<'static, Vec<DesktopState>> {
 /// Publishes a Snapshot (called by Snapshot after a capture). It replaces the
 /// kept Snapshots that read any of its windows; the others stay usable.
 pub fn set_state(state: DesktopState) {
+    // A sweep of the whole desktop looks at no window in particular.
+    crate::window::note_viewed(if state.whole_desktop {
+        0
+    } else {
+        state.windows.first().copied().unwrap_or(0)
+    });
     let mut kept = state_lock();
     let (replaced, still): (Vec<_>, Vec<_>) =
         std::mem::take(&mut *kept).into_iter().partition(|old| {
