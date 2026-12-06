@@ -255,7 +255,7 @@ fn variant_i4_array(values: &[i32]) -> VARIANT {
 }
 
 /// Builds a `VARIANT` holding a `VT_BOOL` value (used for property conditions).
-fn variant_bool(value: bool) -> VARIANT {
+pub(crate) fn variant_bool(value: bool) -> VARIANT {
     let mut variant = VARIANT::default();
     variant.Anonymous.Anonymous = ManuallyDrop::new(VARIANT_0_0 {
         vt: VT_BOOL,
@@ -298,6 +298,7 @@ pub(crate) fn build_cache_request(
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_ClickablePointPropertyId,
+            UIA_WindowIsModalPropertyId,
         ] {
             cache.AddProperty(property)?;
         }

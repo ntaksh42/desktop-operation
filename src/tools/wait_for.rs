@@ -5,6 +5,15 @@ use std::time::{Duration, Instant};
 
 use rmcp::schemars;
 use serde::Deserialize;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    AutomationElementMode_None, PropertyConditionFlags, PropertyConditionFlags_IgnoreCase,
+    PropertyConditionFlags_MatchSubstring, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+    UIA_TextControlTypeId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 use crate::params::{BoolOrString, opt_bool};
 use crate::tools::snapshot::{self, SnapshotParams};
@@ -104,6 +113,77 @@ pub(crate) struct Met {
     pub read: Option<snapshot::SnapshotResult>,
 }
 
+/// Confirms a visible label in the window acted on. An empty or ambiguous
+/// result is inconclusive: dialogs, field values and other windows are checked
+/// by the full capture. No UI state or element ids are published by this probe.
+fn visible_label(owner: isize, text: &str, budget: Duration) -> windows::core::Result<bool> {
+    use crate::window;
+
+    let hwnd = HWND(owner as *mut _);
+    let Some((x, y, width, height)) = window::get_window_rect(owner) else {
+        return Ok(false);
+    };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || !window::is_enabled(owner)
+        || !crate::vdm::is_window_on_current_desktop(owner)
+    {
+        return Ok(false);
+    }
+    let automation = crate::uia::create_automation()?;
+    crate::uia::set_transaction_timeout(&automation, budget)?;
+    unsafe {
+        let root = automation.ElementFromHandle(hwnd)?;
+        let is_label = automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TextControlTypeId.0),
+        )?;
+        let matches = automation.CreatePropertyConditionEx(
+            UIA_NamePropertyId,
+            &VARIANT::from(text),
+            PropertyConditionFlags(
+                PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0,
+            ),
+        )?;
+        let label = automation.CreateAndCondition(&is_label, &matches)?;
+        // A modal window can obscure the label even when the host is enabled.
+        // Ordinary child windows also occur in the tree of packaged apps.
+        let nested_window = automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_WindowControlTypeId.0),
+        )?;
+        let is_modal = automation.CreatePropertyCondition(
+            UIA_WindowIsModalPropertyId,
+            &crate::uia::variant_bool(true),
+        )?;
+        let modal = automation.CreateAndCondition(&nested_window, &is_modal)?;
+        let condition = automation.CreateOrCondition(&label, &modal)?;
+        let cache = automation.CreateCacheRequest()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
+        for property in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            cache.AddProperty(property)?;
+        }
+        let found = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)?;
+        let mut matched = false;
+        for index in 0..found.Length()? {
+            let element = found.GetElement(index)?;
+            if element.CachedControlType()? == UIA_WindowControlTypeId {
+                return Ok(false);
+            }
+            let bounds = element.CachedBoundingRectangle()?;
+            matched |= !element.CachedIsOffscreen()?.as_bool()
+                && bounds.right.min(x + width) > bounds.left.max(x)
+                && bounds.bottom.min(y + height) > bounds.top.max(y)
+                && casefold_contains(&element.CachedName()?.to_string(), text);
+        }
+        Ok(matched && window::is_enabled(owner))
+    }
+}
+
 /// Waits for an application to show `text`, or with `gone` to stop showing it,
 /// after a tool acted on its window `owner`.
 pub(crate) fn application_text(
@@ -112,8 +192,32 @@ pub(crate) fn application_text(
     text: &str,
     gone: bool,
     deadline: Instant,
+    read_for_report: bool,
 ) -> Result<Met, String> {
     let started = Instant::now();
+    let probe_budget = Duration::from_millis(150);
+    if !gone
+        && !read_for_report
+        && deadline.saturating_duration_since(started) >= probe_budget
+        && !crate::state::last_used_dom(owner)
+        && text
+            .chars()
+            .any(|c| !c.is_whitespace() && !('\u{E000}'..='\u{F8FF}').contains(&c))
+        && crate::window::process_id(owner) == pid
+    {
+        crate::foreground::FrontGuard::keep_watching(pid);
+        if visible_label(owner, text, probe_budget).unwrap_or(false)
+            && crate::window::process_id(owner) == pid
+        {
+            return Ok(Met {
+                message: format!(
+                    "{text:?} appeared after {:.2}s.",
+                    started.elapsed().as_secs_f64()
+                ),
+                read: None,
+            });
+        }
+    }
     loop {
         crate::foreground::FrontGuard::keep_watching(pid);
         // The window acted on may have closed and left the result in another.
