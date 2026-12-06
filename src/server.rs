@@ -558,8 +558,8 @@ impl DesktopOperationServer {
         if let Err(error) = snapshot::validate_params(&params) {
             return as_call_result(Err(error), audit);
         }
-        let budget = Duration::from_millis(params.timeout_ms.unwrap_or(8_000));
-        let limit = BASE_LIMIT + budget;
+        let budget = Duration::from_millis(snapshot::scan_budget_ms(&params));
+        let limit = BASE_LIMIT.max(budget + DIALOG_GRACE);
         let early = Some(budget + DIALOG_GRACE);
         let result =
             match deadline::run_watched(limit, early, move || snapshot::snapshot(&params)).await {
