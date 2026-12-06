@@ -43,6 +43,100 @@ pub struct InvokeElementParams {
     /// Longest to wait for `wait_for` and `wait_for_gone`, in seconds (up to
     /// 120). Defaults to 10.
     pub wait_timeout: Option<f64>,
+    /// Instead of an id: the control whose name or automation id is this text
+    /// (an exact match wins over a partial one). The window is read afresh,
+    /// so no Snapshot is needed first. When more than one control fits,
+    /// nothing is done and the candidates are listed with their ids.
+    pub find: Option<String>,
+    /// Instead of an id, or with find: the control type, such as button or
+    /// menuitem.
+    pub role: Option<String>,
+    /// Fuzzy title of the window find and role look in. Defaults to the
+    /// window of the latest Snapshot.
+    pub window: Option<String>,
+}
+
+/// Most candidates listed when find and role fit more than one control.
+const MAX_LISTED_CANDIDATES: usize = 10;
+
+/// The id of the one control of `window` that `find` and `role` name, from a
+/// fresh capture kept as the window's Snapshot.
+fn find_by_name(
+    window: Option<&str>,
+    find: Option<&str>,
+    role: Option<&str>,
+) -> Result<u64, String> {
+    let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
+    let capture = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
+    let nodes = capture
+        .interactive_nodes
+        .iter()
+        .chain(&capture.scrollable_nodes);
+    let chosen = match fitting(nodes, find, role).as_slice() {
+        [only] => Ok(only.element_id),
+        [] => Err(refuse("No control fits find and role".to_string())),
+        candidates => {
+            let mut message = refuse(format!(
+                "{} controls fit find and role; pass the element_id of the one meant",
+                candidates.len()
+            ));
+            for node in candidates.iter().take(MAX_LISTED_CANDIDATES) {
+                message += "\n  ";
+                message += &snapshot::control_line(node);
+            }
+            let more = candidates.len().saturating_sub(MAX_LISTED_CANDIDATES);
+            if more > 0 {
+                message += &format!("\n  (and {more} more; narrow find or role)");
+            }
+            Err(message)
+        }
+    };
+    // Kept either way, so that the listed ids, or the one chosen, work.
+    snapshot::retain(capture);
+    chosen
+}
+
+/// The controls among `nodes` that `find` and `role` name, each once. Those
+/// whose whole name or automation id is `find` stand alone when there are
+/// any.
+fn fitting<'a>(
+    nodes: impl Iterator<Item = &'a ElementNode>,
+    find: Option<&str>,
+    role: Option<&str>,
+) -> Vec<&'a ElementNode> {
+    let lowered = |value: Option<&str>| value.map(|value| value.trim().to_lowercase());
+    let (find, role) = (lowered(find), lowered(role));
+    let fits = |node: &&ElementNode| {
+        role.as_ref()
+            .is_none_or(|role| node.control_type.to_lowercase() == *role)
+            && find.as_ref().is_none_or(|find| {
+                node.name.to_lowercase().contains(find)
+                    || node.automation_id.to_lowercase().contains(find)
+            })
+    };
+    let mut matches: Vec<&ElementNode> = Vec::new();
+    for node in nodes.filter(fits) {
+        if !matches.iter().any(|known| listed_twice(known, node)) {
+            matches.push(node);
+        }
+    }
+    let exact: Vec<&ElementNode> = matches
+        .iter()
+        .copied()
+        .filter(|node| {
+            find.as_ref().is_some_and(|find| {
+                node.name.trim().to_lowercase() == *find
+                    || node.automation_id.to_lowercase() == *find
+            })
+        })
+        .collect();
+    if exact.is_empty() { matches } else { exact }
+}
+
+/// Whether two controls are one: an application's popup can be listed both
+/// under its window and as a window of its own.
+fn listed_twice(a: &ElementNode, b: &ElementNode) -> bool {
+    a.control_type == b.control_type && a.name == b.name && a.center == b.center
 }
 
 /// Checks the saved center still sits inside the element's own saved bounds.
@@ -174,8 +268,15 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     if let Some(more) = params.element_ids {
         ids.extend(more.into_list()?);
     }
-    if ids.is_empty() {
-        return Err("Provide element_id or element_ids".to_string());
+    let by_name = params.find.is_some() || params.role.is_some();
+    if by_name && !ids.is_empty() {
+        return Err("Pass element ids or find/role, not both".to_string());
+    }
+    if params.window.is_some() && !by_name {
+        return Err("window picks where find and role look; pass find or role with it".to_string());
+    }
+    if ids.is_empty() && !by_name {
+        return Err("Provide element_id, element_ids, or find/role".to_string());
     }
     let fallback_to_click = opt_bool(&params.fallback_to_click, false)?;
     let text_poll_budget =
@@ -196,6 +297,13 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         })
         .collect();
     let wait_timeout = wait_for::validate_timeout(params.wait_timeout)?;
+    if by_name {
+        ids.push(find_by_name(
+            params.window.as_deref(),
+            params.find.as_deref(),
+            params.role.as_deref(),
+        )?);
+    }
     // Read before acting: measure changes against the retained Snapshot of
     // each window being acted on.
     let before = (text_poll_budget.is_some() || !waits.is_empty())
@@ -715,11 +823,7 @@ fn new_controls<'a>(
         if node.name.trim().is_empty() && node.automation_id.trim().is_empty() {
             continue;
         }
-        let listed = controls.iter().any(|control| {
-            control.control_type == node.control_type
-                && control.name == node.name
-                && control.center == node.center
-        });
+        let listed = controls.iter().any(|control| listed_twice(control, node));
         if !listed && !known.contains(&identity(node)) {
             controls.push(node.clone());
         }
@@ -953,5 +1057,35 @@ mod tests {
                 (2, "".into())
             ]
         );
+    }
+
+    #[test]
+    fn find_prefers_the_control_it_names_whole_and_lists_one_control_once() {
+        let control = |id: u64, owner: isize, kind: &str, name: &str, y: i32| ElementNode {
+            element_id: id,
+            owner_handle: owner,
+            control_type: kind.into(),
+            name: name.into(),
+            center: (10, y),
+            ..Default::default()
+        };
+        let nodes = [
+            control(1, 1, "menuitem", "保存", 10),
+            control(2, 1, "menuitem", "名前を付けて保存", 20),
+            // The same item, listed again under the menu's own window.
+            control(3, 2, "menuitem", "保存", 10),
+            control(4, 1, "button", "保存", 30),
+        ];
+        let ids = |find: Option<&str>, role: Option<&str>| -> Vec<u64> {
+            fitting(nodes.iter(), find, role)
+                .iter()
+                .map(|node| node.element_id)
+                .collect()
+        };
+        assert_eq!(ids(Some("保存"), Some("MenuItem")), [1]);
+        assert_eq!(ids(Some("保存"), None), [1, 4]);
+        assert_eq!(ids(Some("名前"), None), [2]);
+        assert_eq!(ids(None, Some("button")), [4]);
+        assert!(ids(Some("印刷"), None).is_empty());
     }
 }
