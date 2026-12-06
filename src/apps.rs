@@ -144,17 +144,62 @@ fn find_start_app(name: &str) -> Option<(String, String)> {
             *cached = Some(get_apps_from_start_menu());
         }
         let apps = cached.as_ref().expect("filled above");
-        let keys: Vec<&str> = apps.keys().map(String::as_str).collect();
-        if let Some((key, _)) = crate::fuzzy::extract_one(name, keys, 70.0) {
-            let key = key.to_string();
-            let target = apps[&key].clone();
-            return Some((key, target));
+        if let Some(found) = match_start_app(name, apps) {
+            return Some(found);
         }
         if refresh {
             break;
         }
     }
     None
+}
+
+/// The Start Menu entry for `name` among `apps` (lowercased name to AppID or
+/// path): by its shown name first, then by the name in its AppID or file. The
+/// shown name is in the language of the desktop ("電卓"), the AppID's is not
+/// (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`), so an English name still
+/// finds the app on a Japanese desktop.
+fn match_start_app(name: &str, apps: &HashMap<String, String>) -> Option<(String, String)> {
+    let keys: Vec<&str> = apps.keys().map(String::as_str).collect();
+    if let Some((key, _)) = crate::fuzzy::extract_one(name, keys, 70.0) {
+        return Some((key.to_string(), apps[key].clone()));
+    }
+    let query = name.trim().to_lowercase();
+    if query.chars().count() < 3 {
+        return None;
+    }
+    // The closest name containing the query: the query itself, then one
+    // ending in it (`WindowsCalculator`), then the shortest.
+    apps.iter()
+        .filter_map(|(key, target)| {
+            let id_name = id_name(target).to_lowercase();
+            let rank = if id_name == query {
+                0
+            } else if id_name.ends_with(&query) {
+                1
+            } else if id_name.contains(&query) {
+                2
+            } else {
+                return None;
+            };
+            Some(((rank, id_name.len()), key, target))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, key, target)| (key.clone(), target.clone()))
+}
+
+/// The name an AppID or a path gives its app: the package name of a packaged
+/// app without its publisher (`WindowsCalculator`), or an executable's file
+/// name without its extension.
+fn id_name(target: &str) -> &str {
+    if let Some((family, _)) = target.split_once('!') {
+        let package = family
+            .split_once('_')
+            .map_or(family, |(package, _)| package);
+        return package.rsplit('.').next().unwrap_or(package);
+    }
+    let file = target.rsplit(['\\', '/']).next().unwrap_or(target);
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
 }
 
 /// Opens `target` (a file, a shortcut, or a `shell:` item) through the shell,
@@ -309,6 +354,29 @@ pub fn launch_app(name: &str) -> (String, i32, Option<u32>, String) {
 mod tests {
     use super::*;
     use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+    #[test]
+    fn an_english_name_finds_an_app_shown_in_another_language() {
+        let apps: HashMap<String, String> = [
+            ("電卓", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            ("メモ帳", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            ("ペイント", "Microsoft.Paint_8wekyb3d8bbwe!App"),
+            ("my tool", r"C:\Tools\calculator-pro.exe"),
+        ]
+        .into_iter()
+        .map(|(name, id)| (name.to_string(), id.to_string()))
+        .collect();
+        let found = |name| match_start_app(name, &apps).map(|(key, _)| key);
+        // Among names in AppIDs and files, the closest one.
+        assert_eq!(found("calculator").as_deref(), Some("電卓"));
+        assert_eq!(found("notepad").as_deref(), Some("メモ帳"));
+        assert_eq!(found("Paint").as_deref(), Some("ペイント"));
+        assert_eq!(found("calculator-pro").as_deref(), Some("my tool"));
+        // The shown name still comes first.
+        assert_eq!(found("メモ帳").as_deref(), Some("メモ帳"));
+        assert_eq!(found("zz"), None);
+        assert_eq!(found("spreadsheet"), None);
+    }
 
     #[test]
     fn quoted_arguments_are_taken_apart_the_same() {
