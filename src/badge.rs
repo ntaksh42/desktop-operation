@@ -552,13 +552,17 @@ unsafe fn create_badge() -> Result<HWND, String> {
             None,
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+        // The layered attributes come first: Windows refuses the display
+        // affinity of a layered window that has none yet (0x80070008).
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA).map_err(|e| {
+            let _ = DestroyWindow(hwnd);
+            format!("SetLayeredWindowAttributes failed: {e}")
+        })?;
         // Never in Screenshot or Snapshot images.
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).map_err(|e| {
             let _ = DestroyWindow(hwnd);
             format!("SetWindowDisplayAffinity failed: {e}")
         })?;
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA)
-            .map_err(|e| format!("SetLayeredWindowAttributes failed: {e}"))?;
         Ok(hwnd)
     }
 }
@@ -646,6 +650,14 @@ mod tests {
         assert_eq!(free_row(100, 20, 5, &[(80, 100)]), 55);
         // A row freed below is taken again.
         assert_eq!(free_row(100, 20, 5, &[(55, 75)]), 80);
+    }
+
+    #[test]
+    fn the_badge_window_can_be_created() {
+        let hwnd = unsafe { create_badge() }.expect("badge window");
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]

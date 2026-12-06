@@ -142,15 +142,21 @@ unsafe fn create_overlay() -> Result<HWND, String> {
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
+        // The layered attributes come first: Windows refuses the display
+        // affinity of a layered window that has none yet (0x80070008).
+        SetLayeredWindowAttributes(hwnd, COLORREF(TRANSPARENT_KEY), 0, LWA_COLORKEY).map_err(
+            |e| {
+                let _ = DestroyWindow(hwnd);
+                format!("SetLayeredWindowAttributes failed: {e}")
+            },
+        )?;
+
         // Keep the overlay out of Screenshot/Snapshot. If this fails the
         // overlay would contaminate captures, so treat it as fatal and bail.
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).map_err(|e| {
             let _ = DestroyWindow(hwnd);
             format!("SetWindowDisplayAffinity failed: {e}")
         })?;
-
-        SetLayeredWindowAttributes(hwnd, COLORREF(TRANSPARENT_KEY), 0, LWA_COLORKEY)
-            .map_err(|e| format!("SetLayeredWindowAttributes failed: {e}"))?;
         Ok(hwnd)
     }
 }
@@ -239,6 +245,14 @@ impl Drop for InputOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_overlay_window_can_be_created() {
+        let hwnd = unsafe { create_overlay() }.expect("overlay window");
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn overlay_enabled_unless_explicitly_disabled() {
