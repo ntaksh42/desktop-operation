@@ -67,7 +67,7 @@ InvokeElement(element_ids=[id_8, id_multiply, id_9, id_equals])
 ```
 
 Every tool call is a full model round trip, which costs far more than the tool itself. Batch actions (`element_ids`, `MultiEdit`, `MultiSelect`), ask `App` for its `snapshot`, and read the result from `InvokeElement`'s text report instead of taking another Snapshot or Screenshot just to confirm. When you need to observe again, narrow the report to the controls you need. Use `use_vision=true` or `Screenshot` when you need visual details.
-`InvokeElement` briefly checks for new text by default. Use `wait_for` for a known delayed result, `report_text=true` for longer observation of an unknown result, or `report_text=false` to skip reading new text.
+`InvokeElement` briefly checks for new text by default, and lists the controls that appeared (a menu's items, a dialog's buttons) with ids that work at once, without another Snapshot. Use `wait_for` for a known delayed result, `report_text=true` for longer observation of an unknown result, or `report_text=false` to skip reading new text.
 
 Waiting for one application does not hold up calls to another, so with a slow one, go on elsewhere in the meantime. Calls to the same application are taken in order.
 

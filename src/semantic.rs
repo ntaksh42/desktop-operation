@@ -102,8 +102,19 @@ pub struct Performed {
 }
 
 impl Performed {
-    /// The outcome as sentences to append to a tool's message.
+    /// The outcome as sentences to append to a tool's message, pointing a
+    /// window that opened out to Snapshot.
     pub fn describe(&self) -> String {
+        let mut text = self.describe_unhinted();
+        if !self.opened.is_empty() {
+            text += SNAPSHOT_OPENED;
+        }
+        text
+    }
+
+    /// The outcome without the pointer to Snapshot, for a tool that lists the
+    /// controls the window brought up itself.
+    pub fn describe_unhinted(&self) -> String {
         let mut text = String::new();
         if let Some(state) = self.state {
             text += &if self.already {
@@ -125,11 +136,12 @@ impl Performed {
 /// Names windows that opened, for a tool's message.
 pub(crate) fn describe_opened(titles: &[String]) -> String {
     let titles: Vec<String> = titles.iter().map(|title| format!("{title:?}")).collect();
-    format!(
-        "Opened window {}; Snapshot it with window=<title>.",
-        titles.join(", ")
-    )
+    format!("Opened window {}.", titles.join(", "))
 }
+
+/// Follows [`describe_opened`] when the tool does not list the window's
+/// controls itself.
+pub(crate) const SNAPSHOT_OPENED: &str = " Snapshot it with window=<title> for its controls.";
 
 /// How long to wait for a control to become enabled before refusing it.
 const READY_TIMEOUT: Duration = Duration::from_secs(1);

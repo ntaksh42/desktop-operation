@@ -379,6 +379,23 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
 fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, String> {
     let result =
         result.map_err(|e| format!("Error capturing desktop state: {e}. Please try again."))?;
+    Ok(retain(result))
+}
+
+/// A capture of the application owning `handle` that gives its controls ids,
+/// for an action reporting the controls it brought up. Only the counts are
+/// rendered: the caller reads the node lists.
+pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, String> {
+    let params = SnapshotParams {
+        use_dom: Some(BoolOrString::Bool(state::last_used_dom(handle))),
+        summary: Some(BoolOrString::Bool(true)),
+        ..Default::default()
+    };
+    capture_inner(&params, uia::ReadMode::Snapshot, Some(handle), None)
+}
+
+/// Keeps a capture's element ids, as a Snapshot of its windows does.
+pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
     state::set_state(state::DesktopState {
         generation: result.generation,
         windows: result.scanned_windows,
@@ -388,10 +405,10 @@ fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, Str
         value_text: result.value_text,
         use_dom: result.use_dom,
     });
-    Ok(SnapshotOutput {
+    SnapshotOutput {
         text: result.text,
         png_bytes: result.png_bytes,
-    })
+    }
 }
 
 /// One window's UI-tree children, pre-formatted for the `UI Tree:` section.
@@ -952,6 +969,23 @@ impl Narrowing {
         }
         lines.join("\n")
     }
+}
+
+/// A control on one line with what acting on it needs: its id, type, name and
+/// setting.
+pub(crate) fn control_line(node: &state::ElementNode) -> String {
+    let identity = if node.name.trim().is_empty() && !node.automation_id.trim().is_empty() {
+        format!(" #{}", node.automation_id)
+    } else {
+        String::new()
+    };
+    format!(
+        "id={} {} \"{}\"{identity}{}",
+        node.element_id,
+        node.control_type,
+        display_name(&node.name),
+        setting(node)
+    )
 }
 
 fn format_informative_line(node: &state::ElementNode) -> String {

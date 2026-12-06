@@ -203,6 +203,17 @@ pub(crate) fn combined_state() -> Option<DesktopState> {
     Some(combined)
 }
 
+/// The window the kept Snapshot that read `window` was taken of. A menu or
+/// dialog is read as part of its application's window, and taking it on its
+/// own would leave out the window behind it.
+pub(crate) fn snapshot_target(window: isize) -> Option<isize> {
+    state_lock()
+        .iter()
+        .rev()
+        .find(|state| state.windows.contains(&window))
+        .and_then(|state| state.windows.first().copied())
+}
+
 pub(crate) fn last_used_dom(handle: isize) -> bool {
     let root = crate::window::root_window(handle);
     state_lock()
@@ -438,6 +449,18 @@ mod tests {
             ..Default::default()
         });
         ids
+    }
+
+    #[test]
+    fn a_popup_is_read_again_from_the_window_its_snapshot_was_taken_of() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        publish(vec![7], Vec::new());
+        publish(vec![1, 2], Vec::new());
+        assert_eq!(snapshot_target(2), Some(1));
+        assert_eq!(snapshot_target(7), Some(7));
+        assert_eq!(snapshot_target(3), None);
+        clear_state();
     }
 
     fn control(owner: isize, name: &str, runtime_id: Vec<i32>, x: i32) -> ElementNode {
