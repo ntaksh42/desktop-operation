@@ -2,7 +2,7 @@
 
 Distilled from `src/server.rs` and `docs/SPEC.md`. Parameters marked `?` are optional.
 
-`headed: bool` (default false) is a parameter of InvokeElement, Click, Type, Scroll, Move, Shortcut, MultiSelect, MultiEdit and App. It lets that one call use the mouse and keyboard and bring windows to the front. `WINDOWS_MCP_BACKGROUND=1` and a locked session refuse it.
+`headed: bool` (default false) is a parameter of InvokeElement, Click, Type, Scroll, Move, Shortcut, MultiSelect, MultiEdit and App. It lets that one call use the mouse and keyboard and bring windows to the front. `WINDOWS_MCP_BACKGROUND=1` (`true`/`on`) and a locked session refuse it; `WINDOWS_MCP_BACKGROUND=0` (`false`/`off`) disables background enforcement unless the session is locked.
 
 `label` takes an element id printed by a retained Snapshot.
 
@@ -39,12 +39,12 @@ Fast capture: text summary + PNG. No UI tree.
 | display | [int]? | null | restrict capture to display indices (see DisplayInventory) |
 | window | string? | null | fuzzy title match; capture only that window, even when covered. Incompatible with `display` |
 
-Output text includes cursor position, screenshot size, virtual-desktop and window tables, plus the coordinate conversion to apply before passing image pixels to any `loc=` argument:
+Output text includes cursor position, screenshot size, virtual-desktop and window tables (omitted when `window` is set), plus the coordinate conversion to apply before passing image pixels to any `loc=` argument:
 
 - `Screenshot Coordinate Scale: S` (image downscaled) — `screen = (image_x × S, image_y × S)`.
-- `Screenshot Coordinate Transform: screen = (origin_x + image_x × S, origin_y + image_y × S)` — emitted when the capture origin is non-zero (a monitor left of/above the primary, or a `display`-restricted capture). `origin_x`/`origin_y` may be negative; preserve the sign. Scale alone is wrong here.
+- `Screenshot Coordinate Transform: screen = (origin_x + image_x × S, origin_y + image_y × S)` — emitted whenever the image is downscaled (`S < 1.0`) or the capture origin is non-zero (a monitor left of/above the primary, a `display`-restricted capture, or a `window` capture). `origin_x`/`origin_y` may be negative; preserve the sign. Scale alone is wrong when origin is non-zero.
 
-Use whichever line the output actually reports.
+Use whichever formula (`Transform` when present, else `Scale`) the output reports.
 
 Screen vs. window capture:
 
@@ -53,7 +53,7 @@ Screen vs. window capture:
 | Method | GDI `BitBlt` of the composed desktop (DXGI only as fallback) | `PrintWindow(PW_RENDERFULLCONTENT)`: the window renders itself |
 | Shows | exactly what is visible, including windows in front | the window alone, even when covered or partly off-screen |
 | Use for | deciding where to click; verifying what the user sees | reading a background window without activating it |
-| Coordinates | as above (transform only when the origin is non-zero) | always a `Screenshot Coordinate Transform` with origin = window's top-left |
+| Coordinates | transform emitted when downscaled or origin is non-zero | always a `Screenshot Coordinate Transform` with origin = window's top-left |
 | Fails when | — | window minimized (error: restore it first) |
 
 With `window`, the output has `Screenshot Window: <title>` and `Screenshot Backend: printwindow`. If the window cannot render itself (some GPU-rendered apps), it falls back to the window's screen region and says so in the backend line; windows in front of it then appear in the image. A coordinate taken from a window capture is only clickable if nothing covers that point — bring the window forward (`App`) before clicking.
@@ -73,7 +73,7 @@ Records the screen, displays, or one window to an animated GIF. Two calls: `star
 | window | string? | null | same as Screenshot, even when covered; incompatible with `display`; start only |
 | path | string? | `%TEMP%\desktop-operation\record-<timestamp>.gif` | absolute; an existing file is refused; start only |
 
-`stop` returns the saved path, GIF size, frame count, duration and file size. The GIF is downscaled to fit 1280x720, has no mouse cursor, and merges unchanged frames, so an idle stretch costs no space. One recording at a time. A `Recording Warning:` line means every frame was black — see the `Screenshot Warning` note above.
+`stop` returns the saved path, GIF size, frame count, duration and file size. The GIF is downscaled by `min(1280/w, 720/h, WINDOWS_MCP_SCREENSHOT_SCALE, 1.0)`, has no mouse cursor, and merges unchanged frames, so an idle stretch costs no space. One recording at a time. A `Recording Warning:` line means every frame was black — see the `Screenshot Warning` note above.
 
 ### Snapshot
 
@@ -83,18 +83,18 @@ UI accessibility tree with element ids and semantic actions.
 |---|---|---|---|
 | scope | "foreground" \| "all" | foreground | `all` = whole-desktop discovery |
 | window | string? | null | fuzzy title match for one app; incompatible with scope=all |
-| timeout_ms | int | 2000 | 100-30000; soft scan budget; slow provider calls may overrun it; partial trees are marked truncated |
+| timeout_ms | int | 2000 (8000 for `scope=all`) | 100-30000; soft scan budget; slow provider calls may overrun it; partial trees are marked truncated |
 | use_vision | bool | false | adds an annotated screenshot of the named window if `window` is set and `display` is omitted |
 | use_dom | bool | false | browser DOM extraction (Chrome/Edge/Firefox); requires use_ui_tree=true |
 | use_ui_tree | bool | true | |
 | use_annotation | bool | true | number badges on the vision image |
 | display | [int]? | null | |
 | width_reference_line / height_reference_line | int? | null | |
-| summary | bool | false | only element counts per window and control type |
-| find | string? | null | only elements with this text in their name or automation id |
-| role | string? | null | only elements of this control type, such as `button`; combines with `find` |
+| summary | bool | false | only element counts per window and control type; requires use_ui_tree=true |
+| find | string? | null | only elements with this text in their name or automation id; requires use_ui_tree=true |
+| role | string? | null | only elements of this control type, such as `button`; combines with `find`; requires use_ui_tree=true |
 
-UI Tree lines look like `(x,y) controltype "name" [action: click]` with element ids. The server keeps up to 16 Snapshots in publication order. A new scan retires any retained Snapshot whose scan targets overlap. A stale id is rejected as either `element_id` or `label`. An id whose window closed is also rejected, even if another application was given the same window handle.
+UI Tree lines look like `(x,y) controltype "name" [action: click]` with element ids. The server retains up to 16 active Snapshots plus up to 16 superseded ones. When a new scan overlaps an earlier Snapshot's windows, the older Snapshot moves to superseded retention and its ids hand over to the matching control in the newer scan (matched by owner window/process, control type, automation id, and name, plus runtime id or uniqueness). Only controls not found again, evicted past the 16-entry retention cap, or belonging to a closed window (even if another process later received the same HWND) become stale and are rejected.
 
 ### DisplayInventory
 
@@ -121,14 +121,14 @@ Errors (not empty results) when the focused element does not support TextPattern
 | action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse; the last four do nothing when the element is already so |
 | wait_for | string? | null | then wait until the application shows this text |
 | wait_for_gone | string? | null | then wait until it no longer does |
-| wait_timeout | float | 10.0 | seconds for both waits, up to 120 |
+| wait_timeout | float | 10.0 | `0 < wait_timeout ≤ 120`; single shared deadline across `wait_for` and `wait_for_gone` |
 | find | string? | null | instead of an id: the control whose name or automation id contains this text; an exact match wins. Refused with the candidates' ids when several fit |
 | role | string? | null | control type for find, or alone |
 | window | string? | null | fuzzy title for find and role; defaults to the latest Snapshot's window |
 | fallback_to_click | bool | false | allow validated coordinate click when no semantic action exists; needs `headed` |
 | report_text | bool? | null | briefly check for new text by default. `true` allows up to 400 ms of polling without another confirmation. `false` skips the text report and the list of new controls |
 
-Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse. Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. After acting, the window is read again and kept as its Snapshot. The controls that were not there before are listed with their ids, up to 25, leaving out those with neither a name nor an automation id: in the text under `New controls, ready for InvokeElement:`, and in the data as `new_elements`. An earlier id keeps working when that read finds its control again, as with any new Snapshot. When a window opened and no control was listed (with `report_text=false`, or when every new control is unnamed), the text ends with `Snapshot it with window=<title> for its controls.` Use `wait_for` or `wait_for_gone` when the action must produce a delayed result.
+Finds each element again by RuntimeId within its window. When the application rebuilt its tree, the element is recognized by type, AutomationId and name, provided that combination is unique both at Snapshot time and now. `auto` executes the first available of Invoke → SelectionItem.Select → Toggle → ExpandCollapse (plus `LegacyIAccessible.DoDefaultAction`, except on `edit`/`document`, when `fallback_to_click=false`). Stale ids, closed windows, disabled controls, windows blocked by a dialog, and ambiguous matches return errors. The text report compares against the target window's retained Snapshot and shows up to 15 new entries. After acting, the window is read again and kept as its Snapshot. The controls that were not there before are listed with their ids, up to 25, leaving out those with neither a name nor an automation id: in the text under `New controls, ready for InvokeElement:`, and in the data as `new_elements`. An earlier id keeps working when that read finds its control again, as with any new Snapshot. When a window opened and no control was listed (with `report_text=false`, or when every new control is unnamed), the text ends with `Snapshot it with window=<title> for its controls.` Use `wait_for` or `wait_for_gone` when the action must produce a delayed result.
 
 With `find` or `role` in place of ids, the window is read first and kept as its Snapshot; `window` alone is an error, and an empty `find` or `role` is refused. One fitting control is acted on. Several are refused (`not_delivered`) with up to 10 of them listed as `id=... type "name"` lines, so the next call can pass one; none is refused too. When the read ran out of time (`timeout_ms` of the window), even a single fitting control is refused with its id listed, since another may have been missed. The changes reported after acting are then measured from that read, not from the caller's earlier Snapshot.
 
@@ -145,7 +145,7 @@ The result also comes as structured content:
 | message | the text of the response, without the disposition line and without the list of new controls, which is in `new_elements` |
 | disposition, retry_safe | as above, from the elements' `sent` and `confirmed` |
 
-`confirmed` is true when the state was read back, a window opened, or a wait was met by text that had not been there before. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.
+`confirmed` is true when the state was read back, a window opened, a wait was met by text that had not been there before, a modal dialog blocked the window, or pressing a window's Close button (`automation_id="close"`) hid/closed the window. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.
 
 ### Click
 
@@ -169,9 +169,9 @@ Without `headed`, the control at the point in the last Snapshot's windows is pre
 | caret_position | start \| idle \| end | idle | without `headed`, start prepends and the others append |
 | press_enter | bool | false | needs `headed` |
 
-Without `headed`, the value is set and read back: `Field now holds "..."`, or `Input warning` when the field holds something else. Passwords are never read. A combo box picks the item with that text, or the error lists what it offers.
+Without `headed`, the value is set and read back: `Field now holds "..."`, or `Input warning` when the field holds something else. Non-Win32 UIA password fields require `clear=true`, and passwords are never read back. Sliders (`RangeValuePattern`) move to the numeric value in `text`. UIA combo boxes (including XAML combo boxes and web `<select>`) pick the item matching `text` when **`clear=true`** (native Win32 fixed-list combo boxes also pick with `clear=false`), or error listing available items.
 
-With `headed`, the field is clicked and typed into, and `clear` is Ctrl+A then Backspace. If the click does not bring the keyboard to the clicked window, as when another program's floating button lies over the field, nothing is typed and the call fails; with an id, a part of the field that is not covered is clicked instead. Text of 20+ UTF-8 bytes containing none of `\n`, `\t`, `\r` uses clipboard paste only when the clipboard has no non-text formats; otherwise it is sent per keystroke. The prior text is restored unless another application changed the clipboard. Partial paste delivery returns an error without resending; unverifiable delivery returns a warning. `\n` becomes Enter, `\t` becomes Tab.
+With `headed`, the field is clicked and typed into, and `clear=true` tries UIA `ValuePattern::SetValue("")` first, falling back to Ctrl+A then Backspace when no writable `ValuePattern` exists. If the click does not bring the keyboard to the clicked window, as when another program's floating button lies over the field, nothing is typed and the call fails; with an id, a part of the field that is not covered is clicked instead. Text of 20+ UTF-8 bytes containing none of `\n`, `\t`, `\r` uses clipboard paste only when the clipboard has no non-text formats; otherwise it is sent per keystroke. The prior text is restored unless another application changed the clipboard. Partial paste delivery returns an error without resending; unverifiable delivery returns a warning. `\n` becomes Enter, `\t` becomes Tab.
 
 ### Scroll
 
@@ -179,8 +179,8 @@ With `headed`, the field is clicked and typed into, and `clear` is Ctrl+A then B
 |---|---|---|---|
 | loc / label | | one required | with `headed`, omitted = current cursor position |
 | type | vertical \| horizontal | vertical | |
-| direction | up \| down \| left \| right | down | must match type |
-| wheel_times | int | 1 | 1 wheel ≈ 3-5 lines |
+| direction | up \| down \| left \| right | down | must match type (mismatch returns `not_delivered`) |
+| wheel_times | int | 1 | 0–100; 1 wheel ≈ 3-5 lines |
 | modifier | string? | null | shift / ctrl / alt / win — e.g. ctrl+wheel to zoom; needs `headed` |
 
 `type` is the wire name for the axis parameter; send `type`, not `scroll_type`.
@@ -208,20 +208,20 @@ Passing from_loc/duration with drag=false is an error.
 
 | param | type | default | notes |
 |---|---|---|---|
-| locs | [[x,y,text],...]? | | one of locs/labels |
+| locs | [[x,y,text],...]? | | at least one of locs/labels; may combine (`locs` run first, then `labels`) |
 | labels | [[id,text],...]? | | |
 
 Applies Type with clear=true to each field in order.
 
 Without `headed`, each field is written and read back as by Type.
 
-With `headed`, no target validation happens: each entry is typed at its coordinate whatever is there, and the call reports success even when the target holds no text field. Since `clear=true` sends Ctrl+A then Backspace first, a coordinate that has drifted since the Snapshot wipes whatever *does* have focus. Re-read coordinates from the latest Snapshot, and prefer `labels` over raw `locs`.
+With `headed`, `labels` entries validate their Snapshot target (window, process, occlusion, and UIA hit test) before clicking; every entry verifies keyboard focus on the clicked window and tries UIA `ValuePattern` clear before falling back to Ctrl+A + Backspace. Raw `locs` skip element-identity validation, so drifted coordinates can write into another control inside the window — prefer `labels` over raw `locs`.
 
 ## Keyboard
 
 ### Shortcut
 
-Needs `headed`. `shortcut: string` — keys joined by `+`, e.g. `"ctrl+c"`, `"alt+tab"`, `"win+r"`, `"ctrl+shift+esc"`, `"win"`. Aliases: windows/command→win, option→alt, backspace, capslock, scrolllock.
+Needs `headed`. `shortcut: string` — keys joined by `+`, e.g. `"ctrl+c"`, `"alt+tab"`, `"win+r"`, `"ctrl+shift+esc"`, `"win"`, `"ctrl+plus"`. Aliases: windows/command→win, option→alt, plus→add, minus→subtract (use `"ctrl+plus"`, not `"ctrl++"`, since `+` separates keys), backspace, capslock, scrolllock.
 
 ## Synchronization
 
@@ -234,10 +234,10 @@ Needs `headed`. `shortcut: string` — keys joined by `+`, e.g. `"ctrl+c"`, `"al
 | param | type | default | notes |
 |---|---|---|---|
 | condition | string | required | text_exists / text_gone / active_window (in front) / window_open (in front or not) / element_exists / element_enabled / focused_element (aliases: text / gone / window / open / element / enabled / focused) |
-| text | string? | | target for text/element conditions (casefold substring) |
+| text | string? | | casefold substring for text/element conditions; optional for `focused_element` (any focused element); fallback title for `active_window`/`window_open` if `window_name` is omitted |
 | window_name | string? | | the title for active_window and window_open; for the others, the window to look in, which need not be in front (default: the foreground window) |
 | timeout | float | 10.0 | 0 < timeout ≤ 120 |
-| interval | float | 0.1 | 0 < interval ≤ 5 |
+| interval | float | 0.1 | 0 < interval ≤ 5 (`element_exists`/`element_enabled` with `use_dom=false` use UIA notifications and back off up to 0.4 s at default) |
 | use_dom | bool | false | |
 
 Polls without screenshots; returns as soon as the condition holds. Timeout returns an error result.
@@ -249,10 +249,10 @@ Polls without screenshots; returns as soon as the condition holds. Timeout retur
 | param | type | default | notes |
 |---|---|---|---|
 | mode | launch \| launch_executable \| resize \| switch | launch | |
-| name | string? | | launch/resize/switch: fuzzy match (Start Menu name or window title) |
-| executable | string? | | launch_executable: full path, must exist |
+| name | string? | | launch/switch (required) and resize (optional, defaults to foreground window): fuzzy match on Start Menu name or window title |
+| executable | string? | | launch_executable: path to exe (expands `~` and resolves relative paths), must exist |
 | args | [string]? | | launch_executable only; separated argv, no shell |
-| cwd | string? | | launch_executable only; must be an existing dir |
+| cwd | string? | | launch_executable only; expands `~` and relative paths, must be an existing dir |
 | window_loc | [x,y]? | | resize |
 | window_size | [w,h]? | | resize |
 | snapshot | bool | false | launch/resize/switch: append the window's Snapshot (with element ids) to the response |
@@ -272,7 +272,7 @@ Response is always `Response: {output}\nStatus Code: {code}`. Runs with -NoProfi
 
 ### FileSystem
 
-Copy/move reject identical paths, hard-link aliases, and overlapping directory trees. Copies are staged before replacing an existing destination. Edit preserves BOMs and refuses invalid decoding or unmappable output characters. Recursive scans stop at 100,000 entries and report unreadable/truncated scans; content search skips sensitive, unreadable, and >10 MiB files. Matching lines are limited to 1,000 characters.
+`read`, `write`, `edit`, `copy`, `move`, and `delete` reject sensitive filenames (`.env*`, `id_rsa*`, `credentials*`, `*.pem`, `*.key`, `*.pfx`, including canonicalized targets) unless `WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1`. Copy/move reject identical paths, hard-link aliases, and overlapping directory trees. Copies are staged before replacing an existing destination. Edit preserves BOMs and refuses invalid decoding or unmappable output characters. Recursive scans stop at 100,000 entries and report unreadable/truncated scans; content search skips sensitive, unreadable, and >10 MiB files. Matching lines are limited to 1,000 characters.
 
 | param | type | default | notes |
 |---|---|---|---|
@@ -287,11 +287,11 @@ Copy/move reject identical paths, hard-link aliases, and overlapping directory t
 | append | bool | false | write |
 | overwrite | bool | false | copy/move onto existing target |
 | dry_run | bool | false | delete: list what would be removed, remove nothing |
-| offset / limit | int? | null | read line range; offset is 1-based |
+| offset / limit | int? | null | read line range; positive `offset` is 1-based, negative `offset` reads from the end (tail) |
 | encoding | string | utf-8 | WHATWG label — utf-8, utf-16le, shift_jis, windows-1252 |
-| show_hidden | bool | false | |
+| show_hidden | bool | false | `list` only (`search` always traverses hidden/dot directories) |
 
-read caps at 10 MB. list/search cap at 500 entries. A failure is a tool error (`isError`) whose text starts with `Error` ("Error: File not found: ...").
+`read` and `edit` cap at 10 MiB. `list` and `search` cap at 500 entries. A failure is a tool error (`isError`) whose text starts with `Error` ("Error: File not found: ...").
 
 **`edit` mode** replaces one exact occurrence, which is what makes it safe to apply blind: `old_text` must match **exactly once**, or nothing is written. Zero matches report the closest line ("Error: old_text was not found in ... Closest line: 4: bravo-two"), several report the count ("matched 2 occurrences ... expected exactly one"). Prefer it over read-modify-`write` for a small change — `write` replaces the whole file, so a stale read silently discards concurrent edits.
 
@@ -304,8 +304,8 @@ read caps at 10 MB. list/search cap at 500 entries. A failure is a tool error (`
 | param | type | default | notes |
 |---|---|---|---|
 | mode | get \| set \| delete \| list | required | |
-| path | string | required | PowerShell format: `HKCU:\Software\...`, `HKLM:\...` |
-| name | string? | | value name; delete without name removes the whole key |
+| path | string | required | PowerShell drive format (colon required): `HKCU:\Software\...`, `HKLM:\...`, `HKCR:\...`, `HKU:\...`, `HKCC:\...`, `HKEY_*:\...` |
+| name | string? | | value name; required for `get` and `set`; `delete` without `name` removes the whole key |
 | value | string? | | set |
 | type | string | String | String / ExpandString / Binary / DWord / MultiString / QWord |
 
@@ -320,7 +320,7 @@ set creates missing keys automatically.
 | pid | int? | | kill: takes precedence over name |
 | sort_by | memory \| cpu \| name | memory | list |
 | limit | int | 20 | list |
-| force | bool | false | changes response wording only — Windows has no graceful terminate; both paths force-kill |
+| force | bool | false | accepted for compatibility and ignored — Windows has no graceful terminate here; `kill` always force-kills and reports `"Force killed: ..."` |
 
 ### Clipboard
 
@@ -356,9 +356,9 @@ First thing to run when automation misbehaves for no obvious reason: a non-empty
 
 | param | type | default | notes |
 |---|---|---|---|
-| url | string | required | http/https only; private/loopback targets rejected |
+| url | string | required | http/https only; rejects embedded credentials and private/loopback/link-local/multicast/reserved IPs |
 | query | string? | null | focus for sampling summarization |
 | use_dom | bool | false | read from an already-open browser tab's DOM instead of HTTP |
 | use_sampling | bool | true | summarize via MCP sampling when the client supports it |
 
-HTTP mode converts the page to Markdown, follows up to 5 redirects, 10 s timeout. DOM mode requires the URL to be open in a browser first.
+HTTP mode enforces a 5 MiB body limit, converts the page to Markdown, follows up to 5 redirects, 10 s timeout. DOM mode reads the **foreground** browser window's DOM without verifying that its open tab matches `url`, and returns informational text (not `isError`) when no browser DOM is found.

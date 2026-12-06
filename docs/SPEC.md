@@ -422,10 +422,10 @@ Web ページの内容を取得して Markdown 形式で返す。
 | pid | int? | `kill` の優先ターゲット |
 | sort_by | `memory` \| `cpu` \| `name` | `"memory"` |
 | limit | int | 20 |
-| force | bool | false（応答文の表記のみ変更。Windows ではどちらも強制終了） |
+| force | bool | false（互換性のため受け取るが無視される。Windows では常に `TerminateProcess` で強制終了する） |
 
 - `list`: 直前 5 秒以内のサンプルを再利用して CPU 使用率を計測し、`"Processes ({n} shown):\n"` + PID / Name / CPU% / Memory テーブル（`"12.3%"`, `"456.7 MB"`）を返す。
-- `kill`: `"{Force killed|Terminated}: {name} (PID {pid})"` / `"No process with PID {pid} found."` / 権限不足ヒントなどを返す。
+- `kill`: `"Force killed: {name} (PID {pid})"` / `"No process with PID {pid} found."` / 権限不足ヒントなどを返す。
 
 ## 20. Notification
 
