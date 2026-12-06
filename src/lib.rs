@@ -10,6 +10,7 @@ pub mod apps;
 pub mod background;
 pub mod badge;
 pub mod capture;
+pub mod deadline;
 pub mod delivery;
 pub mod display;
 pub mod foreground;

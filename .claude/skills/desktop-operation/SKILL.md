@@ -63,6 +63,7 @@ What one session learns about an application by trial and error is kept on this 
 | Stale `element_id` / `label`, or window rebuilt its UI | Call `InvokeElement(window=..., find=..., role=...)`, or take a fresh `Snapshot(window=...)` |
 | `disposition` is `delivered_unverified`, `partially_delivered`, or `delivery_uncertain` | Inspect with `Snapshot(window=...)` or `Screenshot(window=...)` before deciding whether to retry |
 | Window opened after `InvokeElement`, response says `Snapshot it with window=<title>` | Call `Snapshot(window="<title>")` (or `Screenshot(window="<title>")`) — `New controls` omits unnamed controls with no automation id, and is skipped when `report_text=false` |
+| `The call did not finish within Ns` (an application stopped answering, usually behind a modal dialog) | Read the dialog's text and buttons in the answer. Press the button the task calls for with `InvokeElement(window="<dialog title>", find="<button>", role="button")`, or ask the user. Then look at the window before repeating what timed out |
 | Refused because `headed=true` is required | Use a semantic UIA action (`InvokeElement`, `Type`) or non-UI tool (`FileSystem`, `PowerShell`) first; ask the user before passing `headed=true` |
 | `Screenshot Warning` / `Recording Warning` (black capture) or inexplicable UIA / shell failure | Run `Doctor` and inspect `blockers` (locked workstation, UAC/secure desktop, disconnected RDP, missing shell) |
 
