@@ -341,8 +341,11 @@ pub(crate) struct Dialog {
 }
 
 /// The visible standard dialog boxes (`#32770`) on the desktop, such as the
-/// message boxes that applications wait on.
-pub(crate) fn dialogs() -> Vec<Dialog> {
+/// message boxes that applications wait on. Reading their text sends each
+/// control a message that a busy application answers only after a timeout,
+/// so past `budget` the rest are listed without their text.
+pub(crate) fn dialogs(budget: std::time::Duration) -> Vec<Dialog> {
+    let until = std::time::Instant::now() + budget;
     crate::window::all_top_level()
         .into_iter()
         .map(|handle| HWND(handle as *mut core::ffi::c_void))
@@ -365,6 +368,9 @@ pub(crate) fn dialogs() -> Vec<Dialog> {
             let mut text = Vec::new();
             let mut buttons = Vec::new();
             for child in children {
+                if std::time::Instant::now() >= until {
+                    break;
+                }
                 if !unsafe { IsWindowVisible(child) }.as_bool() {
                     continue;
                 }
@@ -384,7 +390,7 @@ pub(crate) fn dialogs() -> Vec<Dialog> {
             Dialog {
                 handle: window.0 as isize,
                 pid: crate::window::process_id(window.0 as isize),
-                title: window_text(window).unwrap_or_default(),
+                title: crate::window::window_title(window),
                 text: shorten(&text.join(" ")),
                 buttons,
             }
@@ -413,7 +419,7 @@ mod tests {
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let dialog = loop {
-            if let Some(dialog) = dialogs()
+            if let Some(dialog) = dialogs(std::time::Duration::from_secs(5))
                 .into_iter()
                 .find(|dialog| dialog.title == "Deadline dialog test")
             {

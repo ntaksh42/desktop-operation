@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How long a call may take beyond the waits its caller asked for.
-pub const BASE_LIMIT: Duration = Duration::from_secs(20);
+pub const BASE_LIMIT: Duration = Duration::from_secs(10);
 
 /// One tool call running on a blocking thread.
 #[derive(Debug)]
@@ -108,6 +108,10 @@ pub enum Outcome<R> {
     TimedOut(Stall),
 }
 
+/// How long reading the desktop after a call is abandoned may take; a busy
+/// application answers each message only after a timeout.
+const READ_LIMIT: Duration = Duration::from_secs(3);
+
 /// How often a running call is checked for a dialog that blocks it.
 const DIALOG_POLL: Duration = Duration::from_millis(250);
 
@@ -181,9 +185,16 @@ pub async fn run_watched<R: Send + 'static>(
     };
     call.abandoned.store(true, Ordering::Release);
     let id = call.id;
-    let stall = tokio::task::spawn_blocking(move || Stall::read(waited, id))
-        .await
-        .unwrap_or_else(|_| Stall::without_dialogs(waited));
+    let involved = call
+        .involved
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let read = tokio::task::spawn_blocking(move || Stall::read(waited, id, &involved));
+    let stall = match tokio::time::timeout(READ_LIMIT, read).await {
+        Ok(Ok(stall)) => stall,
+        _ => Stall::without_dialogs(waited),
+    };
     Outcome::TimedOut(stall)
 }
 
@@ -214,11 +225,24 @@ impl Stall {
         }
     }
 
-    fn read(waited: Waited, call: u64) -> Self {
-        let dialogs = crate::win32_tree::dialogs();
+    fn read(waited: Waited, call: u64, involved: &[u32]) -> Self {
+        let dialogs = crate::win32_tree::dialogs(Duration::from_secs(1));
         stall(call, dialogs.iter().map(|dialog| dialog.pid));
         if dialogs.is_empty() {
-            return Self::without_dialogs(waited);
+            let Some(window) = involved
+                .iter()
+                .find_map(|&pid| crate::window::titled_windows_of(pid).into_iter().next())
+            else {
+                return Self::without_dialogs(waited);
+            };
+            return Self {
+                text: format!(
+                    "{} No dialog was found. \"{}\" was brought to the front; the picture shows it.",
+                    lead(waited),
+                    window.title
+                ),
+                png: picture_in_front(window.handle),
+            };
         }
         let mut text = lead(waited);
         for dialog in &dialogs {
@@ -243,12 +267,37 @@ impl Stall {
             "\nWhen the task says which answer to give, press that button with InvokeElement \
              (window=<dialog title>, find=<button>, role=button); otherwise ask the user.",
         );
-        let png = dialogs.first().and_then(|dialog| {
-            let (image, _, _) = crate::capture::capture_window_bounded(dialog.handle).ok()?;
-            crate::tools::screenshot::encode_png(&image).ok()
-        });
-        Self { text, png }
+        let dialog = dialogs
+            .iter()
+            .find(|dialog| involved.contains(&dialog.pid))
+            .unwrap_or(&dialogs[0]);
+        text.push_str(&format!(
+            "
+\"{}\" was brought to the front; the picture shows it.",
+            dialog.title
+        ));
+        Self {
+            text,
+            png: picture_in_front(dialog.handle),
+        }
     }
+}
+
+/// Brings `handle` to the front and copies it from the screen, which needs
+/// nothing from its application, unlike asking the window to draw itself.
+fn picture_in_front(handle: isize) -> Option<Vec<u8>> {
+    crate::window::switch_to(handle);
+    std::thread::sleep(Duration::from_millis(200));
+    let (x, y, width, height) = crate::window::get_window_rect(handle)?;
+    let rect = windows::Win32::Foundation::RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    };
+    let (image, _) =
+        crate::capture::capture_rect_with_backend(rect, crate::capture::Backend::Gdi).ok()?;
+    crate::tools::screenshot::encode_png(&image).ok()
 }
 
 fn lead(waited: Waited) -> String {
@@ -324,7 +373,7 @@ mod tests {
         )
         .await;
         let elapsed = started.elapsed();
-        let dialog = crate::win32_tree::dialogs()
+        let dialog = crate::win32_tree::dialogs(Duration::from_secs(5))
             .into_iter()
             .find(|dialog| dialog.title == "Early return test");
         if let Some(dialog) = &dialog {

@@ -51,6 +51,14 @@ struct ScanOptions {
     timeout: Duration,
 }
 
+/// The UI Automation scan budget a Snapshot with `params` runs with.
+pub fn scan_budget_ms(params: &SnapshotParams) -> u64 {
+    params.timeout_ms.unwrap_or(match params.scope {
+        Some(SnapshotScope::All) => DEFAULT_ALL_SCOPE_TIMEOUT_MS,
+        _ => DEFAULT_UIA_TIMEOUT_MS,
+    })
+}
+
 impl ScanOptions {
     fn resolve(
         scope: Option<SnapshotScope>,
