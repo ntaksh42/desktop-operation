@@ -72,10 +72,51 @@ fn find_by_name(
         .interactive_nodes
         .iter()
         .chain(&capture.scrollable_nodes);
-    let chosen = choose(&fitting(nodes, find, role), capture.complete);
+    let fit = fitting(nodes, find, role);
+    let chosen = if fit.is_empty() {
+        let disabled = fitting(
+            capture
+                .informative_nodes
+                .iter()
+                .filter(|node| node.disabled),
+            find,
+            role,
+        );
+        refuse_disabled(&disabled).and_then(|()| choose(&fit, capture.complete))
+    } else {
+        choose(&fit, capture.complete)
+    };
     // Kept either way, so that the listed ids, or the one chosen, work.
     snapshot::retain(capture);
     chosen
+}
+
+/// Why nothing is done when the only controls `find` and `role` name are
+/// disabled: they are shown, greyed out, and the application takes no action
+/// on them until something else enables them.
+fn refuse_disabled(disabled: &[&ElementNode]) -> Result<(), String> {
+    if disabled.is_empty() {
+        return Ok(());
+    }
+    let mut message = format!(
+        "{} that find and role name {} disabled (greyed out), so the application takes no action on {} now; something else has to enable {} first. {NOT_SENT}",
+        if disabled.len() == 1 {
+            "The control"
+        } else {
+            "The controls"
+        },
+        if disabled.len() == 1 { "is" } else { "are" },
+        if disabled.len() == 1 { "it" } else { "them" },
+        if disabled.len() == 1 { "it" } else { "them" },
+    );
+    for node in disabled.iter().take(MAX_LISTED_CANDIDATES) {
+        message += &format!(
+            "
+  {} {:?}",
+            node.control_type, node.name
+        );
+    }
+    Err(message)
 }
 
 /// The id of the one control in `fit`, or why none is chosen. A window not
@@ -1000,6 +1041,19 @@ mod tests {
             has_focus: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_disabled_control_is_named_instead_of_reported_missing() {
+        assert!(refuse_disabled(&[]).is_ok());
+        let greyed = element((0, 0, 10, 10), (5, 5));
+        let error = refuse_disabled(&[&greyed]).unwrap_err();
+        assert!(error.contains("is disabled"), "{error}");
+        assert!(error.contains("\"Settings\""), "{error}");
+        assert!(
+            error.ends_with(NOT_SENT) || error.contains(NOT_SENT),
+            "{error}"
+        );
     }
 
     #[test]

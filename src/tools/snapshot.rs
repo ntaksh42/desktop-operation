@@ -1883,6 +1883,7 @@ fn capture_inner(
                 {
                     let node = state::ElementNode {
                         informative: true,
+                        disabled: is_interactive_type && !el.is_enabled && window_accepts_input,
                         ..node
                     };
                     // Text the window is showing: a calculator's result, a
