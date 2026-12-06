@@ -9,11 +9,13 @@ use windows::Win32::UI::Controls::{
     COMBOBOXINFO, EM_REPLACESEL, EM_SETSEL, GetComboBoxInfo, TCM_GETCURSEL, TCM_SETCURFOCUS,
     TCM_SETCURSEL, TCS_BUTTONS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CB_SHOWDROPDOWN,
     CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
-    CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE, GetDlgCtrlID, GetParent, GetWindowLongPtrW,
-    LBN_SELCHANGE, LBS_NOTIFY, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND,
+    CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent,
+    GetWindowLongPtrW, IsWindow, LBN_SELCHANGE, LBS_NOTIFY, PostMessageW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_COMMAND,
 };
 
 use crate::semantic::{MAYBE_SENT, NOT_SENT, ValueEdit};
@@ -61,6 +63,39 @@ impl Control {
         let class = unsafe { element.CurrentClassName() }.ok()?.to_string();
         let kind = kind_of_class(&class)?;
         (!window.0.is_null()).then_some(Self { kind, window })
+    }
+
+    /// The control `window`, read through its messages by `win32_tree`.
+    pub fn from_window(window: isize) -> Option<Self> {
+        let window = HWND(window as *mut _);
+        let mut buffer = [0u16; 256];
+        let length = unsafe { GetClassNameW(window, &mut buffer) };
+        let class = String::from_utf16_lossy(&buffer[..length.max(0) as usize]);
+        let kind = kind_of_class(&class)?;
+        Some(Self { kind, window })
+    }
+
+    /// Whether the control still exists and takes input.
+    pub fn is_usable(self) -> bool {
+        unsafe { IsWindow(Some(self.window)).as_bool() && IsWindowEnabled(self.window).as_bool() }
+    }
+
+    /// A check box's or radio button's state: 0 off, 1 on, 2 partly on.
+    pub fn check_state(self) -> Result<isize, String> {
+        crate::win32_tree::check_state(self.window)
+            .map(|state| state as isize)
+            .ok_or_else(|| format!("The control did not answer. {NOT_SENT}"))
+    }
+
+    /// Whether this is an edit control that hides what it holds.
+    pub fn is_password(self) -> bool {
+        const ES_PASSWORD: i32 = 0x20;
+        self.kind == Kind::Edit && self.style() & ES_PASSWORD != 0
+    }
+
+    /// The control's text, or `None` when it did not answer.
+    pub fn text(self) -> Option<String> {
+        crate::win32_tree::window_text(self.window)
     }
 
     /// The list box, combo box or tab control an item belongs to: its parent, or

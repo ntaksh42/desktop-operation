@@ -8,6 +8,7 @@
 //! that did submits a form twice or undoes its own toggle.
 
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rmcp::schemars;
@@ -186,6 +187,13 @@ fn ready_element(
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let id = identity.element_id;
     let name = &identity.name;
+    if identity.native_window.is_some() {
+        return Err(refuse(format!(
+            "Element {id} ({name:?}) was read through window messages, because its window \
+             does not answer UI Automation; it can be pressed, checked, selected, opened and \
+             typed into, nothing else"
+        )));
+    }
     let element = uia::find_matching_element(automation, identity).map_err(refuse)?;
     let root = window::root_window(identity.owner_handle);
     if !window::is_enabled(root) {
@@ -310,6 +318,19 @@ fn send(owner: isize, call: impl FnOnce() -> WinResult<()> + 'static) -> Result<
     send_watched(&watch, call)
 }
 
+/// Processes with a pattern call that has not returned, once for each call.
+static UNFINISHED_CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether a pattern call to process `pid` has not returned yet. One that
+/// opened a modal dialog returns when the dialog is answered, and until then
+/// the application answers no other UI Automation request.
+pub(crate) fn has_unfinished_call(pid: u32) -> bool {
+    UNFINISHED_CALLS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&pid)
+}
+
 /// [`send`] with the windows open before it already known.
 fn send_watched(
     watch: &OpenedWindows,
@@ -317,12 +338,24 @@ fn send_watched(
 ) -> Result<Sent, String> {
     let call = WorkerCall(Box::new(call));
     let (sender, receiver) = channel();
+    let pid = watch.pid;
+    UNFINISHED_CALLS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(pid);
     std::thread::spawn(move || {
         let call = call;
         let result = match ComApartment::enter() {
             Ok(_com) => (call.0)().map_err(|error| error.message()),
             Err(error) => Err(error),
         };
+        let mut unfinished = UNFINISHED_CALLS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = unfinished.iter().position(|&each| each == pid) {
+            unfinished.swap_remove(index);
+        }
+        drop(unfinished);
         let _ = sender.send(result);
     });
     let deadline = Instant::now() + CALL_TIMEOUT;
@@ -365,6 +398,9 @@ fn begin(identity: &ElementNode) {
 /// Performs `action` on a Snapshot element.
 pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performed, String> {
     begin(identity);
+    if let Some(window) = identity.native_window {
+        return perform_native(identity, native_control(identity, window)?, action);
+    }
     let automation = client().map_err(|error| format!("{error}. {NOT_SENT}"))?;
     let element = &ready_element(&automation, identity)?;
     match action {
@@ -718,6 +754,206 @@ fn expand(
     Ok(sent.done(ACTION, expand_state_name(now)))
 }
 
+/// The control behind an element read through window messages, ready to be
+/// acted on.
+fn native_control(identity: &ElementNode, window: isize) -> Result<Control, String> {
+    let id = identity.element_id;
+    let name = &identity.name;
+    if !identity.owner_is_same() {
+        return Err(format!(
+            "{}. {NOT_SENT}",
+            uia::OWNER_REPLACED.trim_end_matches('.')
+        ));
+    }
+    let control = Control::from_window(window)
+        .filter(|control| window::exists(window) && control.kind != Kind::ListBox)
+        .ok_or_else(|| format!("Element {id} ({name:?}) is gone. {NOT_SENT}"))?;
+    if !window::is_enabled(window::root_window(identity.owner_handle)) {
+        return Err(format!(
+            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog \
+             first. {NOT_SENT}"
+        ));
+    }
+    if !poll_until(READY_TIMEOUT, || control.is_usable()) {
+        return Err(format!("Element {id} ({name:?}) is disabled. {NOT_SENT}"));
+    }
+    Ok(control)
+}
+
+fn check_name(state: isize) -> &'static str {
+    match state {
+        1 => "checked",
+        2 => "partly checked",
+        _ => "unchecked",
+    }
+}
+
+/// [`perform`] on a control read through window messages: its click message
+/// for a button, check box or radio button, and the drop-down messages for a
+/// combo box.
+fn perform_native(
+    identity: &ElementNode,
+    control: Control,
+    action: ElementAction,
+) -> Result<Performed, String> {
+    use ElementAction as A;
+    let id = identity.element_id;
+    let name = &identity.name;
+    let owner = identity.owner_handle;
+    match (control.kind, identity.control_type.as_str(), action) {
+        (Kind::Button, "button", A::Auto | A::Invoke) => {
+            Ok(click_and_watch(control, owner)?.done("invoke", None))
+        }
+        (Kind::Button, "radiobutton", A::Auto | A::Select | A::Check) => {
+            if control.check_state()? == 1 {
+                return Ok(already("select", "selected"));
+            }
+            let sent = click_and_watch(control, owner)?;
+            if sent.moved_on() {
+                return Ok(sent.done("select", None));
+            }
+            if poll_until(VERIFY_TIMEOUT, || {
+                control.check_state().is_ok_and(|s| s == 1)
+            }) {
+                Ok(sent.done("select", Some("selected")))
+            } else {
+                Err(format!(
+                    "Element {id} ({name:?}) is still not selected: the control did not \
+                     accept it. {WAS_SENT}"
+                ))
+            }
+        }
+        (Kind::Button, "checkbox", A::Auto | A::Toggle | A::Check | A::Uncheck) => {
+            let target = match action {
+                A::Check => Some(1),
+                A::Uncheck => Some(0),
+                _ => None,
+            };
+            let mut state = control.check_state()?;
+            if target == Some(state) {
+                return Ok(already("toggle", check_name(state)));
+            }
+            // A box with a third state can need two clicks.
+            let steps = if target.is_some() { 2 } else { 1 };
+            let mut sent = Sent::default();
+            for step in 0..steps {
+                sent = click_and_watch(control, owner).map_err(|error| {
+                    if step == 0 {
+                        error
+                    } else {
+                        error.replace(NOT_SENT, MAYBE_SENT)
+                    }
+                })?;
+                if sent.moved_on() {
+                    return Ok(sent.done("toggle", None));
+                }
+                let before = state;
+                let changed = poll_until(VERIFY_TIMEOUT, || {
+                    state = control.check_state().unwrap_or(state);
+                    state != before
+                });
+                if !changed || target.is_none_or(|target| state == target) {
+                    break;
+                }
+            }
+            if target.is_some_and(|target| state != target) {
+                return Err(format!(
+                    "Element {id} ({name:?}) was clicked but is {}. {WAS_SENT}",
+                    check_name(state)
+                ));
+            }
+            Ok(sent.done("toggle", Some(check_name(state))))
+        }
+        (Kind::ComboBox, _, A::Auto | A::Expand | A::Collapse) => {
+            const ACTION: &str = "expand_collapse";
+            let state = |open| if open { "expanded" } else { "collapsed" };
+            let now = control.is_dropped_down()?;
+            let open = match action {
+                A::Expand => true,
+                A::Collapse => false,
+                _ => !now,
+            };
+            if open == now {
+                return Ok(already(ACTION, state(open)));
+            }
+            control.drop_down(open)?;
+            Ok(Sent::default().done(ACTION, Some(state(control.is_dropped_down()?))))
+        }
+        _ => Err(unsupported(identity, action_name(action))),
+    }
+}
+
+fn action_name(action: ElementAction) -> &'static str {
+    match action {
+        ElementAction::Auto => "a default action",
+        ElementAction::Invoke => "invoke",
+        ElementAction::Select | ElementAction::AddToSelection => "select",
+        ElementAction::Toggle | ElementAction::Check | ElementAction::Uncheck => "toggle",
+        ElementAction::Expand | ElementAction::Collapse => "expand_collapse",
+    }
+}
+
+/// [`set_value`] on a control read through window messages.
+fn set_value_native(
+    identity: &ElementNode,
+    control: Control,
+    text: &str,
+    edit: ValueEdit,
+) -> Result<WrittenValue, String> {
+    let id = identity.element_id;
+    let name = &identity.name;
+    if control.kind == Kind::ComboBox
+        && control.offers_item_text()
+        && (edit == ValueEdit::Replace || control.is_fixed_list())
+    {
+        if control.select_combo_item(text)?.is_some() {
+            return Ok(WrittenValue::Confirmed(text.to_string()));
+        }
+        if control.is_fixed_list() {
+            return Err(format!(
+                "Combo box {id} ({name:?}) has no item {text:?}. {NOT_SENT}"
+            ));
+        }
+    }
+    let field = match control.kind {
+        Kind::Edit => control,
+        Kind::ComboBox => control.combo_field().ok_or_else(|| {
+            format!("Combo box {id} ({name:?}) has no text field to write into. {NOT_SENT}")
+        })?,
+        _ => {
+            return Err(format!(
+                "Element {id} ({name:?}) holds no text to set. {NOT_SENT}"
+            ));
+        }
+    };
+    if field.is_password() {
+        if edit != ValueEdit::Replace {
+            return Err(format!(
+                "A password field can only be replaced; pass clear=true. {NOT_SENT}"
+            ));
+        }
+        field.edit_text(text, edit)?;
+        return Ok(WrittenValue::Hidden);
+    }
+    let before = field.text().unwrap_or_default();
+    let wanted = match edit {
+        ValueEdit::Replace => text.to_string(),
+        ValueEdit::Append => format!("{before}{text}"),
+        ValueEdit::Prepend => format!("{text}{before}"),
+    };
+    field.edit_text(text, edit)?;
+    let mut now = String::new();
+    let confirmed = poll_until(VERIFY_TIMEOUT, || {
+        now = field.text().unwrap_or_default();
+        same_text(&now, &wanted)
+    });
+    Ok(if confirmed {
+        WrittenValue::Confirmed(now)
+    } else {
+        WrittenValue::Different(now)
+    })
+}
+
 /// How [`set_value`] combines new text with what a field holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueEdit {
@@ -749,6 +985,9 @@ pub fn set_value(
     edit: ValueEdit,
 ) -> Result<WrittenValue, String> {
     begin(identity);
+    if let Some(window) = identity.native_window {
+        return set_value_native(identity, native_control(identity, window)?, text, edit);
+    }
     let automation = client()?;
     let element = ready_element(&automation, identity)?;
     let native = Control::of(&element);

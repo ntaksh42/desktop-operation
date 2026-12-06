@@ -1,0 +1,349 @@
+//! A window's standard Win32 controls read with their own messages, for when
+//! UI Automation cannot read the window.
+//!
+//! A pattern call that opens a modal dialog does not return until the dialog
+//! is answered, and while it is open the application answers no other UI
+//! Automation request: the dialog cannot be read, and so cannot be answered,
+//! through UI Automation at all. Its controls still answer window messages.
+
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_EditControlTypeId, UIA_RadioButtonControlTypeId, UIA_TextControlTypeId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, EnumChildWindows, GWL_STYLE, GetClassNameW, GetParent, GetWindowLongPtrW,
+    GetWindowRect, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
+    WM_GETTEXTLENGTH,
+};
+use windows::core::BOOL;
+
+use crate::state::SupportedAction;
+use crate::uia::{MAX_VALUE_CHARS, RawElement, WINDOW_CONTROL_TYPE};
+
+/// Starts the runtime id of a control read here, which UI Automation never
+/// hands out, so a later Snapshot finds it again by its window handle.
+const RUNTIME_ID_MARK: i32 = 0x5732_3332; // "W232"
+
+/// How long one control gets to answer a message.
+const MESSAGE_TIMEOUT_MS: u32 = 500;
+
+/// Longest text read from one control.
+const MAX_TEXT_CHARS: usize = 1024;
+
+const BS_TYPEMASK: i32 = 0x0F;
+const BS_CHECKBOX: i32 = 0x02;
+const BS_AUTOCHECKBOX: i32 = 0x03;
+const BS_RADIOBUTTON: i32 = 0x04;
+const BS_3STATE: i32 = 0x05;
+const BS_AUTO3STATE: i32 = 0x06;
+const BS_GROUPBOX: i32 = 0x07;
+const BS_AUTORADIOBUTTON: i32 = 0x09;
+const ES_PASSWORD: i32 = 0x20;
+
+/// What a control is, as far as reading it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Button,
+    CheckBox,
+    Radio,
+    Edit,
+    ComboBox,
+    Label,
+}
+
+fn role_of(class: &str, style: i32) -> Option<Role> {
+    class.split('.').find_map(|part| {
+        match part.to_ascii_lowercase().as_str() {
+            "button" => Some(match style & BS_TYPEMASK {
+                BS_CHECKBOX | BS_AUTOCHECKBOX | BS_3STATE | BS_AUTO3STATE => Role::CheckBox,
+                BS_RADIOBUTTON | BS_AUTORADIOBUTTON => Role::Radio,
+                BS_GROUPBOX => Role::Label,
+                _ => Role::Button,
+            }),
+            "edit" => Some(Role::Edit),
+            "combobox" => Some(Role::ComboBox),
+            // A picture has no text, and is left out with the other empty labels.
+            "static" => Some(Role::Label),
+            part if part.starts_with("richedit") => Some(Role::Edit),
+            _ => None,
+        }
+    })
+}
+
+/// Removes the `&` that marks a menu-key letter, keeping a doubled one.
+fn strip_mnemonic(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                chars.next();
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn class_name(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    let length = unsafe { GetClassNameW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+}
+
+fn style(window: HWND) -> i32 {
+    unsafe { GetWindowLongPtrW(window, GWL_STYLE) as i32 }
+}
+
+fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    let mut result = 0usize;
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            window,
+            message,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_ABORTIFHUNG,
+            MESSAGE_TIMEOUT_MS,
+            Some(&mut result),
+        )
+    };
+    (answered.0 != 0).then_some(result)
+}
+
+/// A control's text, or `None` when it did not answer.
+pub(crate) fn window_text(window: HWND) -> Option<String> {
+    let length = send(window, WM_GETTEXTLENGTH, 0, 0)?.min(MAX_TEXT_CHARS);
+    let mut buffer = vec![0u16; length + 1];
+    let copied = send(
+        window,
+        WM_GETTEXT,
+        buffer.len(),
+        buffer.as_mut_ptr() as isize,
+    )?;
+    Some(String::from_utf16_lossy(&buffer[..copied.min(length)]))
+}
+
+/// A check box's or radio button's state: 0 off, 1 on, 2 partly on.
+pub(crate) fn check_state(window: HWND) -> Option<usize> {
+    send(window, BM_GETCHECK, 0, 0)
+}
+
+fn rect_of(window: HWND) -> RECT {
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(window, &mut rect) };
+    rect
+}
+
+fn shorten(text: &str) -> String {
+    text.chars().take(MAX_VALUE_CHARS).collect()
+}
+
+/// A window read here.
+pub(crate) struct Win32Read {
+    pub root: RawElement,
+    pub elements: Vec<RawElement>,
+    /// Whether the window shows child windows of a kind this cannot read,
+    /// which can be controls the application draws itself.
+    pub unlisted: bool,
+}
+
+/// Reads the visible standard controls of `window`. `None` when it has none
+/// and `allow_empty` is false: that says nothing about the window, whose
+/// controls may be drawn by the application rather than be windows.
+pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> {
+    let mut children: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
+        list.push(child);
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(collect),
+            LPARAM(&mut children as *mut Vec<HWND> as isize),
+        );
+    }
+
+    let mut elements: Vec<RawElement> = Vec::new();
+    let mut index_of: HashMap<isize, usize> = HashMap::new();
+    // The label last seen under each parent, which names the field after it
+    // the way UI Automation's own proxy does.
+    let mut pending_label: HashMap<isize, String> = HashMap::new();
+    let mut has_control = false;
+    let mut unlisted = false;
+    for child in children {
+        if !unsafe { IsWindowVisible(child) }.as_bool() {
+            continue;
+        }
+        let parent = unsafe { GetParent(child) }.unwrap_or_default();
+        // A combo box's own text field belongs to the combo box.
+        if parent != window && role_of(&class_name(parent), style(parent)) == Some(Role::ComboBox) {
+            continue;
+        }
+        let style = style(child);
+        let Some(role) = role_of(&class_name(child), style) else {
+            // A container is read through the controls inside it.
+            unlisted |= !has_visible_child(child);
+            continue;
+        };
+        let text = window_text(child).unwrap_or_default();
+        let enabled = unsafe { IsWindowEnabled(child) }.as_bool();
+        let mut actions = Vec::new();
+        let mut states = Vec::new();
+        let mut value = String::new();
+        let (control_type, name) = match role {
+            Role::Label => {
+                let label = strip_mnemonic(&text);
+                if label.trim().is_empty() {
+                    continue;
+                }
+                pending_label.insert(parent.0 as isize, label.clone());
+                (UIA_TextControlTypeId.0, label)
+            }
+            Role::Button => {
+                actions.push(SupportedAction::Invoke);
+                (UIA_ButtonControlTypeId.0, strip_mnemonic(&text))
+            }
+            Role::CheckBox => {
+                actions.push(SupportedAction::Toggle);
+                states.push(match check_state(child) {
+                    Some(1) => "checked",
+                    Some(2) => "partly checked",
+                    _ => "unchecked",
+                });
+                (UIA_CheckBoxControlTypeId.0, strip_mnemonic(&text))
+            }
+            Role::Radio => {
+                actions.push(SupportedAction::SelectionItem);
+                if check_state(child) == Some(1) {
+                    states.push("selected");
+                }
+                (UIA_RadioButtonControlTypeId.0, strip_mnemonic(&text))
+            }
+            Role::Edit | Role::ComboBox => {
+                if role == Role::ComboBox {
+                    actions.push(SupportedAction::ExpandCollapse);
+                    states.push("collapsed");
+                }
+                if !(role == Role::Edit && style & ES_PASSWORD != 0) {
+                    value = shorten(&text);
+                }
+                let label = pending_label
+                    .remove(&(parent.0 as isize))
+                    .unwrap_or_default();
+                let control_type = if role == Role::Edit {
+                    UIA_EditControlTypeId.0
+                } else {
+                    UIA_ComboBoxControlTypeId.0
+                };
+                (control_type, label)
+            }
+        };
+        if role != Role::Label {
+            has_control = true;
+        }
+        let rect = rect_of(child);
+        index_of.insert(child.0 as isize, elements.len());
+        elements.push(RawElement {
+            parent_index: index_of.get(&(parent.0 as isize)).copied(),
+            runtime_id: vec![RUNTIME_ID_MARK, child.0 as isize as i32],
+            supported_actions: actions,
+            control_type,
+            name,
+            automation_id: String::new(),
+            rect,
+            is_enabled: enabled,
+            is_offscreen: false,
+            has_keyboard_focus: false,
+            is_modal: false,
+            clickable_point: None,
+            is_scrollable: false,
+            vertical_scroll_percent: 0.0,
+            value,
+            states,
+            native_window: Some(child.0 as isize),
+        });
+    }
+    if !has_control && !allow_empty {
+        return None;
+    }
+    let root = RawElement {
+        parent_index: None,
+        runtime_id: vec![RUNTIME_ID_MARK, window.0 as isize as i32],
+        supported_actions: Vec::new(),
+        control_type: WINDOW_CONTROL_TYPE,
+        name: window_text(window).unwrap_or_default(),
+        automation_id: String::new(),
+        rect: rect_of(window),
+        is_enabled: unsafe { IsWindowEnabled(window) }.as_bool(),
+        is_offscreen: false,
+        has_keyboard_focus: false,
+        is_modal: false,
+        clickable_point: None,
+        is_scrollable: false,
+        vertical_scroll_percent: 0.0,
+        value: String::new(),
+        states: Vec::new(),
+        native_window: Some(window.0 as isize),
+    };
+    Some(Win32Read {
+        root,
+        elements,
+        unlisted,
+    })
+}
+
+fn has_visible_child(window: HWND) -> bool {
+    unsafe extern "system" fn visible(child: HWND, found: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(child) }.as_bool() {
+            unsafe { *(found.0 as *mut bool) = true };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(visible),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mnemonics_are_removed_and_doubled_ampersands_kept() {
+        assert_eq!(strip_mnemonic("プログラム名(&N)"), "プログラム名(N)");
+        assert_eq!(strip_mnemonic("Save && Exit"), "Save & Exit");
+        assert_eq!(strip_mnemonic("OK"), "OK");
+    }
+
+    #[test]
+    fn controls_are_told_apart_by_class_and_style() {
+        assert_eq!(role_of("Button", 0x01), Some(Role::Button));
+        assert_eq!(role_of("Button", BS_AUTOCHECKBOX), Some(Role::CheckBox));
+        assert_eq!(role_of("Button", BS_AUTORADIOBUTTON), Some(Role::Radio));
+        assert_eq!(role_of("Button", BS_GROUPBOX), Some(Role::Label));
+        assert_eq!(
+            role_of("WindowsForms10.BUTTON.app.0.1", 0),
+            Some(Role::Button)
+        );
+        assert_eq!(role_of("Edit", 0), Some(Role::Edit));
+        assert_eq!(role_of("ComboBox", 0), Some(Role::ComboBox));
+        assert_eq!(role_of("Static", 0), Some(Role::Label));
+        assert_eq!(role_of("SysListView32", 0), None);
+    }
+}

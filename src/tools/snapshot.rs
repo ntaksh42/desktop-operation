@@ -452,6 +452,9 @@ const CHROMIUM_PAGE_HOST: &str = "Chrome Legacy Window";
 #[allow(clippy::large_enum_variant)] // short-lived result; avoid an allocation on each window walk
 enum WalkWindowResult {
     Success((uia::RawElement, Vec<uia::RawElement>)),
+    /// UI Automation could not read the window, and its standard controls
+    /// were read through their window messages instead.
+    Win32(crate::win32_tree::Win32Read),
     /// The provider answered with an error, every time it was asked.
     Failed(String),
     /// The window's thread is not taking messages. A walk would only wait for
@@ -672,6 +675,25 @@ fn walk_window_with_retry(
     let (condition, cache_request) = tree;
     let mut attempt = 0;
     let mut last_error = None;
+    // A UI Automation request would wait for the call before it, which is
+    // waiting for a dialog to be answered.
+    if crate::semantic::has_unfinished_call(window::process_id(hwnd.0 as isize)) {
+        if !window::is_responding(hwnd.0 as isize, MIN_RESPONSE_WAIT) {
+            return WalkWindowResult::Unresponsive;
+        }
+        // A window the dialog blocks has nothing to act on, so one without
+        // standard controls is read in full when it is read as empty.
+        let blocked = !window::is_enabled(hwnd.0 as isize);
+        return crate::win32_tree::walk_window(hwnd, blocked).map_or_else(
+            || {
+                WalkWindowResult::Failed(
+                    "it is still carrying out an earlier action, and answers no UI Automation                      request until that ends"
+                        .to_string(),
+                )
+            },
+            WalkWindowResult::Win32,
+        );
+    }
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return last_error.map_or(WalkWindowResult::DeadlineExceeded, WalkWindowResult::Failed);
@@ -689,7 +711,10 @@ fn walk_window_with_retry(
             return if grace.is_zero() {
                 WalkWindowResult::DeadlineExceeded
             } else {
-                WalkWindowResult::Failed("it does not answer UI Automation".to_string())
+                crate::win32_tree::walk_window(hwnd, false).map_or_else(
+                    || WalkWindowResult::Failed("it does not answer UI Automation".to_string()),
+                    WalkWindowResult::Win32,
+                )
             };
         }
         let delay = bounded_retry_delay(
@@ -1078,6 +1103,7 @@ fn raw_to_node(
         has_focus: el.has_keyboard_focus,
         states: el.states.clone(),
         value: el.value.clone(),
+        native_window: el.native_window,
         ..Default::default()
     })
 }
@@ -1578,6 +1604,9 @@ fn capture_inner(
     let mut hidden_page: Option<String> = None;
     let mut unresponsive_windows: Vec<String> = Vec::new();
     let mut unreadable_windows: Vec<String> = Vec::new();
+    let mut win32_windows: Vec<String> = Vec::new();
+    // Windows read through messages that show controls this cannot read.
+    let mut win32_partial = false;
 
     if use_ui_tree && !walk_windows.is_empty() {
         // A whole-desktop sweep is a "which window do I want" question, and
@@ -1624,6 +1653,13 @@ fn capture_inner(
             let hwnd = HWND(win.handle as *mut _);
             let (root_raw, elements) = match walk {
                 WalkWindowResult::Success(result) => result,
+                WalkWindowResult::Win32(read) => {
+                    if !read.elements.is_empty() {
+                        win32_windows.push(window_name(win));
+                    }
+                    win32_partial |= read.unlisted && window::is_enabled(win.handle);
+                    (read.root, read.elements)
+                }
                 // A window can close while it is being read.
                 WalkWindowResult::Failed(error) => {
                     if window::exists(win.handle) {
@@ -1990,7 +2026,8 @@ fn capture_inner(
         && blocked_windows.is_empty()
         && hidden_page.is_none()
         && unresponsive_windows.is_empty()
-        && unreadable_windows.is_empty();
+        && unreadable_windows.is_empty()
+        && !win32_partial;
     let timeout_ms = scan_options.timeout.as_millis();
     let mut scan_notes = String::new();
     if uia_truncated {
@@ -2021,6 +2058,19 @@ fn capture_inner(
     }
     if !unreadable_windows.is_empty() {
         scan_notes += &format!("\nCould not be read: {}", unreadable_windows.join(", "));
+    }
+    if !win32_windows.is_empty() {
+        scan_notes += &format!(
+            "\nRead through window messages, because UI Automation cannot read them: {}. \
+             Only their standard controls are listed; their ids can be pressed, checked, \
+             selected and typed into as usual.{}",
+            win32_windows.join(", "),
+            if win32_partial {
+                " They also show controls of other kinds, which are not listed."
+            } else {
+                ""
+            }
+        );
     }
     if !blocked_windows.is_empty() {
         scan_notes += &format!(
@@ -3013,6 +3063,7 @@ window \"Calc\"
             vertical_scroll_percent: 0.0,
             value: String::new(),
             states: Vec::new(),
+            native_window: None,
             clickable_point: clickable,
         }
     }

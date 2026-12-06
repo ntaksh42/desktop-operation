@@ -72,6 +72,10 @@ pub struct ElementNode {
     pub states: Vec<&'static str>,
     /// `ValuePattern.Value`, shortened; empty for a password field.
     pub value: String,
+    /// The control's own window, when it was read through window messages
+    /// because UI Automation could not read it. Such a control is acted on
+    /// through its messages too.
+    pub native_window: Option<isize>,
 }
 
 /// Flat lists of interactive/scrollable elements from one Snapshot.

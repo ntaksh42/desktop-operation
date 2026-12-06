@@ -28,4 +28,5 @@ pub mod tools;
 pub mod uia;
 pub mod vdm;
 pub mod win;
+mod win32_tree;
 pub mod window;
