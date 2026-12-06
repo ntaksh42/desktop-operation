@@ -249,7 +249,7 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
     }
     let stale = || {
         format!(
-            "Element id {id} is stale: its Snapshot is no longer retained. Call Snapshot for that window and use a new id, or act on it with find."
+            "Element id {id} is stale: its Snapshot is no longer retained. Call Snapshot again for that window and use a new id, or act on it with find."
         )
     };
     let Some(state) = kept
