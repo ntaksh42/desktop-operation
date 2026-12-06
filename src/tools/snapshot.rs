@@ -1120,6 +1120,7 @@ fn raw_to_node(
         states: el.states.clone(),
         value: el.value.clone(),
         native_window: el.native_window,
+        list_view: el.list_view,
         ..Default::default()
     })
 }
@@ -3084,6 +3085,7 @@ window \"Calc\"
             value: String::new(),
             states: Vec::new(),
             native_window: None,
+            list_view: None,
             clickable_point: clickable,
         }
     }

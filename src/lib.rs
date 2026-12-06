@@ -18,6 +18,7 @@ pub mod fuzzy;
 pub mod ia2;
 pub mod input_sim;
 pub mod keys;
+pub(crate) mod list_view;
 mod native;
 pub mod overlay;
 pub mod params;
