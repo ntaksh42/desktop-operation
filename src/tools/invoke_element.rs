@@ -347,8 +347,6 @@ impl Acted {
                 let read = read.take_if(|_| *window == owner);
                 let report = text_change_report(*window, self.before.as_ref(), patience, read);
                 self.messages.push(report.text);
-                self.messages
-                    .extend(describe_new_controls(&report.controls));
                 self.controls.extend(report.controls);
             }
             // A menu closes before the dialog its item opens is up.
@@ -423,18 +421,35 @@ impl Acted {
         self.finish(outcome, &opened)
     }
 
-    fn finish(self, outcome: &str, opened: &[String]) -> Outcome {
+    fn finish(mut self, outcome: &str, opened: &[String]) -> Outcome {
+        if !opened.is_empty() && self.controls.is_empty() {
+            self.messages
+                .push(semantic::SNAPSHOT_OPENED.trim_start().to_string());
+        }
+        // The data lists the new controls as `new_elements`. The text, which
+        // a client may show instead of the data, lists them as lines.
         let message = self.messages.join("\n");
+        let text = match describe_new_controls(&self.controls) {
+            Some(controls) => format!("{message}\n{controls}"),
+            None => message.clone(),
+        };
         let disposition = disposition(&self.steps, self.failed);
         let new_elements: Vec<_> = self
             .controls
             .iter()
             .map(|control| {
-                json!({
+                let mut entry = json!({
                     "element_id": control.element_id,
                     "control_type": control.control_type,
                     "name": control.name,
-                })
+                });
+                if !control.automation_id.is_empty() {
+                    entry["automation_id"] = json!(control.automation_id);
+                }
+                if !control.states.is_empty() {
+                    entry["state"] = json!(control.states.join("+"));
+                }
+                entry
             })
             .collect();
         Outcome {
@@ -448,7 +463,7 @@ impl Acted {
                 "opened_windows": opened,
                 "new_elements": new_elements,
             }),
-            message,
+            message: text,
         }
     }
 }
@@ -458,7 +473,7 @@ impl Acted {
 fn names_opened(message: &str, title: &str) -> bool {
     let named = format!("{title:?}");
     message.split("Opened window ").skip(1).any(|rest| {
-        rest.split("; Snapshot it")
+        rest.lines()
             .next()
             .is_some_and(|titles| titles.contains(&named))
     })
@@ -756,7 +771,7 @@ fn invoke_one(
                 performed.action,
                 element.element_id,
                 element.name,
-                performed.describe()
+                performed.describe_unhinted()
             ),
             Step {
                 element_id: element.element_id,
