@@ -63,6 +63,9 @@ pub struct Observation(Vec<u32>, Option<Arc<Call>>);
 impl Observation {
     pub fn begin(processes: Vec<u32>) -> Self {
         let call = deadline::current();
+        processes
+            .iter()
+            .for_each(|&process| deadline::involve(process));
         OBSERVED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

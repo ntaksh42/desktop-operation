@@ -397,6 +397,7 @@ fn send_watched(
 fn begin(identity: &ElementNode) {
     crate::delivery::attempt();
     let process = window::process_id(identity.owner_handle);
+    crate::deadline::involve(process);
     wait_for_observers(Some(process));
     FrontGuard::watch_process(process);
 }

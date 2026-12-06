@@ -678,6 +678,7 @@ fn walk_window_with_retry(
     let (condition, cache_request) = tree;
     let mut attempt = 0;
     let mut last_error = None;
+    crate::deadline::involve(window::process_id(hwnd.0 as isize));
     // A UI Automation request would wait for the call before it, which is
     // waiting for a dialog to be answered.
     if crate::semantic::has_unfinished_call(window::process_id(hwnd.0 as isize)) {

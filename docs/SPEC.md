@@ -28,6 +28,7 @@ Windows デスクトップ自動化のための MCP サーバー `desktop-operat
 - 画面を読む・操作するツール（上記 9 つと `Snapshot`、`Screenshot`、`WaitFor`、`CaretInfo`）の 1 回の呼び出しには上限時間を設ける。
   - 上限は 20 秒に、呼び出しが指定した待ち時間（`InvokeElement` の `wait_timeout`、`WaitFor` の `timeout`、`Snapshot` の `timeout_ms`）を足したものとする。`Type` は 1 文字につき 0.1 秒を足し、`MultiEdit` は 60 秒とする。
   - 上限を過ぎた呼び出しは、結果を待たずに `isError` で返す。表示文には、そのとき画面にある標準ダイアログ（`#32770`）のタイトル、本文、ボタン名を書き、最初のダイアログの画像を添える。操作系ツールの disposition は `delivery_uncertain` とする。
+  - 呼び出しが読む・操作するプロセスに標準ダイアログが出ていれば、上限を待たずに同じ形で返す。待ち始めるのは開始から 2 秒後（`Snapshot` は `timeout_ms` に 2 秒を足した時間）で、その後は 0.25 秒ごとに確かめる。呼び出し元が待ち（`wait_for`、`wait_for_gone`）を指定した `InvokeElement` と、`WaitFor`、`Screenshot` には適用しない。
   - 打ち切った呼び出しはスレッド上で動き続ける。その呼び出しが持つ入力ロックと、操作対象のプロセスに対する待たせは、後続の呼び出しを止めない。
   - 打ち切った呼び出しが終わるまで、見つけたダイアログのプロセスは UI Automation を使わず、ウィンドウメッセージで読んで操作する。
 - 曖昧一致（fuzzy マッチ）のしきい値は次のとおりとする。

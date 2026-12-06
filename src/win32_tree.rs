@@ -320,6 +320,16 @@ fn has_visible_child(window: HWND) -> bool {
     found
 }
 
+/// Whether one of `pids` shows a standard dialog box (`#32770`).
+pub(crate) fn has_dialog(pids: &[u32]) -> bool {
+    crate::window::all_top_level().into_iter().any(|handle| {
+        let window = HWND(handle as *mut core::ffi::c_void);
+        unsafe { IsWindowVisible(window) }.as_bool()
+            && pids.contains(&crate::window::process_id(handle))
+            && class_name(window) == "#32770"
+    })
+}
+
 /// A standard dialog box on screen, read with window messages.
 pub(crate) struct Dialog {
     pub handle: isize,

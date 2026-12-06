@@ -20,6 +20,8 @@ pub const BASE_LIMIT: Duration = Duration::from_secs(20);
 pub struct Call {
     id: u64,
     abandoned: AtomicBool,
+    /// Processes the call reads or acts on.
+    involved: Mutex<Vec<u32>>,
 }
 
 impl Call {
@@ -36,6 +38,20 @@ thread_local! {
 /// The call this thread is running, when it runs one under [`run`].
 pub fn current() -> Option<Arc<Call>> {
     CURRENT.with(|current| current.borrow().clone())
+}
+
+/// Notes that the call this thread runs reads or acts on process `pid`, so
+/// that a dialog of that process ends the wait for it early.
+pub fn involve(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Some(call) = current() {
+        let mut involved = call.involved.lock().unwrap_or_else(PoisonError::into_inner);
+        if !involved.contains(&pid) {
+            involved.push(pid);
+        }
+    }
 }
 
 /// Processes found showing a dialog when a call was abandoned, by call, and
@@ -92,15 +108,31 @@ pub enum Outcome<R> {
     TimedOut(Stall),
 }
 
+/// How often a running call is checked for a dialog that blocks it.
+const DIALOG_POLL: Duration = Duration::from_millis(250);
+
 /// Runs `work` on a blocking thread and waits for it up to `limit`.
 pub async fn run<R: Send + 'static>(
     limit: Duration,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Outcome<R> {
+    run_watched(limit, None, work).await
+}
+
+/// [`run`], and once the call has taken `early`, stops waiting for it as soon
+/// as a process it involves shows a standard dialog: the application then
+/// answers nothing else until the dialog is answered, so the rest of the limit
+/// would be spent waiting for nothing.
+pub async fn run_watched<R: Send + 'static>(
+    limit: Duration,
+    early: Option<Duration>,
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Outcome<R> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let call = Arc::new(Call {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         abandoned: AtomicBool::new(false),
+        involved: Mutex::new(Vec::new()),
     });
     let worker = Arc::clone(&call);
     let task = tokio::task::spawn_blocking(move || {
@@ -115,18 +147,53 @@ pub async fn run<R: Send + 'static>(
         let _ending = Ending(worker);
         work()
     });
-    match tokio::time::timeout(limit, task).await {
-        Ok(Ok(result)) => Outcome::Done(result),
-        Ok(Err(error)) => Outcome::Panicked(error.to_string()),
-        Err(_) => {
-            call.abandoned.store(true, Ordering::Release);
-            let id = call.id;
-            let stall = tokio::task::spawn_blocking(move || Stall::read(limit, id))
-                .await
-                .unwrap_or_else(|_| Stall::without_dialogs(limit));
-            Outcome::TimedOut(stall)
+    let started = tokio::time::Instant::now();
+    let deadline = started + limit;
+    tokio::pin!(task);
+    let waited = loop {
+        let tick = match early {
+            Some(early) => (tokio::time::Instant::now() + DIALOG_POLL)
+                .max(started + early)
+                .min(deadline),
+            None => deadline,
+        };
+        match tokio::time::timeout_at(tick, &mut task).await {
+            Ok(Ok(result)) => return Outcome::Done(result),
+            Ok(Err(error)) => return Outcome::Panicked(error.to_string()),
+            Err(_) if tokio::time::Instant::now() >= deadline => break Waited::Limit(limit),
+            Err(_) => {
+                let involved = call
+                    .involved
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let blocked = !involved.is_empty()
+                    && tokio::task::spawn_blocking(move || {
+                        crate::win32_tree::has_dialog(&involved)
+                    })
+                    .await
+                    .unwrap_or(false);
+                if blocked {
+                    break Waited::Dialog(started.elapsed());
+                }
+            }
         }
-    }
+    };
+    call.abandoned.store(true, Ordering::Release);
+    let id = call.id;
+    let stall = tokio::task::spawn_blocking(move || Stall::read(waited, id))
+        .await
+        .unwrap_or_else(|_| Stall::without_dialogs(waited));
+    Outcome::TimedOut(stall)
+}
+
+/// Why a call was answered without its result.
+#[derive(Clone, Copy)]
+enum Waited {
+    /// It took its whole limit.
+    Limit(Duration),
+    /// A process it involves showed a dialog after this long.
+    Dialog(Duration),
 }
 
 /// What the desktop showed when a call was abandoned.
@@ -137,23 +204,23 @@ pub struct Stall {
 }
 
 impl Stall {
-    fn without_dialogs(limit: Duration) -> Self {
+    fn without_dialogs(waited: Waited) -> Self {
         Self {
             text: format!(
                 "{} No dialog was found; Screenshot shows what the application is doing.",
-                lead(limit)
+                lead(waited)
             ),
             png: None,
         }
     }
 
-    fn read(limit: Duration, call: u64) -> Self {
+    fn read(waited: Waited, call: u64) -> Self {
         let dialogs = crate::win32_tree::dialogs();
         stall(call, dialogs.iter().map(|dialog| dialog.pid));
         if dialogs.is_empty() {
-            return Self::without_dialogs(limit);
+            return Self::without_dialogs(waited);
         }
-        let mut text = lead(limit);
+        let mut text = lead(waited);
         for dialog in &dialogs {
             text.push_str(&format!(
                 "\nA dialog is waiting for an answer: \"{}\"",
@@ -184,11 +251,18 @@ impl Stall {
     }
 }
 
-fn lead(limit: Duration) -> String {
+fn lead(waited: Waited) -> String {
+    let why = match waited {
+        Waited::Limit(limit) => format!("The call did not finish within {}s", limit.as_secs()),
+        Waited::Dialog(after) => format!(
+            "After {:.1}s the application showed a dialog and answers nothing else until it is \
+             answered",
+            after.as_secs_f64()
+        ),
+    };
     format!(
-        "The call did not finish within {}s, so it was answered without its result and left \
-         running. What it sent may still take effect: look before repeating it.",
-        limit.as_secs()
+        "{why}, so the call was answered without its result and left running. What it sent may \
+         still take effect: look before repeating it."
     )
 }
 
@@ -229,6 +303,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    async fn a_dialog_of_the_application_ends_the_wait_early() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW, PostMessageW, WM_CLOSE};
+        use windows::core::w;
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let outcome = run_watched(
+            Duration::from_secs(30),
+            Some(Duration::from_millis(300)),
+            move || {
+                involve(std::process::id());
+                let shown = std::thread::spawn(|| unsafe {
+                    MessageBoxW(None, w!("Overwrite it?"), w!("Early return test"), MB_OK)
+                });
+                let _ = stuck.recv();
+                shown.join().unwrap();
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let dialog = crate::win32_tree::dialogs()
+            .into_iter()
+            .find(|dialog| dialog.title == "Early return test");
+        if let Some(dialog) = &dialog {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(dialog.handle as *mut core::ffi::c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        drop(release);
+        let Outcome::TimedOut(stall) = outcome else {
+            panic!("the call blocked by a dialog was waited for");
+        };
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(stall.text.contains("showed a dialog"), "{}", stall.text);
+        assert!(stall.text.contains("Overwrite it?"), "{}", stall.text);
+        assert!(dialog.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_call_within_its_limit_answers_with_its_result() {
         assert!(matches!(
             run(Duration::from_secs(5), || 3).await,
@@ -242,6 +361,7 @@ mod tests {
         let call = Call {
             id: u64::MAX,
             abandoned: AtomicBool::new(true),
+            involved: Mutex::new(Vec::new()),
         };
         end(&call);
         stall(call.id, [u32::MAX - 1]);
@@ -250,6 +370,7 @@ mod tests {
         let call = Call {
             id: u64::MAX - 1,
             abandoned: AtomicBool::new(true),
+            involved: Mutex::new(Vec::new()),
         };
         stall(call.id, [u32::MAX - 2]);
         assert!(is_stalled(u32::MAX - 2));
