@@ -290,7 +290,14 @@ impl Acted {
         for index in 0..self.waits.len() {
             let Wait { text, gone, .. } = &self.waits[index];
             let (text, gone) = (text.clone(), *gone);
-            match wait_for::application_text(owner, pid, &text, gone, deadline) {
+            match wait_for::application_text(
+                owner,
+                pid,
+                &text,
+                gone,
+                deadline,
+                self.text_poll_budget.is_some(),
+            ) {
                 Ok(met) => {
                     read = met.read;
                     self.waits[index].met = true;
