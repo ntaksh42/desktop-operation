@@ -387,6 +387,10 @@ pub struct SnapshotResult {
     /// Every window that was to be scanned was read to the end, so what is not
     /// listed is not there.
     pub complete: bool,
+    /// Every window was read to the end, except for controls of kinds that
+    /// window messages cannot read in a window read through them. Those have
+    /// no id to act on, so every control that can be acted on is listed.
+    pub actionable_complete: bool,
 }
 
 /// Executes the `Snapshot` tool. Any capture failure is wrapped as
@@ -534,6 +538,10 @@ const SINGLE_WINDOW_GRACE: Duration = Duration::from_secs(15);
 /// Maximum time a window gets to answer the responsiveness probe.
 const MAX_RESPONSE_WAIT: Duration = Duration::from_millis(500);
 const STALLED_RESPONSE_WAIT: Duration = Duration::from_millis(300);
+
+/// How long a dialog, or a window one blocks, gets to answer UI Automation
+/// before its controls are read through their window messages instead.
+const MODAL_PROBE_WAIT: Duration = Duration::from_millis(600);
 
 /// How long to keep re-enumerating while the foreground window is missing
 /// from the scan list, and how long to wait between attempts.
@@ -745,8 +753,18 @@ fn walk_window_with_retry(
     let mut attempt = 0;
     let mut last_error = None;
     // A UI Automation request would wait for the call before it, which is
-    // waiting for a dialog to be answered.
-    if crate::semantic::has_unfinished_call(window::process_id(hwnd.0 as isize)) {
+    // waiting for a dialog to be answered. That call can be another
+    // program's, so a dialog, and a window one blocks, is asked first.
+    let handle = hwnd.0 as isize;
+    let modal = !window::is_enabled(handle) || crate::win32_tree::is_dialog(hwnd);
+    if crate::semantic::has_unfinished_call(window::process_id(handle))
+        || modal
+            && deadline
+                .checked_duration_since(Instant::now())
+                .is_some_and(|remaining| {
+                    !crate::semantic::answers_ui_automation(handle, remaining.min(MODAL_PROBE_WAIT))
+                })
+    {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return WalkWindowResult::DeadlineExceeded;
         };
@@ -2141,6 +2159,15 @@ fn capture_inner(
         && unresponsive_windows.is_empty()
         && unreadable_windows.is_empty()
         && !win32_partial;
+    let actionable_complete = complete
+        || win32_partial
+            && use_ui_tree
+            && !uia_truncated
+            && !ia2_truncated
+            && blocked_windows.is_empty()
+            && hidden_page.is_none()
+            && unresponsive_windows.is_empty()
+            && unreadable_windows.is_empty();
     let timeout_ms = scan_options.timeout.as_millis();
     let mut scan_notes = String::new();
     if uia_truncated {
@@ -2351,6 +2378,7 @@ fn capture_inner(
             dom_scroll_percent,
             focused_window_title: foreground.as_ref().map(|w| w.title.clone()),
             complete,
+            actionable_complete,
             window_titles: table_windows
                 .iter()
                 .map(|w| w.title.clone())
@@ -2399,6 +2427,7 @@ fn capture_inner(
             focused_window_title: foreground.as_ref().map(|w| w.title.clone()),
             window_titles: table_windows.iter().map(|w| w.title.clone()).collect(),
             complete,
+            actionable_complete,
         });
     }
 
@@ -2517,6 +2546,7 @@ fn capture_inner(
         focused_window_title,
         window_titles,
         complete,
+        actionable_complete,
     })
 }
 

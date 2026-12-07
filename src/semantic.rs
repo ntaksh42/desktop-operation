@@ -386,6 +386,63 @@ pub(crate) fn has_unfinished_call(pid: u32) -> bool {
         || crate::deadline::is_stalled(pid)
 }
 
+/// Whether UI Automation gets an answer from the window `handle` within
+/// `wait`.
+///
+/// While a modal dialog is open, an application that opened it from inside a
+/// UI Automation call — made by another program, or by an earlier run of this
+/// one — answers no other request until the dialog is answered, and a request
+/// then waits past every timeout UI Automation sets. The question goes out on
+/// a thread of its own. When it is not answered in time, the process counts
+/// as having an unfinished call until it is, so that the windows of the
+/// process are read through their messages meanwhile.
+pub(crate) fn answers_ui_automation(handle: isize, wait: Duration) -> bool {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pid = window::process_id(handle);
+    // Both change only under the lock of `UNFINISHED_CALLS`, so that the
+    // process is counted exactly while a question that timed out is pending.
+    let done = Arc::new(AtomicBool::new(false));
+    let counted = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = channel();
+    let (thread_done, thread_counted) = (Arc::clone(&done), Arc::clone(&counted));
+    std::thread::spawn(move || {
+        let answered = ComApartment::enter().is_ok_and(|_com| {
+            uia::create_automation().is_ok_and(|automation| {
+                let window = windows::Win32::Foundation::HWND(handle as *mut _);
+                // A window that refuses the question answers it, too.
+                let _ = unsafe { automation.ElementFromHandle(window) }
+                    .and_then(|element| unsafe { element.CurrentName() });
+                true
+            })
+        });
+        let mut unfinished = UNFINISHED_CALLS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        thread_done.store(true, Ordering::Relaxed);
+        if thread_counted.load(Ordering::Relaxed)
+            && let Some(index) = unfinished.iter().position(|&each| each == pid)
+        {
+            unfinished.swap_remove(index);
+        }
+        drop(unfinished);
+        let _ = sender.send(answered);
+    });
+    match receiver.recv_timeout(wait) {
+        Ok(answered) => answered,
+        Err(_) => {
+            let mut unfinished = UNFINISHED_CALLS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !done.load(Ordering::Relaxed) {
+                counted.store(true, Ordering::Relaxed);
+                unfinished.push(pid);
+            }
+            false
+        }
+    }
+}
+
 /// [`send`] with the windows open before it already known.
 fn send_watched(
     watch: &OpenedWindows,
@@ -477,6 +534,18 @@ pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performe
     }
     let automation = client().map_err(|error| format!("{error}. {NOT_SENT}"))?;
     let element = &ready_element(&automation, identity)?;
+    // Invoking an item of a Win32 combo box's list leaves the box as it was in
+    // some applications; selecting it the way the box itself does takes.
+    if matches!(action, ElementAction::Auto | ElementAction::Invoke)
+        && identity.control_type == "listitem"
+        && identity
+            .supported_actions
+            .contains(&SupportedAction::SelectionItem)
+        && Control::around_item(&automation, element)
+            .is_some_and(|control| control.kind == Kind::ComboBox && control.offers_item_text())
+    {
+        return select(&automation, element, identity, false);
+    }
     match action {
         ElementAction::Auto => {
             match SupportedAction::highest_priority(&identity.supported_actions) {
@@ -1121,6 +1190,38 @@ fn action_name(action: ElementAction) -> &'static str {
     }
 }
 
+/// Says that a combo box has no item `text`, and names the items it has: first
+/// those that contain the text, as a caller often passes part of an item.
+fn no_such_item(combo: Control, id: u64, name: &str, text: &str) -> String {
+    const SHOWN: usize = 8;
+    let items = combo.item_texts(500);
+    let wanted = text.to_lowercase();
+    let (mut shown, rest): (Vec<&String>, Vec<&String>) = items
+        .iter()
+        .partition(|item| item.to_lowercase().contains(&wanted));
+    let matching = !shown.is_empty();
+    let total = if matching { shown.len() } else { rest.len() };
+    if !matching {
+        shown = rest;
+    }
+    shown.truncate(SHOWN);
+    let mut message = format!("Combo box {id} ({name:?}) has no item {text:?}.");
+    if !shown.is_empty() {
+        let listed: Vec<String> = shown.iter().map(|item| format!("{item:?}")).collect();
+        message += &format!(
+            " {} {}{}. Pass one of them whole.",
+            if matching {
+                "Items with that text:"
+            } else {
+                "Its items include"
+            },
+            listed.join(", "),
+            if total > shown.len() { ", ..." } else { "" }
+        );
+    }
+    format!("{message} {NOT_SENT}")
+}
+
 /// [`set_value`] on a control read through window messages.
 fn set_value_native(
     identity: &ElementNode,
@@ -1138,9 +1239,7 @@ fn set_value_native(
             return Ok(WrittenValue::Confirmed(text.to_string()));
         }
         if control.is_fixed_list() {
-            return Err(format!(
-                "Combo box {id} ({name:?}) has no item {text:?}. {NOT_SENT}"
-            ));
+            return Err(no_such_item(control, id, name, text));
         }
     }
     let field = match control.kind {
@@ -1229,9 +1328,11 @@ pub fn set_value(
             return Ok(WrittenValue::Confirmed(text.to_string()));
         }
         if combo.is_fixed_list() {
-            return Err(format!(
-                "Combo box {} ({:?}) has no item {text:?}. {NOT_SENT}",
-                identity.element_id, identity.name
+            return Err(no_such_item(
+                combo,
+                identity.element_id,
+                &identity.name,
+                text,
             ));
         }
     }
@@ -1841,7 +1942,16 @@ fn live_node_at(x: i32, y: i32, root: isize, target: PointTarget) -> Result<Elem
     unsafe {
         let mut element = automation
             .ElementFromPoint(POINT { x, y })
-            .map_err(|error| format!("Nothing could be read at ({x},{y}): {error}. {NOT_SENT}"))?;
+            .map_err(|error| {
+                if error.code().0 as u32 == UIA_E_TIMEOUT {
+                    format!(
+                        "The application at ({x},{y}) did not answer UI Automation in time, as \
+                         one does while a dialog it shows waits. {NO_UIA_ROUTE} {NOT_SENT}"
+                    )
+                } else {
+                    format!("Nothing could be read at ({x},{y}): {error}. {NOT_SENT}")
+                }
+            })?;
         let walker = automation
             .ControlViewWalker()
             .map_err(|error| error.to_string())?;

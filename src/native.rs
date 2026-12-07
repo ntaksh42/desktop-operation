@@ -13,11 +13,11 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_CLICK, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CB_SHOWDROPDOWN,
-    CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
-    CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent,
-    GetWindowLongPtrW, IsWindow, LBN_SELCHANGE, LBS_NOTIFY, PostMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, WM_COMMAND,
+    BM_CLICK, CB_FINDSTRINGEXACT, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETLBTEXT,
+    CB_GETLBTEXTLEN, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWNLIST,
+    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE,
+    GetClassNameW, GetDlgCtrlID, GetParent, GetWindowLongPtrW, IsWindow, LBN_SELCHANGE, LBS_NOTIFY,
+    PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GCL_STYLE,
@@ -291,7 +291,33 @@ impl Control {
         }
         self.notify(CBN_SELENDOK)?;
         self.notify(CBN_SELCHANGE)?;
+        // A person's choice closes the list it was made in.
+        if self.is_dropped_down().unwrap_or(false) {
+            self.drop_down(false)
+                .map_err(|error| error.replace(NOT_SENT, MAYBE_SENT))?;
+        }
         Ok(Some(true))
+    }
+
+    /// The texts of a combo box's items, the first `limit` of them. Items
+    /// that do not answer are left out.
+    pub fn item_texts(self, limit: usize) -> Vec<String> {
+        let count = self.send(CB_GETCOUNT, 0, 0).unwrap_or(0).max(0) as usize;
+        (0..count.min(limit))
+            .filter_map(|index| {
+                let length = self.send(CB_GETLBTEXTLEN, index, 0).ok()?;
+                if length < 0 {
+                    return None;
+                }
+                let mut buffer = vec![0u16; length as usize + 1];
+                let copied = self
+                    .send(CB_GETLBTEXT, index, buffer.as_mut_ptr() as isize)
+                    .ok()?;
+                (copied >= 0).then(|| {
+                    String::from_utf16_lossy(&buffer[..(copied as usize).min(length as usize)])
+                })
+            })
+            .collect()
     }
 
     pub fn is_dropped_down(self) -> Result<bool, String> {
@@ -431,6 +457,51 @@ pub(crate) fn post_click(
         }
     }
     Ok(target)
+}
+
+/// Turns the wheel `notches` times at the screen point `(x, y)` inside `host`
+/// by posting the window under it the wheel messages a person's wheel brings,
+/// down or right when `forward`. The cursor does not move and nothing comes to
+/// the front. Returns before the application has handled them.
+pub(crate) fn post_wheel(
+    host: isize,
+    (x, y): (i32, i32),
+    horizontal: bool,
+    forward: bool,
+    notches: u32,
+) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{WHEEL_DELTA, WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
+    let host = HWND(host as *mut _);
+    if !unsafe { IsWindow(Some(host)).as_bool() } {
+        return Err(format!("The window is gone. {NOT_SENT}"));
+    }
+    if !crate::window::is_enabled(crate::window::root_window(host.0 as isize)) {
+        return Err(format!(
+            "The window is blocked by a dialog; answer the dialog first. {NOT_SENT}"
+        ));
+    }
+    let target = deepest_window_at(host, x, y);
+    // The wheel moves a view down with a negative delta, and right with a
+    // positive one.
+    let (message, step) = if horizontal {
+        (WM_MOUSEHWHEEL, if forward { 1 } else { -1 })
+    } else {
+        (WM_MOUSEWHEEL, if forward { -1 } else { 1 })
+    };
+    let delta = (step * WHEEL_DELTA as i32) as i16 as u16 as usize;
+    // Wheel messages carry the point in screen coordinates.
+    let at = LPARAM(((y as i16 as u16 as isize) << 16) | (x as i16 as u16 as isize));
+    for notch in 0..notches {
+        if let Err(error) = unsafe { PostMessageW(Some(target), message, WPARAM(delta << 16), at) }
+        {
+            let sent = if notch == 0 { NOT_SENT } else { MAYBE_SENT };
+            return Err(format!(
+                "The scrolling was cut short: {}. {sent}",
+                error.message()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The window that has the keyboard focus in the thread of `window`. That

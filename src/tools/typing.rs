@@ -126,7 +126,8 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
                 format!("The text was set ({value}), but Enter was not: {error}")
             })?;
             return Ok(format!(
-                "Typed into {} and posted Enter (background mode). {value}",
+                "Typed into {} and posted Enter (background mode). {value} What Enter did was not \
+                 read back: an application can ignore a posted Enter, so look before relying on it.",
                 describe_node(&node)
             ));
         }
@@ -176,7 +177,8 @@ fn posted_keys((x, y): (i32, i32), text: &str, enter: bool) -> Result<(), String
     let Some(focus) = focus else {
         crate::delivery::observed(false);
         return Err(format!(
-            "The click at ({x},{y}) was posted, but the keyboard focus did not move into the              control there, so no text was typed. {}",
+            "The click at ({x},{y}) was posted, but the keyboard focus did not move into the \
+             control there, so no text was typed. {}",
             crate::semantic::MAYBE_SENT
         ));
     };
@@ -195,6 +197,8 @@ fn posted_enter((x, y): (i32, i32)) -> Result<(), String> {
     crate::delivery::attempt();
     crate::native::post_typing(target, "", true)?;
     std::thread::sleep(input_sim::input_settle_delay());
+    // Only the text was read back, not what the key did.
+    crate::delivery::observed(false);
     Ok(())
 }
 
