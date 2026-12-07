@@ -29,6 +29,11 @@ impl Call {
     pub fn is_abandoned(&self) -> bool {
         self.abandoned.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn involves(&self, pid: u32) -> bool {
+        self.involved.lock().unwrap().contains(&pid)
+    }
 }
 
 thread_local! {

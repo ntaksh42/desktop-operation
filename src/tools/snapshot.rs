@@ -386,6 +386,7 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
         uia::ReadMode::Snapshot,
         Some(handle),
         None,
+        Duration::ZERO,
     ))
 }
 
@@ -405,7 +406,13 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
         summary: Some(BoolOrString::Bool(true)),
         ..Default::default()
     };
-    capture_inner(&params, uia::ReadMode::Snapshot, Some(handle), None)
+    capture_inner(
+        &params,
+        uia::ReadMode::Snapshot,
+        Some(handle),
+        None,
+        Duration::ZERO,
+    )
 }
 
 /// Like [`capture_window_with_ids`], for the window whose title fuzzily
@@ -433,7 +440,13 @@ pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<Snaps
         summary: Some(BoolOrString::Bool(true)),
         ..Default::default()
     };
-    capture_inner(&params, uia::ReadMode::Snapshot, handle, None)
+    capture_inner(
+        &params,
+        uia::ReadMode::Snapshot,
+        handle,
+        None,
+        Duration::ZERO,
+    )
 }
 
 /// Keeps a capture's element ids, as a Snapshot of its windows does.
@@ -483,8 +496,9 @@ enum WalkWindowResult {
 /// reported as an overrun instead of being cut off.
 const SINGLE_WINDOW_GRACE: Duration = Duration::from_secs(15);
 
-/// Least time a window gets to answer a message before it counts as hung.
-const MIN_RESPONSE_WAIT: Duration = Duration::from_millis(300);
+/// Maximum time a window gets to answer the responsiveness probe.
+const MAX_RESPONSE_WAIT: Duration = Duration::from_millis(500);
+const STALLED_RESPONSE_WAIT: Duration = Duration::from_millis(300);
 
 /// How long to keep re-enumerating while the foreground window is missing
 /// from the scan list, and how long to wait between attempts.
@@ -528,6 +542,7 @@ struct Walker {
     condition: IUIAutomationCondition,
     cache_request: IUIAutomationCacheRequest,
     mode: uia::ReadMode,
+    allow_native_fallback: bool,
     /// The whole-subtree condition and cache request browser DOM capture
     /// walks with, when `use_dom` asked for it.
     dom: Option<(IUIAutomationCondition, IUIAutomationCacheRequest)>,
@@ -553,6 +568,7 @@ impl Walker {
             condition,
             cache_request,
             mode,
+            allow_native_fallback: collect_text && mode == uia::ReadMode::Snapshot,
             dom,
         })
     }
@@ -571,13 +587,12 @@ impl Walker {
             _ => (&self.condition, &self.cache_request),
         };
         let result = walk_window_with_retry(
-            &self.automation,
+            self,
             (condition, cache_request),
             HWND(handle as *mut _),
             deadline,
             grace,
             max_retries,
-            self.mode,
         );
         (result, Instant::now() > deadline)
     }
@@ -609,7 +624,12 @@ fn walk_scan_targets(
         .min(ordered.len());
     let targets: Vec<(isize, bool)> = ordered
         .iter()
-        .map(|win| (win.handle, win.is_browser()))
+        .map(|win| {
+            // The watchdog's call context is on this thread, even when UIA
+            // walks the window on a scoped worker thread.
+            crate::deadline::involve(win.pid);
+            (win.handle, win.is_browser())
+        })
         .collect();
     if threads <= 1 {
         uia::ensure_com_initialized()?;
@@ -679,22 +699,23 @@ fn bounded_retry_delay(now: Instant, deadline: Instant, requested: Duration) -> 
 /// Runs `uia::walk_window` with up to `max_retries` retries and exponential
 /// backoff (0.5s, 1s, 2s — docs/SPEC.md "Snapshot 性能設計").
 fn walk_window_with_retry(
-    automation: &IUIAutomation,
+    walker: &Walker,
     tree: (&IUIAutomationCondition, &IUIAutomationCacheRequest),
     hwnd: HWND,
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
-    mode: uia::ReadMode,
 ) -> WalkWindowResult {
     let (condition, cache_request) = tree;
     let mut attempt = 0;
     let mut last_error = None;
-    crate::deadline::involve(window::process_id(hwnd.0 as isize));
     // A UI Automation request would wait for the call before it, which is
     // waiting for a dialog to be answered.
     if crate::semantic::has_unfinished_call(window::process_id(hwnd.0 as isize)) {
-        if !window::is_responding(hwnd.0 as isize, MIN_RESPONSE_WAIT) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return WalkWindowResult::DeadlineExceeded;
+        };
+        if !window::is_responding(hwnd.0 as isize, remaining.min(STALLED_RESPONSE_WAIT)) {
             return WalkWindowResult::Unresponsive;
         }
         // A window the dialog blocks has nothing to act on, so one without
@@ -714,23 +735,33 @@ fn walk_window_with_retry(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return last_error.map_or(WalkWindowResult::DeadlineExceeded, WalkWindowResult::Failed);
         };
-        if !window::is_responding(hwnd.0 as isize, remaining.max(MIN_RESPONSE_WAIT)) {
+        if !window::is_responding(hwnd.0 as isize, remaining.min(MAX_RESPONSE_WAIT)) {
             return WalkWindowResult::Unresponsive;
         }
-        let _ = uia::set_transaction_timeout(automation, remaining.max(grace));
-        let error = match uia::walk_window(automation, cache_request, condition, hwnd, mode) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return last_error.map_or(WalkWindowResult::DeadlineExceeded, WalkWindowResult::Failed);
+        };
+        let _ = uia::set_scan_timeouts(&walker.automation, remaining, grace);
+        let error = match uia::walk_window(
+            &walker.automation,
+            cache_request,
+            condition,
+            hwnd,
+            walker.mode,
+        ) {
             Ok(result) => return WalkWindowResult::Success(result),
             Err(error) => error,
         };
         if error.code().0 as u32 == UIA_E_TIMEOUT {
-            // Beyond the grace a longer timeout_ms would not help either.
-            return if grace.is_zero() {
-                WalkWindowResult::DeadlineExceeded
-            } else {
+            return if walker.allow_native_fallback
+                && (!grace.is_zero() || Instant::now() < deadline)
+            {
                 crate::win32_tree::walk_window(hwnd, false).map_or_else(
                     || WalkWindowResult::Failed("it does not answer UI Automation".to_string()),
                     WalkWindowResult::Win32,
                 )
+            } else {
+                WalkWindowResult::DeadlineExceeded
             };
         }
         let delay = bounded_retry_delay(
@@ -1471,7 +1502,12 @@ fn draw_annotations(
 /// assembles the response text. Returns a caller-facing error message (not
 /// yet wrapped with "Error capturing desktop state: ...").
 pub fn capture(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, uia::ReadMode::Snapshot, None, None)
+    let grace = if params.timeout_ms.is_none() && params.scope != Some(SnapshotScope::All) {
+        SINGLE_WINDOW_GRACE
+    } else {
+        Duration::ZERO
+    };
+    capture_inner(params, uia::ReadMode::Snapshot, None, None, grace)
 }
 
 /// Validate caller input separately from failures reading a live desktop.
@@ -1502,7 +1538,7 @@ pub fn validate_params(params: &SnapshotParams) -> Result<(), String> {
 /// rendered response — `WaitFor`, polling several times a second. Skips the
 /// table, tree and desktop-listing formatting, which that caller discards.
 pub fn capture_for_polling(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, uia::ReadMode::TextPoll, None, None)
+    capture_inner(params, uia::ReadMode::TextPoll, None, None, Duration::ZERO)
 }
 
 /// Element waits need names and actionability, but do not read values or focus.
@@ -1510,7 +1546,13 @@ pub(crate) fn capture_for_element_polling(
     params: &SnapshotParams,
     watch_roots: &mut Vec<isize>,
 ) -> Result<SnapshotResult, String> {
-    capture_inner(params, uia::ReadMode::ElementPoll, None, Some(watch_roots))
+    capture_inner(
+        params,
+        uia::ReadMode::ElementPoll,
+        None,
+        Some(watch_roots),
+        Duration::ZERO,
+    )
 }
 
 /// A polling capture of the application owning the top-level window `handle`,
@@ -1522,7 +1564,13 @@ pub(crate) fn capture_window_for_polling(handle: isize) -> Result<SnapshotResult
         use_dom: Some(BoolOrString::Bool(use_dom)),
         ..Default::default()
     };
-    capture_inner(&params, uia::ReadMode::TextPoll, Some(handle), None)
+    capture_inner(
+        &params,
+        uia::ReadMode::TextPoll,
+        Some(handle),
+        None,
+        Duration::ZERO,
+    )
 }
 
 fn capture_inner(
@@ -1530,6 +1578,7 @@ fn capture_inner(
     mode: uia::ReadMode,
     handle: Option<isize>,
     watch_roots: Option<&mut Vec<isize>>,
+    grace: Duration,
 ) -> Result<SnapshotResult, String> {
     let needs_text = mode == uia::ReadMode::Snapshot;
     let generation = state::next_generation();
@@ -1649,11 +1698,6 @@ fn capture_inner(
             0
         } else {
             3
-        };
-        let grace = if scan_options.scope == SnapshotScope::All {
-            Duration::ZERO
-        } else {
-            SINGLE_WINDOW_GRACE
         };
         let walks = walk_scan_targets(
             &ordered,
@@ -2718,6 +2762,28 @@ window \"Calc\"
         let options = ScanOptions::resolve(None, None, None).unwrap();
         assert_eq!(options.scope, SnapshotScope::Foreground);
         assert_eq!(options.timeout, Duration::from_millis(2_000));
+    }
+
+    #[tokio::test]
+    async fn scan_targets_are_registered_on_the_watchdog_thread() {
+        let result = crate::deadline::run(Duration::from_secs(5), || {
+            let first = snapshot_window(1, "First");
+            let second = snapshot_window(2, "Second");
+            let _ = walk_scan_targets(
+                &[&first, &second],
+                false,
+                false,
+                Instant::now(),
+                Duration::ZERO,
+                0,
+                uia::ReadMode::Snapshot,
+            );
+            let call = crate::deadline::current().unwrap();
+            assert!(call.involves(first.pid));
+            assert!(call.involves(second.pid));
+        })
+        .await;
+        assert!(matches!(result, crate::deadline::Outcome::Done(())));
     }
 
     #[test]

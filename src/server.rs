@@ -560,7 +560,9 @@ impl DesktopOperationServer {
         }
         let budget = Duration::from_millis(snapshot::scan_budget_ms(&params));
         let limit = BASE_LIMIT.max(budget + DIALOG_GRACE);
-        let early = Some(budget + DIALOG_GRACE);
+        // Allow time to detect a dialog before the hard limit, even when
+        // the scan budget plus grace already reaches that limit.
+        let early = Some((budget + DIALOG_GRACE).min(limit - DIALOG_GRACE));
         let result =
             match deadline::run_watched(limit, early, move || snapshot::snapshot(&params)).await {
                 Outcome::Done(result) => result,

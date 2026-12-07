@@ -152,6 +152,23 @@ pub fn set_transaction_timeout(automation: &IUIAutomation, timeout: Duration) ->
     }
 }
 
+/// A short scan also has to bound connection setup with a new provider.
+pub(crate) fn set_scan_timeouts(
+    automation: &IUIAutomation,
+    remaining: Duration,
+    grace: Duration,
+) -> WinResult<()> {
+    let connection_ms = remaining
+        .as_millis()
+        .clamp(1, CONNECTION_TIMEOUT_MS as u128) as u32;
+    let transaction_ms = remaining.max(grace).as_millis().clamp(1, u32::MAX as u128) as u32;
+    unsafe {
+        let automation = automation.cast::<IUIAutomation2>()?;
+        automation.SetConnectionTimeout(connection_ms)?;
+        automation.SetTransactionTimeout(transaction_ms)
+    }
+}
+
 /// Control-type ids considered "interactive" (docs/SPEC.md §6 item 4):
 /// Button/CheckBox/ComboBox/Edit/Hyperlink/ListItem/MenuItem/RadioButton/
 /// TabItem/TreeItem/SplitButton, and Slider, whose value is set by `Type`.
