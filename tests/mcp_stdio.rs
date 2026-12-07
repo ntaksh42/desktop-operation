@@ -98,6 +98,18 @@ fn an_app_call_that_did_nothing_is_an_error() {
     assert_tool_error(&resize, "not found");
 }
 
+#[test]
+fn context_menu_and_caret_targets_reach_the_mcp_handlers() {
+    let mut server = McpServer::spawn("");
+    server.initialize();
+
+    let context_menu = server.call_tool(2, "InvokeElement", json!({"action": "context_menu"}));
+    assert_tool_error(&context_menu, "Provide element_id");
+
+    let caret = server.call_tool(3, "CaretInfo", json!({"window": "Editor", "element_id": 1}));
+    assert_tool_error(&caret, "Provide either window or element_id");
+}
+
 /// An action tool says whether what it sent reached the application, in its
 /// text and as data, so that the caller knows whether repeating it is safe.
 #[test]
