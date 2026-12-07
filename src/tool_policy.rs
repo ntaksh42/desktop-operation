@@ -11,6 +11,10 @@ static AUDIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static INPUT_LOCK: Mutex<()> = Mutex::new(());
 /// The call holding the input lock, when it runs under `deadline::run`.
 static INPUT_HOLDER: Mutex<Option<Arc<Call>>> = Mutex::new(None);
+/// Taken by the tests that hold the input lock, so that one leaving a call
+/// stuck with it does not let the others' calls past it.
+#[cfg(test)]
+pub(crate) static SERIAL_TESTS: Mutex<()> = Mutex::new(());
 /// Processes whose reaction to an action is still being read, with the call
 /// reading it.
 static OBSERVED: Mutex<Vec<(u32, Option<Arc<Call>>)>> = Mutex::new(Vec::new());
@@ -179,6 +183,11 @@ mod tests {
     #[test]
     fn input_operations_do_not_overlap() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = SERIAL_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        // A call another test left stuck may still be letting go of the lock.
+        while matches!(INPUT_LOCK.try_lock(), Err(TryLockError::WouldBlock)) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let active = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..4 {

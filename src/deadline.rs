@@ -337,7 +337,11 @@ mod tests {
     use crate::tool_policy::{Observation, wait_for_observers, with_input_lock};
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn a_call_past_its_limit_holds_up_no_other() {
+        let _serial = crate::tool_policy::SERIAL_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (release, stuck) = std::sync::mpsc::channel::<()>();
         let outcome = run(Duration::from_millis(200), move || {
             with_input_lock(|| {
