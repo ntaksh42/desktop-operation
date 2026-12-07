@@ -82,9 +82,9 @@ fn find_by_name(
             find,
             role,
         );
-        refuse_disabled(&disabled).and_then(|()| choose(&fit, capture.complete))
+        refuse_disabled(&disabled).and_then(|()| choose(&fit, capture.actionable_complete))
     } else {
-        choose(&fit, capture.complete)
+        choose(&fit, capture.actionable_complete)
     };
     // Kept either way, so that the listed ids, or the one chosen, work.
     snapshot::retain(capture);
@@ -540,6 +540,20 @@ impl Acted {
                 poll_until(OPEN_PATIENCE, || !self.opened().is_empty());
             }
         }
+        // A dialog goes once its button is pressed, which answers the press.
+        let unconfirmed = self
+            .steps
+            .last()
+            .is_some_and(|step| step.sent == Delivery::Yes && !step.confirmed);
+        if unconfirmed && window::exists(owner) && crate::win32_tree::is_dialog(hwnd_of(owner)) {
+            poll_until(DIALOG_CLOSE_PATIENCE, || !window::exists(owner));
+        }
+        if unconfirmed
+            && !window::exists(owner)
+            && let Some(last) = self.steps.last_mut()
+        {
+            last.confirmed = true;
+        }
         // Many applications open a window after the action returned.
         let opened = self.opened();
         let unnamed: Vec<String> = opened
@@ -734,6 +748,13 @@ const DEFAULT_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEXT_CHANGE_INTERVAL: Duration = Duration::from_millis(60);
 /// How long a window gets to go after its close button was pressed.
 const CLOSE_PATIENCE: Duration = Duration::from_millis(1500);
+/// How long a dialog gets to go after one of its buttons was pressed.
+const DIALOG_CLOSE_PATIENCE: Duration = Duration::from_millis(300);
+
+fn hwnd_of(handle: isize) -> windows::Win32::Foundation::HWND {
+    windows::Win32::Foundation::HWND(handle as *mut _)
+}
+
 /// How long a menu that closed gets for the window its item opens.
 const OPEN_PATIENCE: Duration = Duration::from_millis(1000);
 /// Most changed lines to report; a window that redrew wholesale needs a

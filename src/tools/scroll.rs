@@ -12,6 +12,7 @@ use crate::params::ListOrString;
 use crate::semantic::{self, PointTarget};
 use crate::tools::support::{
     bring_forward, brought_note, describe_node, resolve_node_required, resolve_point_optional,
+    resolve_point_required,
 };
 
 const NOTCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -187,14 +188,43 @@ fn scroll_in_background(
                 .to_string(),
         );
     }
-    let node = resolve_node_required(params.loc, params.label, PointTarget::Any)?;
     let forward = matches!(direction, ScrollDirection::Down | ScrollDirection::Right);
-    let scrolled = semantic::scroll(
-        &node,
-        scroll_type == ScrollType::Horizontal,
-        forward,
-        wheel_times * STEPS_PER_NOTCH,
-    )?;
+    let horizontal = scroll_type == ScrollType::Horizontal;
+    let read = resolve_node_required(params.loc.clone(), params.label, PointTarget::Any);
+    let scrolled = read.and_then(|node| {
+        semantic::scroll(&node, horizontal, forward, wheel_times * STEPS_PER_NOTCH)
+            .map(|scrolled| (node, scrolled))
+    });
+    let (node, scrolled) = match scrolled {
+        Ok(done) => done,
+        // Only where UI Automation had no way to scroll, and at a point.
+        Err(error) if params.loc.is_none() || !semantic::has_no_uia_route(&error) => {
+            return Err(error);
+        }
+        Err(_) => {
+            let point = resolve_point_required(params.loc, params.label)?;
+            let host = crate::native::host_at(point.0, point.1).ok_or_else(|| {
+                format!(
+                    "No window is at ({},{}). {}",
+                    point.0,
+                    point.1,
+                    semantic::NOT_SENT
+                )
+            })?;
+            crate::badge::set_target(host);
+            crate::delivery::attempt_instead();
+            crate::native::post_wheel(host, point, horizontal, forward, wheel_times)?;
+            crate::delivery::observed(false);
+            let (scroll_type, direction) = (scroll_type.label(), direction.label());
+            return Ok(format!(
+                "Turned the wheel {scroll_type} {direction} {wheel_times} times at ({},{}) by \
+                 posting messages, without the mouse (background mode): UI Automation has no \
+                 way to scroll there. Whether the view moved was not read back; look before \
+                 repeating it.",
+                point.0, point.1
+            ));
+        }
+    };
     crate::delivery::observed(scrolled.moved);
     let position = scrolled
         .percent

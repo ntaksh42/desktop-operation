@@ -15,9 +15,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, EnumChildWindows, GWL_STYLE, GetClassNameW, GetParent, GetWindowLongPtrW,
-    GetWindowRect, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
-    WM_GETTEXTLENGTH,
+    BM_GETCHECK, EnumChildWindows, GW_OWNER, GWL_STYLE, GetClassNameW, GetParent, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 use windows::core::BOOL;
 
@@ -354,26 +354,44 @@ fn has_visible_child(window: HWND) -> bool {
     found
 }
 
-/// Whether one of `pids` shows a standard dialog box (`#32770`).
+/// Whether `window` is a dialog an application waits on: a standard dialog
+/// box (`#32770`), or a window of its own class that its application shows
+/// modally, disabling the window it belongs to, as WinForms and MFC do.
+/// Only window classes and states are read, which sends no message to the
+/// application.
+pub(crate) fn is_dialog(window: HWND) -> bool {
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
+        return false;
+    }
+    if class_name(window) == "#32770" {
+        return true;
+    }
+    let Ok(owner) = (unsafe { GetWindow(window, GW_OWNER) }) else {
+        return false;
+    };
+    let pid = |window: HWND| crate::window::process_id(window.0 as isize);
+    !owner.0.is_null()
+        && pid(owner) == pid(window)
+        && unsafe { IsWindowEnabled(window) }.as_bool()
+        && !unsafe { IsWindowEnabled(owner) }.as_bool()
+}
+
+/// Whether one of `pids` shows a dialog (see [`is_dialog`]).
 pub(crate) fn has_dialog(pids: &[u32], except: &[isize]) -> bool {
     open_dialogs().into_iter().any(|handle| {
         !except.contains(&handle) && pids.contains(&crate::window::process_id(handle))
     })
 }
 
-/// The visible standard dialog boxes (`#32770`) on the desktop. Only window
-/// classes are read, which sends no message to their applications.
+/// The dialogs on the desktop (see [`is_dialog`]).
 pub(crate) fn open_dialogs() -> Vec<isize> {
     crate::window::all_top_level()
         .into_iter()
-        .filter(|&handle| {
-            let window = HWND(handle as *mut core::ffi::c_void);
-            unsafe { IsWindowVisible(window) }.as_bool() && class_name(window) == "#32770"
-        })
+        .filter(|&handle| is_dialog(HWND(handle as *mut core::ffi::c_void)))
         .collect()
 }
 
-/// A standard dialog box on screen, read with window messages.
+/// A dialog on screen, read with window messages.
 pub(crate) struct Dialog {
     pub handle: isize,
     pub pid: u32,
@@ -383,8 +401,8 @@ pub(crate) struct Dialog {
     pub buttons: Vec<String>,
 }
 
-/// The visible standard dialog boxes (`#32770`) on the desktop, such as the
-/// message boxes that applications wait on. Reading their text sends each
+/// The dialogs on the desktop (see [`is_dialog`]), such as the message boxes
+/// that applications wait on. Reading their text sends each
 /// control a message that a busy application answers only after a timeout,
 /// so past `budget` the rest are listed without their text.
 pub(crate) fn dialogs(budget: std::time::Duration) -> Vec<Dialog> {
@@ -392,8 +410,7 @@ pub(crate) fn dialogs(budget: std::time::Duration) -> Vec<Dialog> {
     crate::window::all_top_level()
         .into_iter()
         .map(|handle| HWND(handle as *mut core::ffi::c_void))
-        .filter(|&window| unsafe { IsWindowVisible(window) }.as_bool())
-        .filter(|&window| class_name(window) == "#32770")
+        .filter(|&window| is_dialog(window))
         .map(|window| {
             let mut children: Vec<HWND> = Vec::new();
             unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {

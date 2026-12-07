@@ -73,6 +73,7 @@ pub fn with_headed<T>(headed: bool, operation: impl FnOnce() -> T) -> T {
     if headed {
         // A launch still holding its window back must not undo this call.
         crate::foreground::stop_guards();
+        crate::deadline::note_headed();
     }
     operation()
 }

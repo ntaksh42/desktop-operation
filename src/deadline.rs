@@ -22,6 +22,8 @@ pub struct Call {
     abandoned: AtomicBool,
     /// Processes the call reads or acts on.
     involved: Mutex<Vec<u32>>,
+    /// Whether the caller let the call bring windows to the front.
+    headed: AtomicBool,
 }
 
 impl Call {
@@ -43,6 +45,14 @@ thread_local! {
 /// The call this thread is running, when it runs one under [`run`].
 pub fn current() -> Option<Arc<Call>> {
     CURRENT.with(|current| current.borrow().clone())
+}
+
+/// Notes that the caller let the call this thread runs bring windows to the
+/// front, which a picture of a stalled call may then do too.
+pub fn note_headed() {
+    if let Some(call) = current() {
+        call.headed.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Notes that the call this thread runs reads or acts on process `pid`, so
@@ -143,6 +153,7 @@ pub async fn run_watched<R: Send + 'static>(
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         abandoned: AtomicBool::new(false),
         involved: Mutex::new(Vec::new()),
+        headed: AtomicBool::new(false),
     });
     // A dialog already open is not one this call brought up: the call may be
     // there to answer it, and reading its owner windows can take a while.
@@ -206,7 +217,8 @@ pub async fn run_watched<R: Send + 'static>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let read = tokio::task::spawn_blocking(move || Stall::read(waited, id, &involved));
+    let headed = call.headed.load(Ordering::Relaxed);
+    let read = tokio::task::spawn_blocking(move || Stall::read(waited, id, &involved, headed));
     let stall = match tokio::time::timeout(READ_LIMIT, read).await {
         Ok(Ok(stall)) => stall,
         _ => Stall::without_dialogs(waited),
@@ -241,7 +253,10 @@ impl Stall {
         }
     }
 
-    fn read(waited: Waited, call: u64, involved: &[u32]) -> Self {
+    /// Reads the dialogs the call may wait on. Only a `headed` call's window
+    /// is brought to the front for a picture; otherwise the caller is told
+    /// how to look at it.
+    fn read(waited: Waited, call: u64, involved: &[u32], headed: bool) -> Self {
         let dialogs = crate::win32_tree::dialogs(Duration::from_secs(1));
         stall(call, dialogs.iter().map(|dialog| dialog.pid));
         if dialogs.is_empty() {
@@ -251,13 +266,10 @@ impl Stall {
             else {
                 return Self::without_dialogs(waited);
             };
+            let (look, png) = picture(window.handle, &window.title, headed);
             return Self {
-                text: format!(
-                    "{} No dialog was found. \"{}\" was brought to the front; the picture shows it.",
-                    lead(waited),
-                    window.title
-                ),
-                png: picture_in_front(window.handle),
+                text: format!("{} No dialog was found. {look}", lead(waited)),
+                png,
             };
         }
         let mut text = lead(waited);
@@ -287,16 +299,27 @@ impl Stall {
             .iter()
             .find(|dialog| involved.contains(&dialog.pid))
             .unwrap_or(&dialogs[0]);
-        text.push_str(&format!(
-            "
-\"{}\" was brought to the front; the picture shows it.",
-            dialog.title
-        ));
-        Self {
-            text,
-            png: picture_in_front(dialog.handle),
-        }
+        let (look, png) = picture(dialog.handle, &dialog.title, headed);
+        text.push('\n');
+        text.push_str(&look);
+        Self { text, png }
     }
+}
+
+/// What to say about the window `handle` titled `title`, and a picture of it
+/// when the call may bring it to the front.
+fn picture(handle: isize, title: &str, headed: bool) -> (String, Option<Vec<u8>>) {
+    if headed {
+        let png = picture_in_front(handle);
+        return (
+            format!("\"{title}\" was brought to the front; the picture shows it."),
+            png,
+        );
+    }
+    (
+        format!("Screenshot with window=\"{title}\" shows it without bringing it to the front."),
+        None,
+    )
 }
 
 /// Brings `handle` to the front and copies it from the screen, which needs
@@ -459,6 +482,17 @@ mod tests {
         assert_eq!(result, "answered");
     }
 
+    #[test]
+    fn a_call_not_headed_names_the_window_instead_of_bringing_it_forward() {
+        let (text, png) = picture(0, "Replace", false);
+        assert!(png.is_none());
+        assert!(
+            text.contains("Screenshot with window=\"Replace\""),
+            "{text}"
+        );
+        assert!(!text.contains("brought to the front"), "{text}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_within_its_limit_answers_with_its_result() {
         assert!(matches!(
@@ -474,6 +508,7 @@ mod tests {
             id: u64::MAX,
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
+            headed: AtomicBool::new(false),
         };
         end(&call);
         stall(call.id, [u32::MAX - 1]);
@@ -483,6 +518,7 @@ mod tests {
             id: u64::MAX - 1,
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
+            headed: AtomicBool::new(false),
         };
         stall(call.id, [u32::MAX - 2]);
         assert!(is_stalled(u32::MAX - 2));
