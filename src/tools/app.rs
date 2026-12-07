@@ -124,6 +124,9 @@ pub fn app(params: AppParams) -> Result<String, String> {
 /// How long a just-launched window gets to put up its controls. A packaged
 /// app's frame appears well before its content does, and a Snapshot taken in
 /// between reports no elements at all.
+/// How long `launch` waits for the application's window. Large applications
+/// take well over ten seconds to show one.
+pub const LAUNCH_WAIT: Duration = Duration::from_secs(30);
 const CONTENT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTENT_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -184,7 +187,7 @@ fn launch(name: Option<&str>) -> Outcome {
     if let (Some(guard), Some(pid)) = (&guard, pid) {
         guard.set_pid(pid);
     }
-    let window = window::wait_for_window(pid, &matched_name, Duration::from_secs(10), &existing);
+    let window = window::wait_for_window(pid, &matched_name, LAUNCH_WAIT, &existing);
     crate::delivery::observed(window.is_some());
     match window {
         Some(handle) => {

@@ -113,8 +113,10 @@ pub struct Performed {
     pub already: bool,
     /// Titles of windows the application opened.
     pub opened: Vec<String>,
-    /// The application is waiting for an answer to a dialog.
+    /// The window acted on stopped taking input afterwards.
     pub blocked: bool,
+    /// The title of the dialog it waits on, when one was found.
+    pub dialog: Option<String>,
 }
 
 impl Performed {
@@ -143,7 +145,13 @@ impl Performed {
             text += " ";
             text += &describe_opened(&self.opened);
         } else if self.blocked {
-            text += " A dialog is now waiting for an answer.";
+            text += &match &self.dialog {
+                Some(title) => format!(
+                    " A dialog is now waiting for an answer: {title:?}. Snapshot it with window=<title> for its controls."
+                ),
+                None => " The window stopped taking input, but no dialog of it was found; the application may be busy."
+                    .to_string(),
+            };
         }
         text
     }
@@ -167,9 +175,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// How long a pattern call may run without returning or opening a window.
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const CALL_POLL: Duration = Duration::from_millis(30);
+/// How long a window that stopped taking input gets to show its dialog.
+const DIALOG_SETTLE: Duration = Duration::from_millis(1500);
 /// How long a posted click gets to open a window. The click itself gives no
-/// sign of being done.
-const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(50);
+/// sign of being done, and an application can take over 50 ms to open a
+/// dialog for it.
+const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(300);
 /// How long a row selected before a double-click is left to be taken in.
 const SELECTION_SETTLE: Duration = Duration::from_millis(300);
 
@@ -252,6 +263,7 @@ fn ready_element(
 struct Sent {
     opened: Vec<String>,
     blocked: bool,
+    dialog: Option<String>,
 }
 
 impl Sent {
@@ -268,6 +280,7 @@ impl Sent {
             already: false,
             opened: self.opened,
             blocked: self.blocked,
+            dialog: self.dialog,
         }
     }
 }
@@ -304,7 +317,31 @@ impl OpenedWindows {
             opened: self.titles(),
             // A window that closed is not blocked.
             blocked: window::exists(self.root) && !window::is_enabled(self.root),
+            dialog: None,
         }
+    }
+
+    /// [`Self::look`], giving a window that stopped taking input time to show
+    /// the dialog it waits on. Applications disable the window before the
+    /// dialog is shown, and some disable it while they work, with no dialog.
+    fn settled(&self) -> Sent {
+        let mut sent = self.look();
+        if sent.blocked && sent.opened.is_empty() {
+            poll_until(DIALOG_SETTLE, || {
+                sent = self.look();
+                !sent.blocked || !sent.opened.is_empty()
+            });
+        }
+        if sent.blocked && sent.opened.is_empty() {
+            sent.dialog = window::owned_dialog_of(self.root).map(|window| window.title);
+        }
+        sent
+    }
+
+    /// Whether the window acted on is gone, as a dialog is once its button
+    /// is pressed.
+    fn closed(&self) -> bool {
+        !window::exists(self.root)
     }
 
     pub(crate) fn titles(&self) -> Vec<String> {
@@ -380,7 +417,7 @@ fn send_watched(
     loop {
         match receiver.recv_timeout(CALL_POLL) {
             Ok(Ok(())) => {
-                return Ok(watch.look());
+                return Ok(watch.settled());
             }
             // A call that failed can still have reached the application.
             Ok(Err(error)) => {
@@ -390,9 +427,8 @@ fn send_watched(
                 return Err(format!("The action ended without a result. {MAYBE_SENT}"));
             }
             Err(RecvTimeoutError::Timeout) => {
-                let sent = watch.look();
-                if sent.moved_on() {
-                    return Ok(sent);
+                if watch.look().moved_on() {
+                    return Ok(watch.settled());
                 }
                 if Instant::now() >= deadline {
                     return Err(format!(
@@ -563,8 +599,12 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
     let mut sent = Sent::default();
     poll_until(POSTED_CLICK_SETTLE, || {
         sent = watch.look();
-        sent.moved_on()
+        sent.moved_on() || watch.closed()
     });
+    // A window disabled for a dialog shows the dialog a moment later.
+    if sent.moved_on() {
+        sent = watch.settled();
+    }
     Ok(sent.done("double_click", None))
 }
 
@@ -625,8 +665,12 @@ fn click_and_watch(button: Control, owner: isize) -> Result<Sent, String> {
     let mut sent = Sent::default();
     poll_until(POSTED_CLICK_SETTLE, || {
         sent = watch.look();
-        sent.moved_on()
+        sent.moved_on() || watch.closed()
     });
+    // A window disabled for a dialog shows the dialog a moment later.
+    if sent.moved_on() {
+        sent = watch.settled();
+    }
     Ok(sent)
 }
 
@@ -1935,6 +1979,7 @@ mod tests {
         let opened = Sent {
             opened: vec!["Save As".to_string()],
             blocked: true,
+            dialog: None,
         };
         assert!(
             opened
@@ -1946,6 +1991,28 @@ mod tests {
             already("toggle", "checked").describe(),
             " It was already checked; nothing was sent."
         );
+    }
+
+    #[test]
+    fn a_blocked_window_names_its_dialog_or_says_none_was_found() {
+        let waiting = Sent {
+            blocked: true,
+            dialog: Some("Confirm".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            waiting
+                .done("invoke", None)
+                .describe()
+                .contains("waiting for an answer: \"Confirm\"")
+        );
+        let busy = Sent {
+            blocked: true,
+            ..Default::default()
+        };
+        let text = busy.done("invoke", None).describe();
+        assert!(text.contains("no dialog of it was found"), "{text}");
+        assert!(!text.contains("waiting for an answer"), "{text}");
     }
 
     fn recorded(owner: isize, kind: &str, bounds: (i32, i32, i32, i32)) -> ElementNode {

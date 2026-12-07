@@ -135,6 +135,20 @@ pub(crate) fn check_state(window: HWND) -> Option<usize> {
     send(window, BM_GETCHECK, 0, 0)
 }
 
+/// The label on the field's row, ending left of it, nearest first: the way a
+/// form puts a field's name.
+fn label_beside<'a>(field: RECT, labels: impl Iterator<Item = (RECT, &'a str)>) -> Option<&'a str> {
+    // A label may reach a little into the field's box.
+    const OVERLAP: i32 = 4;
+    labels
+        .filter(|(rect, _)| {
+            let middle = (rect.top + rect.bottom) / 2;
+            middle >= field.top && middle <= field.bottom && rect.right <= field.left + OVERLAP
+        })
+        .min_by_key(|(rect, _)| field.left - rect.right)
+        .map(|(_, text)| text)
+}
+
 pub(crate) fn rect_of(window: HWND) -> RECT {
     let mut rect = RECT::default();
     let _ = unsafe { GetWindowRect(window, &mut rect) };
@@ -177,6 +191,18 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
     // The label last seen under each parent, which names the field after it
     // the way UI Automation's own proxy does.
     let mut pending_label: HashMap<isize, String> = HashMap::new();
+    // Every visible label with where it is, for a field to take the one
+    // beside it rather than the one before it in z-order.
+    let labels: Vec<(isize, RECT, String)> = children
+        .iter()
+        .filter(|&&child| unsafe { IsWindowVisible(child) }.as_bool())
+        .filter(|&&child| role_of(&class_name(child), style(child)) == Some(Role::Label))
+        .filter_map(|&child| {
+            let text = strip_mnemonic(&window_text(child)?);
+            let parent = unsafe { GetParent(child) }.unwrap_or_default();
+            (!text.trim().is_empty()).then(|| (parent.0 as isize, rect_of(child), text))
+        })
+        .collect();
     let mut has_control = false;
     let mut unlisted = false;
     for child in children {
@@ -236,9 +262,15 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
                 if !(role == Role::Edit && style & ES_PASSWORD != 0) {
                     value = shorten(&text);
                 }
-                let label = pending_label
-                    .remove(&(parent.0 as isize))
-                    .unwrap_or_default();
+                let pending = pending_label.remove(&(parent.0 as isize));
+                let beside = label_beside(
+                    rect_of(child),
+                    labels
+                        .iter()
+                        .filter(|(owner, _, _)| *owner == parent.0 as isize)
+                        .map(|(_, rect, text)| (*rect, text.as_str())),
+                );
+                let label = beside.map(str::to_string).or(pending).unwrap_or_default();
                 let control_type = if role == Role::Edit {
                     UIA_EditControlTypeId.0
                 } else {
@@ -412,6 +444,24 @@ pub(crate) fn dialogs(budget: std::time::Duration) -> Vec<Dialog> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_takes_the_label_on_its_row_over_the_one_before_it() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let field = rect(240, 100, 320, 120);
+        let labels = [
+            (rect(10, 95, 230, 125), "Cycle"),
+            (rect(150, 130, 230, 145), "Help"),
+            (rect(330, 100, 400, 120), "ms"),
+        ];
+        assert_eq!(label_beside(field, labels.into_iter()), Some("Cycle"));
+        assert_eq!(label_beside(field, labels[1..].iter().copied()), None);
+    }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop session; run with --ignored"]

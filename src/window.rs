@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, MoveWindow, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_NULL,
-    WS_CAPTION, WindowFromPoint,
+    WS_CAPTION, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -476,6 +476,34 @@ pub fn is_owned(handle: isize) -> bool {
     unsafe { GetWindow(HWND(handle as *mut _), GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
 }
 
+/// Whether `owner` owns `handle`, directly or through the windows between.
+fn owned_by(handle: isize, owner: isize) -> bool {
+    let mut current = HWND(handle as *mut _);
+    // Ownership chains are short; the bound only guards against a cycle.
+    for _ in 0..16 {
+        match unsafe { GetWindow(current, GW_OWNER) } {
+            Ok(next) if !next.0.is_null() => {
+                if next.0 as isize == owner {
+                    return true;
+                }
+                current = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The dialog a disabled `root` waits on: a titled window of its process that
+/// `root` owns and that still takes input.
+pub fn owned_dialog_of(root: isize) -> Option<WindowInfo> {
+    titled_windows_of(process_id(root))
+        .into_iter()
+        .find(|window| {
+            window.handle != root && is_enabled(window.handle) && owned_by(window.handle, root)
+        })
+}
+
 pub fn is_minimized(handle: isize) -> bool {
     unsafe { IsIconic(HWND(handle as *mut _)).as_bool() }
 }
@@ -647,6 +675,14 @@ fn is_popup(window: isize) -> bool {
     owned || window_class_name(hwnd) == "#32768"
 }
 
+/// Whether `window` is a captionless popup, as a menu or drop-down is. Unlike
+/// [`is_popup`] it takes a popup no window owns, which some toolkits make.
+pub(crate) fn is_captionless_popup(window: isize) -> bool {
+    let hwnd = HWND(window as *mut _);
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 != WS_CAPTION.0 && (style & WS_POPUP.0 != 0 || is_popup(window))
+}
+
 /// The top-level window a click at `(x, y)` would reach, if any.
 pub fn root_window_at(x: i32, y: i32) -> Option<isize> {
     let hit = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -726,10 +762,18 @@ pub fn wait_for_window(
                 .or(candidates.first())
                 .map(|w| w.handle)
         };
+        // A Start Menu name often adds a version or edition to the title the
+        // application shows ("KV STUDIO Ver.13" opens "KV STUDIO"), and the
+        // launcher's pid is not the application's. A window that was not
+        // there before may carry the shorter name.
+        let names_it = |window: &&WindowInfo| {
+            let title = window.title.trim().to_lowercase();
+            title.chars().count() >= 3 && name_lower.starts_with(&title)
+        };
         let new: Vec<&WindowInfo> = windows
             .iter()
             .filter(|w| !existing.contains(&w.handle))
-            .filter(matches)
+            .filter(|w| matches(w) || names_it(w))
             .collect();
         if let Some(handle) = best(new) {
             return Some(handle);
