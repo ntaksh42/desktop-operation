@@ -3,6 +3,10 @@ use std::time::{Duration, Instant};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_OWNER, GWL_STYLE, GetWindow, GetWindowLongW, WS_POPUP,
+};
 
 use crate::delivery::Disposition;
 use crate::params::{BoolOrString, ListOrString, opt_bool};
@@ -25,7 +29,8 @@ pub struct InvokeElementParams {
     /// What to do with the elements. Defaults to `auto`: the first of press,
     /// select, toggle and expand/collapse they offer. `check`, `uncheck`,
     /// `expand` and `collapse` leave an element alone that is already so, which
-    /// makes them safe to repeat.
+    /// makes them safe to repeat. `context_menu` opens the element's context
+    /// menu without moving the pointer or bringing the window forward.
     pub action: Option<ElementAction>,
     /// Click the last validated center when no semantic UIA action exists.
     /// Needs headed=true.
@@ -314,11 +319,54 @@ pub struct Acted {
     waits: Vec<Wait>,
     wait_timeout: Duration,
     text_poll_budget: Option<Duration>,
-    /// Whether the last element acted on was a window's close button.
-    closes: bool,
+    closure: Option<ClosureWatch>,
     /// Controls the action brought up, with ids kept for acting on them.
     controls: Vec<ElementNode>,
     _observation: Observation,
+}
+
+/// Which kind of visible window the last delivered action may close.
+#[derive(Clone, Copy)]
+enum ClosureWatch {
+    CloseButton,
+    Dialog,
+    Menu,
+}
+
+impl ClosureWatch {
+    fn before(owner: isize, element: &ElementNode) -> Option<Self> {
+        if !window::is_shown(owner) {
+            return None;
+        }
+        let hwnd = HWND(owner as *mut _);
+        let class = crate::win32_tree::class_name(hwnd);
+        if class == "#32768" {
+            return Some(Self::Menu);
+        }
+        if element.control_type == "button" && element.automation_id.eq_ignore_ascii_case("close") {
+            return Some(Self::CloseButton);
+        }
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) }
+            .ok()
+            .filter(|owner| !owner.0.is_null())?;
+        let popup_menu_item = element.control_type == "menuitem"
+            && unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 } & WS_POPUP.0 != 0;
+        Self::owned(
+            &class,
+            window::is_enabled(owner.0 as isize),
+            popup_menu_item,
+        )
+    }
+
+    fn owned(class: &str, owner_enabled: bool, popup_menu_item: bool) -> Option<Self> {
+        if class == "#32770" || !owner_enabled {
+            Some(Self::Dialog)
+        } else if popup_menu_item {
+            Some(Self::Menu)
+        } else {
+            None
+        }
+    }
 }
 
 /// Carries the actions out. The caller holds the input lock for this, and need
@@ -392,7 +440,8 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut titles_before = Vec::new();
     let mut stopped = None;
     let mut failed = None;
-    for element in &elements {
+    let mut closure = None;
+    for (index, element) in elements.iter().enumerate() {
         if stopped.is_some() {
             steps.push(Step::not_sent(element));
             continue;
@@ -414,8 +463,20 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                 watches.push(OpenedWindows::since_now(owner));
             }
         }
+        let closure_before = ClosureWatch::before(owner, element);
         match invoke_one(element, action, fallback_to_click) {
-            Ok((message, step)) => {
+            Ok((message, mut step)) => {
+                closure = closure_before.filter(|_| step.sent == Delivery::Yes);
+                if matches!(closure, Some(ClosureWatch::Dialog)) && !step.confirmed {
+                    let gone = || !window::is_shown(owner);
+                    // Observe a pending close before dispatching another action
+                    // that could otherwise get credit for it.
+                    step.confirmed = if index + 1 < elements.len() {
+                        poll_until(DIALOG_CLOSE_PATIENCE, gone)
+                    } else {
+                        gone()
+                    };
+                }
                 messages.push(message);
                 steps.push(step);
             }
@@ -436,10 +497,6 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     }
     let mut processes: Vec<u32> = owners.iter().map(|(_, pid)| *pid).collect();
     processes.dedup();
-    let closes = stopped.is_none()
-        && elements.last().is_some_and(|element| {
-            element.control_type == "button" && element.automation_id.eq_ignore_ascii_case("close")
-        });
     Ok(Acted {
         messages,
         steps,
@@ -452,7 +509,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         waits,
         wait_timeout,
         text_poll_budget,
-        closes,
+        closure,
         controls: Vec::new(),
         _observation: Observation::begin(processes),
     })
@@ -508,15 +565,20 @@ impl Acted {
             }
         }
 
-        // A window takes a moment to go after its close button is pressed.
-        if self.closes {
-            poll_until(CLOSE_PATIENCE, || !window::is_shown(owner));
-        }
-        if self.closes
-            && !window::is_shown(owner)
-            && let Some(last) = self.steps.last_mut()
-        {
+        let closed = match self.closure {
+            Some(ClosureWatch::CloseButton) => {
+                poll_until(CLOSE_PATIENCE, || !window::is_shown(owner))
+            }
+            Some(ClosureWatch::Dialog) => {
+                poll_until(DIALOG_CLOSE_PATIENCE, || !window::is_shown(owner))
+            }
+            _ => false,
+        };
+        if closed && let Some(last) = self.steps.last_mut() {
             last.confirmed = true;
+            if self.text_poll_budget.is_none() {
+                self.messages.push("The window closed.".to_string());
+            }
         }
         if let Some(budget) = self.text_poll_budget {
             let settled = !self.waits.is_empty() || self.steps.iter().all(|step| step.confirmed);
@@ -536,23 +598,12 @@ impl Acted {
                 self.controls.extend(report.controls);
             }
             // A menu closes before the dialog its item opens is up.
-            if !self.closes && !window::is_shown(owner) && self.opened().is_empty() {
+            if matches!(self.closure, Some(ClosureWatch::Menu))
+                && !window::is_shown(owner)
+                && self.opened().is_empty()
+            {
                 poll_until(OPEN_PATIENCE, || !self.opened().is_empty());
             }
-        }
-        // A dialog goes once its button is pressed, which answers the press.
-        let unconfirmed = self
-            .steps
-            .last()
-            .is_some_and(|step| step.sent == Delivery::Yes && !step.confirmed);
-        if unconfirmed && window::exists(owner) && crate::win32_tree::is_dialog(hwnd_of(owner)) {
-            poll_until(DIALOG_CLOSE_PATIENCE, || !window::exists(owner));
-        }
-        if unconfirmed
-            && !window::exists(owner)
-            && let Some(last) = self.steps.last_mut()
-        {
-            last.confirmed = true;
         }
         // Many applications open a window after the action returned.
         let opened = self.opened();
@@ -748,13 +799,8 @@ const DEFAULT_TEXT_TIMEOUT: Duration = Duration::from_millis(80);
 const TEXT_CHANGE_INTERVAL: Duration = Duration::from_millis(60);
 /// How long a window gets to go after its close button was pressed.
 const CLOSE_PATIENCE: Duration = Duration::from_millis(1500);
-/// How long a dialog gets to go after one of its buttons was pressed.
-const DIALOG_CLOSE_PATIENCE: Duration = Duration::from_millis(300);
-
-fn hwnd_of(handle: isize) -> windows::Win32::Foundation::HWND {
-    windows::Win32::Foundation::HWND(handle as *mut _)
-}
-
+/// A dialog action may post its dismissal before returning.
+const DIALOG_CLOSE_PATIENCE: Duration = DEFAULT_TEXT_TIMEOUT;
 /// How long a menu that closed gets for the window its item opens.
 const OPEN_PATIENCE: Duration = Duration::from_millis(1000);
 /// Most changed lines to report; a window that redrew wholesale needs a
@@ -1037,6 +1083,62 @@ fn invoke_one(
 mod tests {
     use super::*;
     use crate::state::{ElementNode, SupportedAction};
+
+    #[test]
+    fn an_owned_popup_menu_item_does_not_override_a_dialog() {
+        assert!(matches!(
+            ClosureWatch::owned("CustomPopup", true, true),
+            Some(ClosureWatch::Menu)
+        ));
+        assert!(matches!(
+            ClosureWatch::owned("CustomPopup", false, true),
+            Some(ClosureWatch::Dialog)
+        ));
+        assert!(matches!(
+            ClosureWatch::owned("#32770", true, true),
+            Some(ClosureWatch::Dialog)
+        ));
+        assert!(ClosureWatch::owned("CustomPopup", true, false).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop session; run with --ignored"]
+    fn only_the_owned_popup_gets_menu_patience_for_a_menuitem() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let create = |style, owner| unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("InvokeElement closure fixture"),
+                style | WS_VISIBLE,
+                25,
+                25,
+                100,
+                100,
+                owner,
+                None,
+                None,
+                None,
+            )
+            .expect("could not create closure fixture")
+        };
+        let normal = create(WS_OVERLAPPEDWINDOW, None);
+        let popup = create(WS_POPUP, Some(normal));
+        let item = element((0, 0, 10, 10), (5, 5));
+        let normal_watch = ClosureWatch::before(normal.0 as isize, &item);
+        let popup_watch = ClosureWatch::before(popup.0 as isize, &item);
+        unsafe {
+            DestroyWindow(popup).expect("could not close popup fixture");
+            DestroyWindow(normal).expect("could not close owner fixture");
+        }
+        assert!(normal_watch.is_none());
+        assert!(matches!(popup_watch, Some(ClosureWatch::Menu)));
+        assert!(ClosureWatch::before(popup.0 as isize, &item).is_none());
+    }
 
     #[test]
     fn a_menu_item_named_like_its_dialog_does_not_say_it_opened() {

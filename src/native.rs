@@ -21,7 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GCL_STYLE,
-    GetClassLongPtrW, GetClientRect, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    GetClassLongPtrW, GetClientRect, GetWindowThreadProcessId, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP,
 };
 
 use crate::semantic::{MAYBE_SENT, NOT_SENT, ValueEdit};
@@ -571,6 +572,66 @@ pub(crate) fn window_at(host: isize, x: i32, y: i32) -> Result<HWND, String> {
     let target = deepest_window_at(host, x, y);
     client_point(target, x, y)?;
     Ok(target)
+}
+
+/// Visible native popups on the thread that owns the target window.
+pub(crate) fn context_menus(owner: isize) -> Vec<isize> {
+    let thread = unsafe { GetWindowThreadProcessId(HWND(owner as *mut _), None) };
+    if thread == 0 {
+        return Vec::new();
+    }
+    crate::window::all_top_level()
+        .into_iter()
+        .filter(|&handle| {
+            let hwnd = HWND(handle as *mut _);
+            crate::window::is_shown(handle)
+                && unsafe { GetWindowThreadProcessId(hwnd, None) } == thread
+                && crate::win32_tree::class_name(hwnd) == "#32768"
+        })
+        .collect()
+}
+
+/// Posts one WM_CONTEXTMENU to the control at the point inside the known host.
+/// It uses screen coordinates and carries the target HWND in wParam, even when
+/// the control's default window procedure forwards the message to its parent.
+pub(crate) fn post_context_menu(
+    owner: isize,
+    host: isize,
+    exact_window: bool,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    let target = HWND(host as *mut _);
+    let root = crate::window::root_window(owner);
+    if crate::window::root_window(host) != root
+        || crate::window::process_id(host) != crate::window::process_id(owner)
+        || !crate::window::is_shown(host)
+        || !crate::window::is_enabled(root)
+        || !unsafe { IsWindowEnabled(target) }.as_bool()
+    {
+        return Err(format!("The target is no longer usable. {NOT_SENT}"));
+    }
+    client_point(target, x, y)?;
+    if !exact_window && deepest_window_at(target, x, y) != target {
+        return Err(format!(
+            "Another native control occupies the element's point. {NOT_SENT}"
+        ));
+    }
+    let coordinates = i16::try_from(x).ok().zip(i16::try_from(y).ok());
+    let Some((x, y)) = coordinates.filter(|&point| point != (-1, -1)) else {
+        return Err(format!(
+            "The point cannot be represented in WM_CONTEXTMENU. {NOT_SENT}"
+        ));
+    };
+    let at = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize);
+    unsafe { PostMessageW(Some(target), WM_CONTEXTMENU, WPARAM(target.0 as usize), at) }.map_err(
+        |error| {
+            format!(
+                "The context menu message was refused: {}. {NOT_SENT}",
+                error.message()
+            )
+        },
+    )
 }
 
 /// The screen point `(x, y)` as the `lParam` of a mouse message to `window`,

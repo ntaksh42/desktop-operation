@@ -1078,25 +1078,136 @@ pub fn focused_element_value() -> Option<String> {
     }
 }
 
-pub fn caret_info() -> Result<String, String> {
+pub(crate) enum CaretTarget<'a> {
+    Focused,
+    Element(&'a crate::state::ElementNode),
+    Window(&'a crate::window::SnapshotWindow),
+}
+
+/// Maximum UTF-16 prefix length to count. An extra unit in the read lets
+/// providers avoid truncating a surrogate pair just before the limit.
+const CARET_PREFIX_LIMIT: usize = 10_000;
+
+fn caret_prefix_position(prefix: &[u16]) -> (usize, bool) {
+    let capped = prefix.len() >= CARET_PREFIX_LIMIT;
+    let mut end = prefix.len().min(CARET_PREFIX_LIMIT);
+    if capped && (0xd800..=0xdbff).contains(&prefix[end - 1]) {
+        end -= 1;
+    }
+    (
+        char::decode_utf16(prefix[..end].iter().copied()).count(),
+        capped,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn caret_prefix_preserves_character_offsets_and_bounds_long_text() {
+    let short: Vec<_> = "a🙂b".encode_utf16().collect();
+    assert_eq!(caret_prefix_position(&short), (3, false));
+
+    let ascii = vec![u16::from(b'a'); CARET_PREFIX_LIMIT + 1];
+    assert_eq!(caret_prefix_position(&ascii), (CARET_PREFIX_LIMIT, true));
+
+    let mut split_surrogate = vec![u16::from(b'a'); CARET_PREFIX_LIMIT - 1];
+    split_surrogate.extend("🙂".encode_utf16());
+    assert_eq!(
+        caret_prefix_position(&split_surrogate),
+        (CARET_PREFIX_LIMIT - 1, true)
+    );
+}
+
+fn window_text_element(
+    automation: &IUIAutomation,
+    target: &crate::window::SnapshotWindow,
+) -> Result<IUIAutomationElement, String> {
+    if !crate::window::exists(target.handle)
+        || crate::window::process_id(target.handle) != target.pid
+    {
+        return Err(format!("Window {:?} is no longer available", target.title));
+    }
+    let search = || -> WinResult<_> {
+        unsafe {
+            let root = automation.ElementFromHandle(HWND(target.handle as *mut _))?;
+            let available = automation.CreatePropertyCondition(
+                UIA_IsTextPatternAvailablePropertyId,
+                &variant_bool(true),
+            )?;
+            let elements = root.FindAll(TreeScope_Subtree, &available)?;
+            let walker = automation.RawViewWalker()?;
+            let mut unique = None;
+            let mut ambiguous = false;
+            for index in 0..elements.Length()? {
+                let element = elements.GetElement(index)?;
+                // Some providers expose other HWNDs among their descendants.
+                // Resolve the nearest native host before accepting a provider.
+                let mut host = element.clone();
+                let in_target = loop {
+                    let handle = host.CurrentNativeWindowHandle()?;
+                    if !handle.0.is_null() {
+                        break crate::window::root_window(handle.0 as isize) == target.handle;
+                    }
+                    match walker.GetParentElement(&host) {
+                        Ok(parent) => host = parent,
+                        Err(error) if error.code().is_ok() => break false,
+                        Err(error) => return Err(error),
+                    }
+                };
+                if !in_target {
+                    continue;
+                }
+                if element.CurrentHasKeyboardFocus()?.as_bool() {
+                    return Ok(Ok(element));
+                }
+                ambiguous |= unique.replace(element).is_some();
+            }
+            Ok(match (unique, ambiguous) {
+                (_, true) => Err(format!(
+                    "Window {:?} has multiple text providers. Use a Snapshot element_id.",
+                    target.title
+                )),
+                (Some(element), false) => Ok(element),
+                (None, false) => Err(format!("Window {:?} has no text provider", target.title)),
+            })
+        }
+    };
+    search().map_err(|error| format!("Could not search window {:?}: {error}", target.title))?
+}
+
+pub(crate) fn caret_info(target: CaretTarget<'_>) -> Result<String, String> {
     ensure_com_initialized()?;
     let automation = create_automation().map_err(|error| error.to_string())?;
     unsafe {
-        let element = automation
-            .GetFocusedElement()
-            .map_err(|error| format!("Failed to get focused element: {error}"))?;
+        let (element, label) = match target {
+            CaretTarget::Focused => (
+                automation
+                    .GetFocusedElement()
+                    .map_err(|error| format!("Failed to get focused element: {error}"))?,
+                "Focused",
+            ),
+            CaretTarget::Element(identity) => {
+                (find_matching_element(&automation, identity)?, "Target")
+            }
+            CaretTarget::Window(window) => (window_text_element(&automation, window)?, "Target"),
+        };
+        let is_password = element
+            .CurrentIsPassword()
+            .map_err(|error| format!("Failed to check whether the text is protected: {error}"))?;
+        if is_password.as_bool() {
+            return Err("CaretInfo is unavailable for password fields".to_string());
+        }
         let name = element
             .CurrentName()
             .map(|name| name.to_string())
             .unwrap_or_default();
         let pattern = element
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .map_err(|_| "Focused element does not support TextPattern".to_string())?;
+            .map_err(|_| format!("{label} element does not support TextPattern"))?;
         let selections = pattern
             .GetSelection()
             .map_err(|error| format!("Failed to get text selection: {error}"))?;
         if selections.Length().map_err(|error| error.to_string())? == 0 {
-            return Err("Focused text element returned no selection range".to_string());
+            return Err(format!("{label} text element returned no selection range"));
         }
         let range = selections
             .GetElement(0)
@@ -1119,14 +1230,11 @@ pub fn caret_info() -> Result<String, String> {
                 )
                 .map_err(|error| error.to_string())?;
             let prefix = document
-                .GetText(-1)
-                .map_err(|error| error.to_string())?
-                .to_string();
-            return Ok(format!(
-                "Caret position: {} in {:?}",
-                prefix.chars().count(),
-                name
-            ));
+                .GetText((CARET_PREFIX_LIMIT + 1) as i32)
+                .map_err(|error| error.to_string())?;
+            let (position, capped) = caret_prefix_position(&prefix);
+            let qualifier = if capped { "at least " } else { "" };
+            return Ok(format!("Caret position: {qualifier}{position} in {name:?}"));
         }
 
         let text = range

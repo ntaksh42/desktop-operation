@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, POINT};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{STATE_SYSTEM_PROTECTED, STATE_SYSTEM_READONLY};
 use windows::core::{BSTR, Interface, Result as WinResult};
@@ -100,6 +100,8 @@ pub enum ElementAction {
     /// Double-click it with posted mouse messages, for a row or picture that
     /// does something only when double-clicked. The cursor does not move.
     DoubleClick,
+    /// Open the element's context menu in the background.
+    ContextMenu,
 }
 
 /// What an action did.
@@ -264,13 +266,14 @@ struct Sent {
     opened: Vec<String>,
     blocked: bool,
     dialog: Option<String>,
+    menu_opened: bool,
 }
 
 impl Sent {
     /// Whether the application went on to something else, so that the control
     /// acted on can no longer be expected to show a result.
     fn moved_on(&self) -> bool {
-        self.blocked || !self.opened.is_empty()
+        self.menu_opened || self.blocked || !self.opened.is_empty()
     }
 
     fn done(self, action: &'static str, state: Option<&'static str>) -> Performed {
@@ -299,6 +302,7 @@ pub(crate) struct OpenedWindows {
     root: isize,
     pid: u32,
     before: Vec<isize>,
+    before_menus: Option<Vec<isize>>,
 }
 
 impl OpenedWindows {
@@ -309,7 +313,13 @@ impl OpenedWindows {
             root,
             pid,
             before: before.into_iter().map(|window| window.handle).collect(),
+            before_menus: None,
         }
+    }
+
+    fn with_context_menus(mut self) -> Self {
+        self.before_menus = Some(crate::native::context_menus(self.root));
+        self
     }
 
     fn look(&self) -> Sent {
@@ -318,6 +328,11 @@ impl OpenedWindows {
             // A window that closed is not blocked.
             blocked: window::exists(self.root) && !window::is_enabled(self.root),
             dialog: None,
+            menu_opened: self.before_menus.as_ref().is_some_and(|before| {
+                crate::native::context_menus(self.root)
+                    .iter()
+                    .any(|menu| !before.contains(menu))
+            }),
         }
     }
 
@@ -448,6 +463,19 @@ fn send_watched(
     watch: &OpenedWindows,
     call: impl FnOnce() -> WinResult<()> + 'static,
 ) -> Result<Sent, String> {
+    send_watched_with(watch, call, |error| {
+        format!(
+            "The application reported: {}. {MAYBE_SENT}",
+            error.message()
+        )
+    })
+}
+
+fn send_watched_with(
+    watch: &OpenedWindows,
+    call: impl FnOnce() -> WinResult<()> + 'static,
+    describe_error: fn(windows::core::Error) -> String,
+) -> Result<Sent, String> {
     let call = WorkerCall(Box::new(call));
     let (sender, receiver) = channel();
     let pid = watch.pid;
@@ -458,8 +486,10 @@ fn send_watched(
     std::thread::spawn(move || {
         let call = call;
         let result = match ComApartment::enter() {
-            Ok(_com) => (call.0)().map_err(|error| error.message()),
-            Err(error) => Err(error),
+            Ok(_com) => (call.0)().map_err(describe_error),
+            Err(error) => Err(format!(
+                "The worker could not start UI Automation: {error}. {NOT_SENT}"
+            )),
         };
         let mut unfinished = UNFINISHED_CALLS
             .lock()
@@ -476,9 +506,13 @@ fn send_watched(
             Ok(Ok(())) => {
                 return Ok(watch.settled());
             }
-            // A call that failed can still have reached the application.
             Ok(Err(error)) => {
-                return Err(format!("The application reported: {error}. {MAYBE_SENT}"));
+                let sent = watch.look();
+                return if sent.menu_opened {
+                    Ok(sent)
+                } else {
+                    Err(error)
+                };
             }
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(format!("The action ended without a result. {MAYBE_SENT}"));
@@ -510,6 +544,9 @@ fn begin(identity: &ElementNode) {
 /// Performs `action` on a Snapshot element.
 pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performed, String> {
     begin(identity);
+    if action == ElementAction::ContextMenu {
+        return context_menu(identity);
+    }
     if identity.ia2_target.is_some() {
         if !matches!(action, ElementAction::Auto | ElementAction::Invoke) {
             return Err(format!(
@@ -572,7 +609,9 @@ pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performe
         ElementAction::Uncheck => toggle(element, identity, Some(false)),
         ElementAction::Expand => expand(element, identity, Some(true)),
         ElementAction::Collapse => expand(element, identity, Some(false)),
-        ElementAction::DoubleClick => unreachable!("double-clicks are handled above"),
+        ElementAction::DoubleClick | ElementAction::ContextMenu => {
+            unreachable!("these actions are handled above")
+        }
     }
 }
 
@@ -604,6 +643,111 @@ fn ready_ia2_element(identity: &ElementNode) -> Result<(IAccessible, u32), Strin
         return Err(refuse("the element is disabled or offscreen"));
     }
     Ok((accessible, state))
+}
+
+fn context_menu_error(error: windows::core::Error) -> String {
+    let code = error.code();
+    if code == E_NOTIMPL || code.0 as u32 == UIA_E_NOTSUPPORTED {
+        format!("The provider cannot open a context menu. {NO_UIA_ROUTE} {NOT_SENT}")
+    } else {
+        format!(
+            "The application reported: {}. {MAYBE_SENT}",
+            error.message()
+        )
+    }
+}
+
+/// Opens a context menu through UI Automation or by posting a single targeted
+/// WM_CONTEXTMENU when there is no UIA route.
+fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
+    const ACTION: &str = "context_menu";
+    let refuse = |reason: &str| {
+        format!(
+            "Element {} ({:?}): {reason}. {NOT_SENT}",
+            identity.element_id, identity.name
+        )
+    };
+    let root = window::root_window(identity.owner_handle);
+    let (watch, host, exact_window, x, y) = if let Some(hwnd) = identity.native_window {
+        if !identity.owner_is_same() {
+            return Err(refuse("its owner window is gone"));
+        }
+        let (x, y, width, height) =
+            window::get_window_rect(hwnd).ok_or_else(|| refuse("its window is gone"))?;
+        (
+            OpenedWindows::since_now(root).with_context_menus(),
+            hwnd,
+            true,
+            x + width / 2,
+            y + height / 2,
+        )
+    } else {
+        if identity.ia2_target.is_some() {
+            return Err(refuse(
+                "the captured accessibility object does not support this action",
+            ));
+        }
+        let automation = client().map_err(|error| refuse(&error))?;
+        let element = ready_element(&automation, identity)?;
+        let watch = OpenedWindows::since_now(root).with_context_menus();
+        // Standard HWND-backed controls have a Win32 context-menu route.
+        // Their UIA proxies can acknowledge ShowContextMenu without opening one.
+        if Control::of(&element).is_none() {
+            match element.cast::<IUIAutomationElement3>() {
+                Ok(element3) => match send_watched_with(
+                    &watch,
+                    move || unsafe { element3.ShowContextMenu() },
+                    context_menu_error,
+                ) {
+                    Ok(mut sent) => {
+                        if !sent.moved_on() {
+                            poll_until(POSTED_CLICK_SETTLE, || {
+                                sent = watch.look();
+                                sent.moved_on()
+                            });
+                        }
+                        let state = sent.menu_opened.then_some("showing a context menu");
+                        return Ok(sent.done(ACTION, state));
+                    }
+                    Err(error) if has_no_uia_route(&error) => {}
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.code() == E_NOINTERFACE => {}
+                Err(error) => return Err(refuse(&error.message())),
+            }
+        }
+        let element = ready_element(&automation, identity)?;
+        let rect = unsafe { element.CurrentBoundingRectangle() }
+            .map_err(|error| refuse(&error.message()))?;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return Err(refuse("the element is not shown"));
+        }
+        let exact = unsafe { element.CurrentNativeWindowHandle() }
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null());
+        let host = exact
+            .map(|hwnd| hwnd.0 as isize)
+            .or_else(|| hosting_window(&automation, &element))
+            .ok_or_else(|| refuse("the element is in no window"))?;
+        (
+            watch,
+            host,
+            exact.is_some(),
+            rect.left.midpoint(rect.right),
+            rect.top.midpoint(rect.bottom),
+        )
+    };
+    if !identity.owner_is_same() {
+        return Err(refuse("its owner window is gone"));
+    }
+    crate::native::post_context_menu(identity.owner_handle, host, exact_window, x, y)?;
+    let mut sent = Sent::default();
+    poll_until(VERIFY_TIMEOUT, || {
+        sent = watch.look();
+        sent.moved_on()
+    });
+    let state = sent.menu_opened.then_some("showing a context menu");
+    Ok(sent.done(ACTION, state))
 }
 
 /// Double-clicks an element by posting mouse messages to the window under its
@@ -1187,6 +1331,7 @@ fn action_name(action: ElementAction) -> &'static str {
         ElementAction::Toggle | ElementAction::Check | ElementAction::Uncheck => "toggle",
         ElementAction::Expand | ElementAction::Collapse => "expand_collapse",
         ElementAction::DoubleClick => "double_click",
+        ElementAction::ContextMenu => "context_menu",
     }
 }
 
@@ -2089,7 +2234,7 @@ mod tests {
         let opened = Sent {
             opened: vec!["Save As".to_string()],
             blocked: true,
-            dialog: None,
+            ..Default::default()
         };
         assert!(
             opened

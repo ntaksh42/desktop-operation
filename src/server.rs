@@ -367,22 +367,23 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "CaretInfo",
-        description = "Returns the caret position or up to 200 characters of selected text from the focused UI Automation text element.",
+        description = "Returns the caret position or up to 200 characters of selected text. Specify a window title or a Snapshot element_id, or omit both to use the focused UI Automation text element. Long caret positions are reported as lower bounds.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn caret_info(
         &self,
-        Parameters(CaretInfoParams {}): Parameters<CaretInfoParams>,
+        Parameters(params): Parameters<CaretInfoParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("CaretInfo");
-        let result =
-            match deadline::run_watched(BASE_LIMIT, Some(DIALOG_GRACE), caret_info::caret_info)
-                .await
-            {
-                Outcome::Done(result) => result,
-                Outcome::Panicked(error) => Err(format!("CaretInfo tool panicked: {error}")),
-                Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
-            };
+        let result = match deadline::run_watched(BASE_LIMIT, Some(DIALOG_GRACE), move || {
+            caret_info::caret_info(params)
+        })
+        .await
+        {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("CaretInfo tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         as_call_result(result, audit)
     }
 

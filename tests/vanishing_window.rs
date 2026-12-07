@@ -12,12 +12,13 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{BUTTON_TEXT, TestApp, desktop_lock, layout};
+use harness::{BUTTON_TEXT, MODAL_BUTTON_TEXT, MODAL_TITLE, TestApp, desktop_lock, layout};
 
+use desktop_operation::delivery::Disposition;
 use desktop_operation::params::{BoolOrString, ListOrString};
 use desktop_operation::state::{self, ElementNode};
 use desktop_operation::tools::click::{ClickParams, click};
-use desktop_operation::tools::invoke_element::{InvokeElementParams, invoke_element};
+use desktop_operation::tools::invoke_element::{InvokeElementParams, act, invoke_element};
 use desktop_operation::tools::snapshot::{SnapshotParams, snapshot};
 use desktop_operation::tools::typing::{TypeParams, type_text};
 use desktop_operation::window;
@@ -281,4 +282,42 @@ fn pressing_the_close_button_reports_the_window_closed() {
         outcome.message
     );
     assert!(wait_until_gone(handle), "the window did not close");
+}
+
+#[test]
+#[ignore = "requires a Windows desktop session; run with --ignored"]
+fn an_open_dialog_and_a_stale_dialog_id_do_not_confirm_delivery() {
+    let _desktop = desktop_lock();
+    let app = TestApp::launch("Vanishing Modal Owner");
+    let modal = app
+        .show_modal(Duration::from_secs(3))
+        .expect("the modal dialog never appeared");
+
+    // The fixture's button leaves the dialog up.
+    let outcome = act(InvokeElementParams {
+        window: Some(MODAL_TITLE.into()),
+        find: Some(MODAL_BUTTON_TEXT.into()),
+        role: Some("button".into()),
+        report_text: Some(BoolOrString::Bool(false)),
+        ..Default::default()
+    })
+    .unwrap_or_else(|refused| panic!("the press was refused: {}", refused.message))
+    .observe();
+    assert!(window::is_shown(modal));
+    assert_eq!(outcome.disposition, Disposition::DeliveredUnverified);
+    let element_id = outcome.data["elements"][0]["element_id"]
+        .as_u64()
+        .expect("the pressed button has no id");
+
+    app.close_modal();
+    assert!(wait_until_gone(modal), "the dialog did not close");
+    let params = InvokeElementParams {
+        element_id: Some(element_id),
+        ..Default::default()
+    };
+    let outcome = match act(params) {
+        Ok(acted) => acted.observe(),
+        Err(refused) => refused,
+    };
+    assert_eq!(outcome.disposition, Disposition::NotDelivered);
 }
