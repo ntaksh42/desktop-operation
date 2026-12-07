@@ -50,11 +50,9 @@ pub struct RawElement {
     /// the control for non-rectangular shapes and for containers whose
     /// middle is covered by a child.
     pub clickable_point: Option<(i32, i32)>,
-    /// Whether `IUIAutomationScrollPattern` is present on this element at all
-    /// (presence, not scrollability direction — matches the task's
-    /// "ScrollPattern の有無で判定" instruction).
+    /// Whether the provider can scroll on either axis.
     pub is_scrollable: bool,
-    pub vertical_scroll_percent: f64,
+    pub scroll_position: crate::state::ScrollPosition,
     /// `ValuePattern.Value`, cut to [`MAX_VALUE_CHARS`]: what an input field
     /// holds, which its `Name` (the field's label) does not say. Empty for a
     /// password field.
@@ -335,6 +333,10 @@ pub(crate) fn build_cache_request(
             UIA_IsOffscreenPropertyId,
             UIA_ClickablePointPropertyId,
             UIA_WindowIsModalPropertyId,
+            UIA_ScrollVerticallyScrollablePropertyId,
+            UIA_ScrollHorizontallyScrollablePropertyId,
+            UIA_ScrollVerticalScrollPercentPropertyId,
+            UIA_ScrollHorizontalScrollPercentPropertyId,
         ] {
             cache.AddProperty(property)?;
         }
@@ -483,11 +485,29 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
         let scroll_pattern = element
             .GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
             .ok();
-        let is_scrollable = scroll_pattern.is_some();
-        let vertical_scroll_percent = scroll_pattern
-            .and_then(|pattern| pattern.CachedVerticalScrollPercent().ok())
-            .filter(|percent| percent.is_finite() && *percent >= 0.0)
-            .unwrap_or(0.0);
+        let mut scroll_position = crate::state::ScrollPosition::default();
+        let mut is_scrollable = false;
+        if let Some(pattern) = scroll_pattern {
+            let vertical = pattern
+                .CachedVerticallyScrollable()
+                .is_ok_and(|flag| flag.as_bool());
+            let horizontal = pattern
+                .CachedHorizontallyScrollable()
+                .is_ok_and(|flag| flag.as_bool());
+            is_scrollable = vertical || horizontal;
+            if vertical {
+                scroll_position.vertical = pattern
+                    .CachedVerticalScrollPercent()
+                    .ok()
+                    .filter(|percent| (0.0..=100.0).contains(percent));
+            }
+            if horizontal {
+                scroll_position.horizontal = pattern
+                    .CachedHorizontalScrollPercent()
+                    .ok()
+                    .filter(|percent| (0.0..=100.0).contains(percent));
+            }
+        }
 
         let (runtime_id, supported_actions, states) = if mode == ReadMode::Snapshot {
             read_action_details(element)
@@ -524,7 +544,7 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
             has_keyboard_focus,
             is_modal,
             is_scrollable,
-            vertical_scroll_percent,
+            scroll_position,
             clickable_point,
             value: if read_value {
                 cached_value(element)
