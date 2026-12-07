@@ -141,6 +141,19 @@ pub fn create_automation() -> WinResult<IUIAutomation> {
 }
 
 /// Bounds how long the next calls into a provider may take.
+/// The name UI Automation gives a top-level window. Snapshot shows a window
+/// without a title by it: a menu's popup carries the name of its menu.
+pub fn window_root_name(handle: isize) -> Option<String> {
+    ensure_com_initialized().ok()?;
+    if !crate::window::is_responding(handle, Duration::from_millis(300)) {
+        return None;
+    }
+    let automation = create_automation().ok()?;
+    let element = unsafe { automation.ElementFromHandle(HWND(handle as *mut _)) }.ok()?;
+    let name = unsafe { element.CurrentName() }.ok()?.to_string();
+    (!name.trim().is_empty()).then_some(name)
+}
+
 pub fn set_transaction_timeout(automation: &IUIAutomation, timeout: Duration) -> WinResult<()> {
     let millis = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
     unsafe {

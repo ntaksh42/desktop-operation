@@ -320,7 +320,17 @@ impl DesktopOperationServer {
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("WaitFor");
         let limit = limit_after(params.timeout.unwrap_or(10.0));
-        let result = match deadline::run(limit, move || wait_for::wait_for(params)).await {
+        // Window conditions only list windows. The others read the window,
+        // which an application showing a modal dialog may never answer, so a
+        // dialog it brings up ends the wait with the dialog described.
+        let reads_window = !matches!(
+            params.condition.trim().to_lowercase().as_str(),
+            "active_window" | "window" | "window_open" | "open"
+        );
+        let early = reads_window.then_some(DIALOG_GRACE);
+        let result = match deadline::run_watched(limit, early, move || wait_for::wait_for(params))
+            .await
+        {
             Outcome::Done(result) => result,
             Outcome::Panicked(error) => Err(format!("WaitFor tool panicked: {error}")),
             Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
@@ -560,9 +570,10 @@ impl DesktopOperationServer {
         }
         let budget = Duration::from_millis(snapshot::scan_budget_ms(&params));
         let limit = BASE_LIMIT.max(budget + DIALOG_GRACE);
-        // Allow time to detect a dialog before the hard limit, even when
-        // the scan budget plus grace already reaches that limit.
-        let early = Some((budget + DIALOG_GRACE).min(limit - DIALOG_GRACE));
+        // A dialog that comes up during the scan can hold the application's
+        // answers until it is answered; report it after the grace instead of
+        // waiting out the scan budget.
+        let early = Some(DIALOG_GRACE);
         let result =
             match deadline::run_watched(limit, early, move || snapshot::snapshot(&params)).await {
                 Outcome::Done(result) => result,
@@ -670,7 +681,12 @@ impl DesktopOperationServer {
         Parameters(params): Parameters<Headed<AppParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("App");
-        run_action("App", audit, params, BASE_LIMIT, app::app).await
+        let limit = if matches!(params.params.mode, app::AppMode::Launch) {
+            BASE_LIMIT + app::LAUNCH_WAIT
+        } else {
+            BASE_LIMIT
+        };
+        run_action("App", audit, params, limit, app::app).await
     }
 
     #[tool(

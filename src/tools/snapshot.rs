@@ -121,8 +121,43 @@ fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> b
 /// Most window titles a failed lookup suggests.
 const MAX_SUGGESTED_TITLES: usize = 5;
 
-/// Finds the one window whose title best matches `query`.
+/// Finds the one window whose title best matches `query`, or else the menu
+/// popup Snapshot showed under that name.
 pub(crate) fn find_window<'a>(
+    query: &str,
+    windows: &'a [window::SnapshotWindow],
+) -> Result<&'a window::SnapshotWindow, String> {
+    find_titled_window(query, windows).or_else(|error| {
+        find_menu_popup(query, windows, |handle| {
+            window::is_captionless_popup(handle)
+                .then(|| crate::uia::window_root_name(handle))
+                .flatten()
+        })
+        .ok_or(error)
+    })
+}
+
+/// A menu's popup has no title; Snapshot names it by what UI Automation calls
+/// it, the name of its menu ("File"), so a caller passes that name back.
+/// `name_of` gives that name, or `None` for a window that is not a popup.
+fn find_menu_popup<'a>(
+    query: &str,
+    windows: &'a [window::SnapshotWindow],
+    name_of: impl Fn(isize) -> Option<String>,
+) -> Option<&'a window::SnapshotWindow> {
+    let query = query.to_lowercase();
+    windows
+        .iter()
+        .filter(|candidate| candidate.title.is_empty())
+        .find(|candidate| {
+            name_of(candidate.handle).is_some_and(|name| {
+                let name = name.to_lowercase();
+                name == query || crate::fuzzy::ratio(&query, &name) >= 90.0
+            })
+        })
+}
+
+fn find_titled_window<'a>(
     query: &str,
     windows: &'a [window::SnapshotWindow],
 ) -> Result<&'a window::SnapshotWindow, String> {
@@ -2513,6 +2548,20 @@ mod tests {
             has_focus: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_menu_popup_is_found_by_the_name_snapshot_shows() {
+        let windows = vec![
+            window::SnapshotWindow::new(1, "Editor".to_string(), "Main".to_string(), 7),
+            window::SnapshotWindow::new(2, String::new(), "#32768".to_string(), 7),
+        ];
+        let name_of = |handle| (handle == 2).then(|| "Tools(T)".to_string());
+        assert_eq!(
+            find_menu_popup("tools(t)", &windows, name_of).map(|window| window.handle),
+            Some(2)
+        );
+        assert!(find_menu_popup("Editor", &windows, name_of).is_none());
     }
 
     #[test]
