@@ -82,6 +82,8 @@ pub struct ElementNode {
     /// The list view whose row this is, when the row was named from the list
     /// view's own text because UI Automation gave it no name.
     pub list_view: Option<isize>,
+    /// The original Firefox accessibility object, marshaled across COM apartments.
+    pub(crate) ia2_target: Option<crate::ia2::Target>,
 }
 
 /// Flat lists of interactive/scrollable elements from one Snapshot.
@@ -274,6 +276,15 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
             .find(|state| id >> 32 == state.generation as u64)
             .and_then(|state| state.nodes().find(|node| node.element_id == id))
             .ok_or_else(stale)?;
+        // Firefox actions can revalidate the captured COM object directly.
+        // Remapping by name could target an identical control on a new page.
+        if old.ia2_target.is_some()
+            && kept
+                .iter()
+                .any(|state| state.windows.contains(&old.owner_handle))
+        {
+            return Ok(old.clone());
+        }
         // Found again, it keeps the id it was asked for by, so that the answer
         // names the elements the way the caller did.
         return kept

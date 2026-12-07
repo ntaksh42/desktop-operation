@@ -51,7 +51,12 @@ pub fn validate_element_point(node: &state::ElementNode) -> Result<(i32, i32), S
     // scrolled list or a relaid-out pane moves controls under coordinates that
     // still look valid, and the click then lands on whatever took the spot.
     // Ask the provider what is actually at the point.
-    if crate::uia::identify_point(node, x, y) == crate::uia::PointIdentity::Differs {
+    let differs = if node.ia2_target.is_some() {
+        !crate::ia2::matches_point(node, x, y)
+    } else {
+        crate::uia::identify_point(node, x, y) == crate::uia::PointIdentity::Differs
+    };
+    if differs {
         return Err(format!(
             "Element \"{}\" is no longer at ({x},{y}); the view moved since the last Snapshot. Call Snapshot again.",
             node.name
@@ -75,8 +80,12 @@ fn uncovered_point(node: &state::ElementNode) -> Option<(i32, i32)> {
     [1, 3].into_iter().find_map(|quarter| {
         let x = left + (right - left) * quarter / 4;
         (!window::is_point_occluded(x, y, node.owner_handle)
-            && crate::uia::identify_point(node, x, y) == crate::uia::PointIdentity::Matches)
-            .then_some((x, y))
+            && if node.ia2_target.is_some() {
+                crate::ia2::matches_point(node, x, y)
+            } else {
+                crate::uia::identify_point(node, x, y) == crate::uia::PointIdentity::Matches
+            })
+        .then_some((x, y))
     })
 }
 

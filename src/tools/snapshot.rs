@@ -1767,7 +1767,7 @@ fn capture_inner(
                 }
             });
 
-            let element_count = elements.len();
+            let mut element_count = elements.len();
             let page_missing = elements.iter().any(|el| el.name == CHROMIUM_PAGE_HOST)
                 && !elements
                     .iter()
@@ -1899,7 +1899,7 @@ fn capture_inner(
             if use_dom
                 && win.is_firefox()
                 && dom_root.is_none()
-                && let Ok(ia2_result) = ia2::walk_firefox_with_deadline(hwnd, deadline)
+                && let Ok(ia2_result) = ia2::walk_firefox_with_deadline(hwnd, deadline, needs_text)
             {
                 ia2_truncated |= ia2_result.truncated;
                 if ia2_result.dom_bounds.as_ref().is_some_and(|bounds| {
@@ -1908,7 +1908,9 @@ fn capture_inner(
                         .is_none_or(|region| rects_intersect(bounds, region))
                 }) {
                     dom_found = true;
-                    for element in ia2_result.elements {
+                    let ia2_base = window_element_base + element_count;
+                    element_count += ia2_result.elements.len();
+                    for (index, element) in ia2_result.elements.into_iter().enumerate() {
                         if element.offscreen
                             || element.rect.right <= element.rect.left
                             || element.rect.bottom <= element.rect.top
@@ -1916,12 +1918,14 @@ fn capture_inner(
                             continue;
                         }
                         let node = state::ElementNode {
-                            element_id: 0,
-                            parent_id: None,
+                            element_id: state::element_id(generation, ia2_base + index),
                             owner_handle: win.handle,
-                            runtime_id: Vec::new(),
-                            automation_id: String::new(),
-                            supported_actions: Vec::new(),
+                            owner_process,
+                            supported_actions: element
+                                .has_default_action
+                                .then_some(state::SupportedAction::Invoke)
+                                .into_iter()
+                                .collect(),
                             name: element.name,
                             control_type: element.control_type,
                             center: (
@@ -1935,16 +1939,26 @@ fn capture_inner(
                                 element.rect.bottom,
                             ),
                             has_focus: element.focused,
+                            ia2_target: element.target,
                             ..Default::default()
                         };
-                        let Some(node) = clip_node_to_rect(node, selected_rect.as_ref()) else {
+                        let Some(node) = clip_node_to_rect(node, selected_rect.as_ref())
+                            .and_then(|node| clip_node_to_rect(node, owner_bounds.as_ref()))
+                        else {
                             continue;
                         };
-                        if element.interactive && element.enabled {
+                        if element.interactive
+                            && element.enabled
+                            && window_accepts_input
+                            && (!needs_text || node.ia2_target.is_some())
+                        {
                             local_interactive.push(node);
                         } else {
                             local_informative.push(state::ElementNode {
                                 informative: true,
+                                disabled: element.interactive
+                                    && !element.enabled
+                                    && window_accepts_input,
                                 ..node
                             });
                         }

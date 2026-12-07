@@ -1,6 +1,7 @@
 //! Firefox DOM fallback through Microsoft Active Accessibility/IAccessible.
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -15,7 +16,7 @@ use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_RADIOBUTTON, ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_TEXT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{OBJID_CLIENT, STATE_SYSTEM_FOCUSED};
-use windows::core::Interface;
+use windows::core::{AgileReference, IUnknown, Interface};
 
 const STATE_SYSTEM_UNAVAILABLE: u32 = 0x1;
 const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
@@ -23,6 +24,8 @@ const STATE_SYSTEM_OFFSCREEN: u32 = 0x10000;
 const STATE_SYSTEM_FOCUSABLE: u32 = 0x100000;
 const MAX_NODES: usize = 5_000;
 const MAX_DEPTH: usize = 128;
+
+pub(crate) type Target = Arc<AgileReference<IAccessible>>;
 
 struct WalkBudget {
     visited: usize,
@@ -51,6 +54,8 @@ pub struct Ia2Element {
     pub enabled: bool,
     pub offscreen: bool,
     pub focused: bool,
+    pub(crate) target: Option<Target>,
+    pub(crate) has_default_action: bool,
 }
 
 #[derive(Debug, Default)]
@@ -86,7 +91,7 @@ fn dispatch_from_variant(variant: &VARIANT) -> Option<IDispatch> {
     }
 }
 
-fn role_name(role: u32) -> String {
+fn role_name(role: u32, state: u32) -> &'static str {
     match role {
         ROLE_SYSTEM_CHECKBUTTON => "checkbox",
         ROLE_SYSTEM_COMBOBOX => "combobox",
@@ -98,11 +103,10 @@ fn role_name(role: u32) -> String {
         ROLE_SYSTEM_PAGETAB => "tabitem",
         ROLE_SYSTEM_PUSHBUTTON => "button",
         ROLE_SYSTEM_RADIOBUTTON => "radiobutton",
-        ROLE_SYSTEM_STATICTEXT => "text",
-        ROLE_SYSTEM_TEXT => "text",
+        ROLE_SYSTEM_TEXT if state & STATE_SYSTEM_FOCUSABLE != 0 => "edit",
+        ROLE_SYSTEM_STATICTEXT | ROLE_SYSTEM_TEXT => "text",
         _ => "control",
     }
-    .to_string()
 }
 
 fn is_interactive(role: u32, state: u32) -> bool {
@@ -145,7 +149,7 @@ unsafe fn read_element(accessible: &IAccessible, child: &VARIANT) -> Option<(Ia2
         Some((
             Ia2Element {
                 name,
-                control_type: role_name(role),
+                control_type: role_name(role, state).into(),
                 rect: RECT {
                     left,
                     top,
@@ -156,6 +160,8 @@ unsafe fn read_element(accessible: &IAccessible, child: &VARIANT) -> Option<(Ia2
                 enabled: state & STATE_SYSTEM_UNAVAILABLE == 0,
                 offscreen: state & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN) != 0,
                 focused: state & STATE_SYSTEM_FOCUSED != 0,
+                target: None,
+                has_default_action: false,
             },
             role,
         ))
@@ -169,22 +175,35 @@ unsafe fn walk(
     result: &mut Ia2Result,
     budget: &mut WalkBudget,
     depth: usize,
+    retain_targets: bool,
 ) {
     if !budget.visit(depth) {
         return;
     }
-    let Some((element, role)) = (unsafe { read_element(accessible, child) }) else {
+    let Some((mut element, role)) = (unsafe { read_element(accessible, child) }) else {
         return;
     };
+    let is_self =
+        variant_type(child) == VT_I4 && unsafe { child.Anonymous.Anonymous.Anonymous.lVal } == 0;
     let in_document = in_document || role == ROLE_SYSTEM_DOCUMENT;
     if role == ROLE_SYSTEM_DOCUMENT && result.dom_bounds.is_none() {
         result.dom_bounds = Some(element.rect);
     }
-    if in_document && role != ROLE_SYSTEM_DOCUMENT && !element.name.trim().is_empty() {
+    if in_document
+        && role != ROLE_SYSTEM_DOCUMENT
+        && (element.interactive || !element.name.trim().is_empty())
+    {
+        // Firefox exposes actionable DOM controls as objects. A simple MSAA
+        // child index can be reused by its parent, so do not retain it as a target.
+        if retain_targets && is_self && element.interactive && element.enabled && !element.offscreen
+        {
+            element.target = AgileReference::new(accessible).ok().map(Arc::new);
+            element.has_default_action = element.target.is_some() && has_default_action(accessible);
+        }
         result.elements.push(element);
     }
 
-    if variant_type(child) != VT_I4 || unsafe { child.Anonymous.Anonymous.Anonymous.lVal } != 0 {
+    if !is_self {
         return;
     }
     let count = unsafe { accessible.accChildCount() }.unwrap_or(0).max(0) as usize;
@@ -209,6 +228,7 @@ unsafe fn walk(
                         result,
                         budget,
                         depth + 1,
+                        retain_targets,
                     )
                 };
             }
@@ -221,6 +241,7 @@ unsafe fn walk(
                     result,
                     budget,
                     depth + 1,
+                    retain_targets,
                 )
             };
         }
@@ -231,12 +252,13 @@ unsafe fn walk(
 }
 
 pub fn walk_firefox(hwnd: HWND) -> Result<Ia2Result, String> {
-    walk_firefox_with_deadline(hwnd, Instant::now() + Duration::from_secs(2))
+    walk_firefox_with_deadline(hwnd, Instant::now() + Duration::from_secs(2), true)
 }
 
 pub(crate) fn walk_firefox_with_deadline(
     hwnd: HWND,
     deadline: Instant,
+    retain_targets: bool,
 ) -> Result<Ia2Result, String> {
     if Instant::now() >= deadline {
         return Ok(Ia2Result {
@@ -244,14 +266,10 @@ pub(crate) fn walk_firefox_with_deadline(
             ..Default::default()
         });
     }
+    crate::uia::ensure_com_initialized()?;
+    let accessible = accessible_root(hwnd)
+        .map_err(|error| format!("AccessibleObjectFromWindow failed: {error}"))?;
     unsafe {
-        let mut raw = std::ptr::null_mut();
-        AccessibleObjectFromWindow(hwnd, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut raw)
-            .map_err(|e| format!("AccessibleObjectFromWindow failed: {e}"))?;
-        if raw.is_null() {
-            return Err("AccessibleObjectFromWindow returned no object".to_string());
-        }
-        let accessible = IAccessible::from_raw(raw);
         let mut result = Ia2Result::default();
         let mut budget = WalkBudget {
             visited: 0,
@@ -265,10 +283,94 @@ pub(crate) fn walk_firefox_with_deadline(
             &mut result,
             &mut budget,
             0,
+            retain_targets,
         );
         result.truncated |= budget.truncated;
         Ok(result)
     }
+}
+
+fn accessible_root(hwnd: HWND) -> windows::core::Result<IAccessible> {
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(hwnd, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut raw)?;
+        if raw.is_null() {
+            return Err(windows::Win32::Foundation::E_POINTER.into());
+        }
+        Ok(IAccessible::from_raw(raw))
+    }
+}
+
+pub(crate) fn matches_point(node: &crate::state::ElementNode, x: i32, y: i32) -> bool {
+    fn hit_test(node: &crate::state::ElementNode, x: i32, y: i32) -> windows::core::Result<bool> {
+        let Some(reference) = &node.ia2_target else {
+            return Ok(false);
+        };
+        let target = reference.resolve()?;
+        let state = live_state(&target)?;
+        if !can_act(state) || !matches_identity(&target, node, state) {
+            return Ok(false);
+        }
+        let identity = target.cast::<IUnknown>()?;
+        let mut current = accessible_root(HWND(node.owner_handle as *mut _))?;
+        for _ in 0..MAX_DEPTH {
+            let hit = unsafe { current.accHitTest(x, y)? };
+            if current.cast::<IUnknown>()? == identity {
+                return Ok(variant_type(&hit) == VT_I4 || variant_type(&hit) == VT_DISPATCH);
+            }
+            let Some(child) = dispatch_from_variant(&hit) else {
+                return Ok(false);
+            };
+            current = child.cast()?;
+        }
+        Ok(false)
+    }
+    crate::uia::ensure_com_initialized().is_ok() && hit_test(node, x, y).unwrap_or(false)
+}
+
+pub(crate) fn live_state(accessible: &IAccessible) -> windows::core::Result<u32> {
+    unsafe { VariantToUInt32(&accessible.get_accState(&variant_i4(0))?) }
+}
+
+pub(crate) fn can_act(state: u32) -> bool {
+    state & (STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN) == 0
+}
+
+pub(crate) fn matches_identity(
+    accessible: &IAccessible,
+    node: &crate::state::ElementNode,
+    state: u32,
+) -> bool {
+    let child = variant_i4(0);
+    let role = unsafe {
+        accessible
+            .get_accRole(&child)
+            .and_then(|role| VariantToUInt32(&role))
+    };
+    role.is_ok_and(|role| role_name(role, state) == node.control_type)
+        && unsafe { accessible.get_accName(&child) }
+            .unwrap_or_default()
+            .to_string()
+            == node.name
+}
+
+pub(crate) fn has_default_action(accessible: &IAccessible) -> bool {
+    unsafe { accessible.get_accDefaultAction(&variant_i4(0)) }.is_ok_and(|name| !name.is_empty())
+}
+
+pub(crate) fn invoke(accessible: &IAccessible) -> windows::core::Result<()> {
+    unsafe { accessible.accDoDefaultAction(&variant_i4(0)) }
+}
+
+pub(crate) fn read_value(accessible: &IAccessible) -> windows::core::Result<String> {
+    unsafe { accessible.get_accValue(&variant_i4(0)) }.map(|value| value.to_string())
+}
+
+pub(crate) fn write_value(
+    accessible: &IAccessible,
+    value: &windows::core::BSTR,
+) -> windows::core::Result<()> {
+    unsafe { accessible.put_accValue(&variant_i4(0), value) }
 }
 
 #[cfg(test)]

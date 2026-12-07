@@ -75,8 +75,13 @@ pub fn click(params: ClickParams) -> Result<String, String> {
             match pressed {
                 Ok((node, performed)) => {
                     crate::delivery::performed(&performed);
+                    let provider = if node.ia2_target.is_some() {
+                        "Firefox accessibility"
+                    } else {
+                        "UI Automation"
+                    };
                     return Ok(format!(
-                        "Pressed {} through UI Automation ({}).{}",
+                        "Pressed {} through {provider} ({}).{}",
                         describe_node(&node),
                         performed.action,
                         performed.describe()

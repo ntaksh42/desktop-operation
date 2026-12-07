@@ -15,9 +15,11 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::{STATE_SYSTEM_PROTECTED, STATE_SYSTEM_READONLY};
 use windows::core::{BSTR, Interface, Result as WinResult};
 
 use crate::foreground::FrontGuard;
+use crate::ia2;
 use crate::native::{Control, Kind};
 use crate::state::{self, ElementNode, SupportedAction};
 use crate::tool_policy::wait_for_observers;
@@ -415,6 +417,22 @@ fn begin(identity: &ElementNode) {
 /// Performs `action` on a Snapshot element.
 pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performed, String> {
     begin(identity);
+    if identity.ia2_target.is_some() {
+        if !matches!(action, ElementAction::Auto | ElementAction::Invoke) {
+            return Err(format!(
+                "Firefox's accessibility fallback only supports invoking this element. {NOT_SENT}"
+            ));
+        }
+        let (accessible, _) = ready_ia2_element(identity)?;
+        if !ia2::has_default_action(&accessible) {
+            return Err(format!(
+                "Element {} has no default action. {NOT_SENT}",
+                identity.element_id
+            ));
+        }
+        let sent = send(identity.owner_handle, move || ia2::invoke(&accessible))?;
+        return Ok(sent.done("invoke", None));
+    }
     if action == ElementAction::DoubleClick {
         return double_click(identity);
     }
@@ -451,6 +469,36 @@ pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performe
         ElementAction::Collapse => expand(element, identity, Some(false)),
         ElementAction::DoubleClick => unreachable!("double-clicks are handled above"),
     }
+}
+
+fn ready_ia2_element(identity: &ElementNode) -> Result<(IAccessible, u32), String> {
+    let refuse = |reason: &str| {
+        format!(
+            "Element {} ({:?}): {reason}. {NOT_SENT}",
+            identity.element_id, identity.name
+        )
+    };
+    if !identity.owner_is_same() || !window::exists(identity.owner_handle) {
+        return Err(refuse("its owner window is gone"));
+    }
+    if !window::is_enabled(window::root_window(identity.owner_handle)) {
+        return Err(refuse("a dialog is blocking its window"));
+    }
+    uia::ensure_com_initialized().map_err(|error| refuse(&error))?;
+    let accessible = identity
+        .ia2_target
+        .as_ref()
+        .and_then(|target| target.resolve().ok())
+        .ok_or_else(|| refuse("the captured accessibility object is gone"))?;
+    let state = ia2::live_state(&accessible)
+        .map_err(|_| refuse("the captured accessibility object no longer responds"))?;
+    if !ia2::matches_identity(&accessible, identity, state) {
+        return Err(refuse("the captured element changed; call Snapshot again"));
+    }
+    if !ia2::can_act(state) {
+        return Err(refuse("the element is disabled or offscreen"));
+    }
+    Ok((accessible, state))
 }
 
 /// Double-clicks an element by posting mouse messages to the window under its
@@ -1121,6 +1169,9 @@ pub fn set_value(
     edit: ValueEdit,
 ) -> Result<WrittenValue, String> {
     begin(identity);
+    if identity.ia2_target.is_some() {
+        return set_ia2_value(identity, text, edit);
+    }
     if let Some(window) = identity.native_window {
         return set_value_native(identity, native_control(identity, window)?, text, edit);
     }
@@ -1229,6 +1280,57 @@ pub fn set_value(
     } else {
         WrittenValue::Different(now)
     })
+}
+
+fn set_ia2_value(
+    identity: &ElementNode,
+    text: &str,
+    edit: ValueEdit,
+) -> Result<WrittenValue, String> {
+    let (accessible, state) = ready_ia2_element(identity)?;
+    if identity.control_type != "edit" || state & STATE_SYSTEM_READONLY != 0 {
+        return Err(format!(
+            "Element {} is not an editable text field. {NOT_SENT}",
+            identity.element_id
+        ));
+    }
+    let secret = state & STATE_SYSTEM_PROTECTED != 0;
+    let wanted = match edit {
+        ValueEdit::Replace => text.to_owned(),
+        _ if secret => {
+            return Err(format!(
+                "Writing to a protected field requires clear=true. {NOT_SENT}"
+            ));
+        }
+        ValueEdit::Append | ValueEdit::Prepend => {
+            let before = ia2::read_value(&accessible)
+                .map_err(|_| format!("The field's current text could not be read. {NOT_SENT}"))?;
+            if edit == ValueEdit::Append {
+                format!("{before}{text}")
+            } else {
+                format!("{text}{before}")
+            }
+        }
+    };
+    let value = BSTR::from(wanted.as_str());
+    let writer = accessible.clone();
+    send(identity.owner_handle, move || {
+        ia2::write_value(&writer, &value)
+    })?;
+    if secret {
+        return Ok(WrittenValue::Hidden);
+    }
+    let mut after = String::new();
+    if poll_until(VERIFY_TIMEOUT, || {
+        ia2::read_value(&accessible).is_ok_and(|actual| {
+            after = actual;
+            after == wanted
+        })
+    }) {
+        Ok(WrittenValue::Confirmed(wanted))
+    } else {
+        Ok(WrittenValue::Different(after))
+    }
 }
 
 /// Sets a slider's position through `RangeValuePattern`. A position is not
