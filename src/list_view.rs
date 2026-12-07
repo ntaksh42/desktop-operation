@@ -510,7 +510,7 @@ mod tests {
             is_modal: false,
             clickable_point: None,
             is_scrollable: false,
-            vertical_scroll_percent: 0.0,
+            scroll_position: Default::default(),
             value: String::new(),
             states: Vec::new(),
             native_window: None,

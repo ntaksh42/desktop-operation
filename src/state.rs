@@ -42,6 +42,13 @@ impl SupportedAction {
     }
 }
 
+/// The cached scroll position on each axis that reports a usable percentage.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollPosition {
+    pub vertical: Option<f64>,
+    pub horizontal: Option<f64>,
+}
+
 /// A single UI element discovered by Snapshot's accessibility-tree walk.
 #[derive(Debug, Clone, Default)]
 pub struct ElementNode {
@@ -75,6 +82,7 @@ pub struct ElementNode {
     pub states: Vec<&'static str>,
     /// `ValuePattern.Value`, shortened; empty for a password field.
     pub value: String,
+    pub scroll_position: ScrollPosition,
     /// The control's own window, when it was read through window messages
     /// because UI Automation could not read it. Such a control is acted on
     /// through its messages too.

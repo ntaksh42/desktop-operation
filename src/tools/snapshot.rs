@@ -837,6 +837,12 @@ fn setting(node: &state::ElementNode) -> String {
     if !node.states.is_empty() {
         text += &format!(", state={}", node.states.join("+"));
     }
+    if let Some(percent) = node.scroll_position.vertical {
+        text += &format!(", scroll={percent:.0}%");
+    }
+    if let Some(percent) = node.scroll_position.horizontal {
+        text += &format!(", scroll_x={percent:.0}%");
+    }
     let value = display_name(&node.value);
     // Many controls repeat their name as their value.
     if !value.is_empty() && value != display_name(&node.name) {
@@ -1150,6 +1156,7 @@ fn raw_to_node(
         has_focus: el.has_keyboard_focus,
         states: el.states.clone(),
         value: el.value.clone(),
+        scroll_position: el.scroll_position,
         native_window: el.native_window,
         list_view: el.list_view,
         ..Default::default()
@@ -1869,7 +1876,7 @@ fn capture_inner(
             {
                 dom_found = true;
                 if let Some(index) = dom_root {
-                    dom_scroll_percent = elements[index].vertical_scroll_percent;
+                    dom_scroll_percent = elements[index].scroll_position.vertical.unwrap_or(0.0);
                 }
             }
 
@@ -1916,10 +1923,10 @@ fn capture_inner(
                 .and_then(|node| clip_node_to_rect(node, owner_bounds.as_ref())) else {
                     continue;
                 };
-                if is_interactive_type && el.is_enabled && window_accepts_input && !el.is_offscreen
-                {
+                let actionable = el.is_enabled && window_accepts_input && !el.is_offscreen;
+                if is_interactive_type && actionable {
                     local_interactive.push(node);
-                } else if el.is_scrollable && !el.is_offscreen {
+                } else if el.is_scrollable && actionable {
                     local_scrollable.push(node);
                 } else if keep_informative
                     && (collect_text || dom_root.is_some())
@@ -2013,11 +2020,6 @@ fn capture_inner(
             dedupe_stacked_nodes(&mut local_interactive);
             local_informative.retain(|node| has_readable_text(&node.name));
             dedupe_stacked_nodes(&mut local_informative);
-            // Scrollable regions nest the same way interactive controls do —
-            // Chromium stacks a legacy-bridge pane and its document at one
-            // point — and an unnamed scroll region gives the model nothing to
-            // aim at that its parent does not already offer.
-            local_scrollable.retain(|node| !node.name.trim().is_empty());
             dedupe_stacked_nodes(&mut local_scrollable);
 
             let owner_root = window::root_window(win.handle);
@@ -3118,6 +3120,21 @@ window \"Calc\"
     }
 
     #[test]
+    fn scroll_position_omits_unavailable_axes_but_keeps_zero() {
+        let mut raw = raw_element((0, 0, 300, 200), None);
+        raw.scroll_position.horizontal = Some(0.0);
+        let node = raw_to_node(&raw, 1, 0, 0, 0).unwrap();
+        let line = format_tree_line(&node, "scroll");
+        assert!(line.contains("scroll_x=0%"), "{line}");
+        assert!(!line.contains("scroll="), "{line}");
+
+        raw.scroll_position.vertical = Some(42.0);
+        let node = raw_to_node(&raw, 1, 0, 0, 0).unwrap();
+        let line = format_tree_line(&node, "scroll");
+        assert!(line.contains("scroll=42%, scroll_x=0%"), "{line}");
+    }
+
+    #[test]
     fn a_named_control_does_not_repeat_its_automation_id() {
         // The name already identifies it, and every line is one the caller
         // has to read.
@@ -3161,7 +3178,7 @@ window \"Calc\"
             has_keyboard_focus: false,
             is_modal: false,
             is_scrollable: false,
-            vertical_scroll_percent: 0.0,
+            scroll_position: state::ScrollPosition::default(),
             value: String::new(),
             states: Vec::new(),
             native_window: None,
