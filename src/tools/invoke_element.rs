@@ -788,7 +788,8 @@ fn text_change_report(
         .map(|state| window_text(state_nodes(state), &state.value_text, owner))
         .unwrap_or_default();
     let blocked = || !window::is_enabled(owner);
-    const BLOCKED: &str = "The window is not taking input until a dialog is answered or its work ends.";
+    const BLOCKED: &str =
+        "The window is not taking input until a dialog is answered or its work ends.";
     // Read again what the caller's Snapshot read: started from a menu, the
     // capture would leave out the window behind it, and with it the ids the
     // caller holds for that window.

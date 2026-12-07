@@ -328,13 +328,12 @@ impl DesktopOperationServer {
             "active_window" | "window" | "window_open" | "open"
         );
         let early = reads_window.then_some(DIALOG_GRACE);
-        let result = match deadline::run_watched(limit, early, move || wait_for::wait_for(params))
-            .await
-        {
-            Outcome::Done(result) => result,
-            Outcome::Panicked(error) => Err(format!("WaitFor tool panicked: {error}")),
-            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
-        };
+        let result =
+            match deadline::run_watched(limit, early, move || wait_for::wait_for(params)).await {
+                Outcome::Done(result) => result,
+                Outcome::Panicked(error) => Err(format!("WaitFor tool panicked: {error}")),
+                Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+            };
         as_call_result(result, audit)
     }
 

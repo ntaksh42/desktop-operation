@@ -348,10 +348,7 @@ pub(crate) fn matches_identity(
             .and_then(|role| VariantToUInt32(&role))
     };
     role.is_ok_and(|role| role_name(role, state) == node.control_type)
-        && unsafe { accessible.get_accName(&child) }
-            .unwrap_or_default()
-            .to_string()
-            == node.name
+        && unsafe { accessible.get_accName(&child) }.unwrap_or_default() == node.name
 }
 
 pub(crate) fn has_default_action(accessible: &IAccessible) -> bool {
