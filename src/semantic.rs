@@ -119,6 +119,12 @@ pub struct Performed {
     pub blocked: bool,
     /// The title of the dialog it waits on, when one was found.
     pub dialog: Option<String>,
+    /// The application had not finished the action, and its window stopped
+    /// answering while it works on it.
+    pub busy: bool,
+    /// The items of a combo box list that opened, when its list is read
+    /// through window messages and so shows no controls of its own.
+    pub items: Vec<String>,
 }
 
 impl Performed {
@@ -154,9 +160,34 @@ impl Performed {
                 None => " The window stopped taking input, but no dialog of it was found; the application may be busy."
                     .to_string(),
             };
+        } else if self.busy {
+            text += BUSY;
+        }
+        if !self.items.is_empty() {
+            text += &describe_items(&self.items);
         }
         text
     }
+}
+
+/// How many items of an opened combo box list are named.
+const ITEMS_SHOWN: usize = 20;
+
+fn describe_items(items: &[String]) -> String {
+    let listed: Vec<String> = items
+        .iter()
+        .take(ITEMS_SHOWN)
+        .map(|item| format!("{item:?}"))
+        .collect();
+    format!(
+        " Its items: {}{}. Choose one with Type(clear=true) and the item's text.",
+        listed.join(", "),
+        if items.len() > ITEMS_SHOWN {
+            ", ..."
+        } else {
+            ""
+        }
+    )
 }
 
 /// Names windows that opened, for a tool's message.
@@ -174,8 +205,17 @@ const READY_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long to wait for a state change to show.
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
+/// How long a tab that refused UI Automation's selection gets to show it
+/// took after all, before it is clicked.
+const TAB_SETTLE: Duration = Duration::from_millis(150);
 /// How long a pattern call may run without returning or opening a window.
-const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a pattern call runs before a window that stopped answering is
+/// taken to be busy with it.
+const BUSY_AFTER: Duration = Duration::from_millis(800);
+/// How long the window gets to answer that check.
+const BUSY_PROBE: Duration = Duration::from_millis(100);
+const BUSY: &str = " The application is still carrying it out: its window does not answer until that ends. Wait for its result (WaitFor) before acting on it again.";
 const CALL_POLL: Duration = Duration::from_millis(30);
 /// How long a window that stopped taking input gets to show its dialog.
 const DIALOG_SETTLE: Duration = Duration::from_millis(1500);
@@ -267,13 +307,14 @@ struct Sent {
     blocked: bool,
     dialog: Option<String>,
     menu_opened: bool,
+    busy: bool,
 }
 
 impl Sent {
     /// Whether the application went on to something else, so that the control
     /// acted on can no longer be expected to show a result.
     fn moved_on(&self) -> bool {
-        self.menu_opened || self.blocked || !self.opened.is_empty()
+        self.menu_opened || self.blocked || self.busy || !self.opened.is_empty()
     }
 
     fn done(self, action: &'static str, state: Option<&'static str>) -> Performed {
@@ -284,6 +325,8 @@ impl Sent {
             opened: self.opened,
             blocked: self.blocked,
             dialog: self.dialog,
+            busy: self.busy,
+            items: Vec::new(),
         }
     }
 }
@@ -328,6 +371,7 @@ impl OpenedWindows {
             // A window that closed is not blocked.
             blocked: window::exists(self.root) && !window::is_enabled(self.root),
             dialog: None,
+            busy: false,
             menu_opened: self.before_menus.as_ref().is_some_and(|before| {
                 crate::native::context_menus(self.root)
                     .iter()
@@ -412,6 +456,36 @@ pub(crate) fn has_unfinished_call(pid: u32) -> bool {
 /// as having an unfinished call until it is, so that the windows of the
 /// process are read through their messages meanwhile.
 pub(crate) fn answers_ui_automation(handle: isize, wait: Duration) -> bool {
+    ask_within(handle, wait, move |automation| {
+        let window = windows::Win32::Foundation::HWND(handle as *mut _);
+        // A window that refuses the question answers it, too.
+        let _ = unsafe { automation.ElementFromHandle(window) }
+            .and_then(|element| unsafe { element.CurrentName() });
+    })
+    .is_some()
+}
+
+/// Runs `question` against the window `handle`'s application on a thread of
+/// its own, and returns its answer when it comes within `wait`. When it does
+/// not, the process counts as having an unfinished call until it does (see
+/// [`answers_ui_automation`]), and this returns `None`.
+pub(crate) fn ask_within<T: Send + 'static>(
+    handle: isize,
+    wait: Duration,
+    question: impl FnOnce(&windows::Win32::UI::Accessibility::IUIAutomation) -> T + Send + 'static,
+) -> Option<T> {
+    ask_within_counting(handle, wait, true, question)
+}
+
+/// [`ask_within`], counting the process as having an unfinished call on a
+/// timeout only when `count`: a question held up in this process, by a
+/// provider that runs here, does not hold the application's other requests.
+pub(crate) fn ask_within_counting<T: Send + 'static>(
+    handle: isize,
+    wait: Duration,
+    count: bool,
+    question: impl FnOnce(&windows::Win32::UI::Accessibility::IUIAutomation) -> T + Send + 'static,
+) -> Option<T> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let pid = window::process_id(handle);
@@ -422,14 +496,10 @@ pub(crate) fn answers_ui_automation(handle: isize, wait: Duration) -> bool {
     let (sender, receiver) = channel();
     let (thread_done, thread_counted) = (Arc::clone(&done), Arc::clone(&counted));
     std::thread::spawn(move || {
-        let answered = ComApartment::enter().is_ok_and(|_com| {
-            uia::create_automation().is_ok_and(|automation| {
-                let window = windows::Win32::Foundation::HWND(handle as *mut _);
-                // A window that refuses the question answers it, too.
-                let _ = unsafe { automation.ElementFromHandle(window) }
-                    .and_then(|element| unsafe { element.CurrentName() });
-                true
-            })
+        let answer = ComApartment::enter().ok().and_then(|_com| {
+            uia::create_automation()
+                .ok()
+                .map(|automation| question(&automation))
         });
         let mut unfinished = UNFINISHED_CALLS
             .lock()
@@ -441,19 +511,19 @@ pub(crate) fn answers_ui_automation(handle: isize, wait: Duration) -> bool {
             unfinished.swap_remove(index);
         }
         drop(unfinished);
-        let _ = sender.send(answered);
+        let _ = sender.send(answer);
     });
     match receiver.recv_timeout(wait) {
-        Ok(answered) => answered,
+        Ok(answer) => answer,
         Err(_) => {
             let mut unfinished = UNFINISHED_CALLS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !done.load(Ordering::Relaxed) {
+            if count && !done.load(Ordering::Relaxed) {
                 counted.store(true, Ordering::Relaxed);
                 unfinished.push(pid);
             }
-            false
+            None
         }
     }
 }
@@ -500,7 +570,8 @@ fn send_watched_with(
         drop(unfinished);
         let _ = sender.send(result);
     });
-    let deadline = Instant::now() + CALL_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + CALL_TIMEOUT;
     loop {
         match receiver.recv_timeout(CALL_POLL) {
             Ok(Ok(())) => {
@@ -520,6 +591,18 @@ fn send_watched_with(
             Err(RecvTimeoutError::Timeout) => {
                 if watch.look().moved_on() {
                     return Ok(watch.settled());
+                }
+                // An application that does the work in the call itself does
+                // not return from it, nor answer anything else, until the
+                // work ends: opening a document can take many seconds.
+                if started.elapsed() >= BUSY_AFTER
+                    && window::exists(watch.root)
+                    && !window::is_responding(watch.root, BUSY_PROBE)
+                {
+                    return Ok(Sent {
+                        busy: true,
+                        ..watch.look()
+                    });
                 }
                 if Instant::now() >= deadline {
                     return Err(format!(
@@ -565,6 +648,17 @@ pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performe
     }
     if action == ElementAction::DoubleClick {
         return double_click(identity);
+    }
+    if let Some((list, row)) = list_row(identity) {
+        return perform_list_row(identity, list, row, action);
+    }
+    if let Some((tree, item)) = tree_item(identity) {
+        return perform_tree_item(identity, tree, item, action);
+    }
+    if let Some(window) = identity.native_window
+        && let Some(window) = crate::win32_tree::close_button_of(&identity.runtime_id, window)
+    {
+        return close_window(identity, window, action);
     }
     if let Some(window) = identity.native_window {
         return perform_native(identity, native_control(identity, window)?, action);
@@ -758,13 +852,51 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
     let id = identity.element_id;
     let name = &identity.name;
     let (host, (x, y)) = match identity.native_window {
+        Some(window) if let Some((tree, item)) = tree_item(identity) => {
+            if !identity.owner_is_same() || !window::exists(window) {
+                return Err(refuse(format!("Element {id} ({name:?}) is gone")));
+            }
+            // The first press of a double-click selects the item.
+            if crate::tree_view::selected_item(tree) != Some(item) {
+                crate::tree_view::select_item(tree, item).map_err(refuse)?;
+                std::thread::sleep(SELECTION_SETTLE);
+            }
+            let rect = crate::tree_view::item_rect(tree, item).ok_or_else(|| {
+                refuse(format!(
+                    "Element {id} ({name:?}) is not in the tree any more"
+                ))
+            })?;
+            (
+                window,
+                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
+            )
+        }
+        Some(window) if let Some((list, row)) = list_row(identity) => {
+            if !identity.owner_is_same() || !window::exists(window) {
+                return Err(refuse(format!("Element {id} ({name:?}) is gone")));
+            }
+            let rect = crate::list_view::row_rect(list, row).ok_or_else(|| {
+                refuse(format!(
+                    "Element {id} ({name:?}) is not in the list any more"
+                ))
+            })?;
+            // The first press of a double-click selects the row.
+            if crate::list_view::is_row_selected(list, row) != Some(true) {
+                crate::list_view::select_row(list, row).map_err(refuse)?;
+                std::thread::sleep(SELECTION_SETTLE);
+            }
+            (
+                window,
+                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
+            )
+        }
         Some(window) => {
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name:?}) is gone")));
             }
-            let rect = window::get_window_rect(window)
+            let (left, top, width, height) = window::get_window_rect(window)
                 .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is gone")))?;
-            (window, ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2))
+            (window, (left + width / 2, top + height / 2))
         }
         None => {
             let automation = client().map_err(refuse)?;
@@ -795,10 +927,24 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
                 // doing so, drop a double-click that came in between.
                 std::thread::sleep(SELECTION_SETTLE);
             }
-            (
-                host,
-                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
-            )
+            // A row reaches as far as its columns do, past what its window
+            // shows: its middle is taken in the part that shows.
+            let (left, top, right, bottom) = window::get_window_rect(host)
+                .map(|(left, top, width, height)| {
+                    (
+                        rect.left.max(left),
+                        rect.top.max(top),
+                        rect.right.min(left + width),
+                        rect.bottom.min(top + height),
+                    )
+                })
+                .unwrap_or((rect.left, rect.top, rect.right, rect.bottom));
+            if right <= left || bottom <= top {
+                return Err(refuse(format!(
+                    "Element {id} ({name:?}) is scrolled out of view, so there is nothing to double-click"
+                )));
+            }
+            (host, ((left + right) / 2, (top + bottom) / 2))
         }
     };
     let root = window::root_window(identity.owner_handle);
@@ -870,6 +1016,48 @@ fn click_native_button(
 ) -> Option<Result<Sent, String>> {
     let button = Control::of(element).filter(|control| control.kind == Kind::Button)?;
     Some(click_and_watch(button, owner))
+}
+
+/// Presses the close button of `window`, read through window messages, with
+/// the command its title bar sends.
+fn close_window(
+    identity: &ElementNode,
+    window: windows::Win32::Foundation::HWND,
+    action: ElementAction,
+) -> Result<Performed, String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    let id = identity.element_id;
+    let name = &identity.name;
+    if !matches!(action, ElementAction::Auto | ElementAction::Invoke) {
+        return Err(format!(
+            "Element {id} ({name:?}) can only be pressed. {NOT_SENT}"
+        ));
+    }
+    if !window::exists(window.0 as isize) || !identity.owner_is_same() {
+        return Err(format!("Element {id} ({name:?}) is gone. {NOT_SENT}"));
+    }
+    let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
+    unsafe {
+        PostMessageW(
+            Some(window),
+            WM_SYSCOMMAND,
+            WPARAM(SC_CLOSE as usize),
+            LPARAM(0),
+        )
+    }
+    .map_err(|error| {
+        format!("Element {id} ({name:?}) could not be pressed: {error}. {NOT_SENT}")
+    })?;
+    let mut sent = Sent::default();
+    poll_until(POSTED_CLICK_SETTLE, || {
+        sent = watch.look();
+        sent.moved_on() || watch.closed()
+    });
+    if sent.moved_on() {
+        sent = watch.settled();
+    }
+    Ok(sent.done("invoke", None))
 }
 
 fn click_and_watch(button: Control, owner: isize) -> Result<Sent, String> {
@@ -957,14 +1145,33 @@ fn select(
         Some(sent) => sent?,
         None => {
             let call = item.clone();
-            send(identity.owner_handle, move || unsafe {
+            let sent = send(identity.owner_handle, move || unsafe {
                 if add {
                     call.AddToSelection()
                 } else {
                     call.Select()
                 }
-            })
-            .map_err(|error| refused_if_unselected(error, &selected, identity))?
+            });
+            match sent {
+                Ok(sent) => sent,
+                // An application can answer the call with an error and
+                // still select the item, as some tab controls do for a tab
+                // that was selected already.
+                Err(_) if !add && selected() == Ok(true) => {
+                    return Ok(Sent::default().done("select", Some("selected")));
+                }
+                Err(error) => {
+                    // Some tab controls refuse UI Automation's selection and
+                    // take only a click on the tab, and show a click at once.
+                    let is_tab = identity.control_type == "tabitem";
+                    let settle = if is_tab { TAB_SETTLE } else { VERIFY_TIMEOUT };
+                    let refused = refused_if_unselected(error, &selected, identity, settle);
+                    if is_tab && refused.contains(NO_UIA_ROUTE) {
+                        return click_tab(element, identity, &selected);
+                    }
+                    return Err(refused);
+                }
+            }
         }
     };
     if let Some(list) = container.filter(|control| control.kind == Kind::ListBox) {
@@ -993,6 +1200,41 @@ fn select(
     }
 }
 
+/// Selects the tab `element` by posting its window a click on it, without the
+/// mouse, and reads back whether it took.
+fn click_tab(
+    element: &IUIAutomationElement,
+    identity: &ElementNode,
+    selected: &impl Fn() -> windows::core::Result<bool>,
+) -> Result<Performed, String> {
+    let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|error| {
+        format!(
+            "The tab could not be located: {}. {NOT_SENT}",
+            error.message()
+        )
+    })?;
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return Err(format!(
+            "Element {} ({:?}) is not shown, so it cannot be clicked. {NOT_SENT}",
+            identity.element_id, identity.name
+        ));
+    }
+    let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    crate::native::post_click(
+        identity.owner_handle,
+        x,
+        y,
+        crate::native::PostedButton::Left,
+    )?;
+    if poll_until(VERIFY_TIMEOUT, || selected() == Ok(true)) {
+        return Ok(Sent::default().done("click", Some("selected")));
+    }
+    Err(format!(
+        "Element {} ({:?}) refused UI Automation's selection, and a click posted on it did not select it either. {WAS_SENT}",
+        identity.element_id, identity.name
+    ))
+}
+
 /// A selection the application answered with an error, as some tab controls
 /// do, said nothing about whether it took. When the item is still not
 /// selected once it settles, it did not: nothing changed, and the caller may
@@ -1001,6 +1243,7 @@ fn refused_if_unselected(
     error: String,
     selected: &impl Fn() -> windows::core::Result<bool>,
     identity: &ElementNode,
+    settle: Duration,
 ) -> String {
     // A call that timed out or ended without a result may still be carried
     // out later; only one the application answered with an error is over.
@@ -1008,7 +1251,7 @@ fn refused_if_unselected(
         return error;
     }
     let mut now = Ok(false);
-    poll_until(VERIFY_TIMEOUT, || {
+    poll_until(settle, || {
         now = selected();
         now != Ok(false)
     });
@@ -1231,6 +1474,117 @@ fn check_name(state: isize) -> &'static str {
 /// [`perform`] on a control read through window messages: its click message
 /// for a button, check box or radio button, and the drop-down messages for a
 /// combo box.
+/// The list view and row of a list view row read through window messages.
+fn list_row(identity: &ElementNode) -> Option<(windows::Win32::Foundation::HWND, usize)> {
+    let list = identity.list_view?;
+    if !crate::win32_tree::read_here(&identity.runtime_id) {
+        return None;
+    }
+    let row = crate::list_view::row_of(&identity.automation_id)?;
+    Some((windows::Win32::Foundation::HWND(list as *mut _), row))
+}
+
+/// The tree view and item of a tree view item read through window messages.
+fn tree_item(identity: &ElementNode) -> Option<(windows::Win32::Foundation::HWND, isize)> {
+    let tree = windows::Win32::Foundation::HWND(identity.native_window? as *mut _);
+    if !crate::win32_tree::read_here(&identity.runtime_id) || identity.control_type != "treeitem" {
+        return None;
+    }
+    Some((tree, crate::tree_view::item_of(&identity.runtime_id)?))
+}
+
+/// [`perform_native`] on a tree view item: it is selected, expanded or
+/// collapsed with the tree view's own messages.
+fn perform_tree_item(
+    identity: &ElementNode,
+    tree: windows::Win32::Foundation::HWND,
+    item: isize,
+    action: ElementAction,
+) -> Result<Performed, String> {
+    use ElementAction as A;
+    let id = identity.element_id;
+    let name = &identity.name;
+    if !window::exists(tree.0 as isize) || !identity.owner_is_same() {
+        return Err(format!("Element {id} ({name:?}) is gone. {NOT_SENT}"));
+    }
+    let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
+    match action {
+        A::Auto | A::Select | A::AddToSelection | A::Invoke => {
+            const ACTION: &str = "select";
+            if crate::tree_view::selected_item(tree) == Some(item) {
+                return Ok(already(ACTION, "selected"));
+            }
+            crate::tree_view::select_item(tree, item).map_err(|error| {
+                format!("Element {id} ({name:?}) was not selected: {error}. {NOT_SENT}")
+            })?;
+            if poll_until(VERIFY_TIMEOUT, || {
+                crate::tree_view::selected_item(tree) == Some(item)
+            }) {
+                Ok(watch.look().done(ACTION, Some("selected")))
+            } else {
+                Err(format!(
+                    "Element {id} ({name:?}) is still not selected: the tree did not keep it. {WAS_SENT}"
+                ))
+            }
+        }
+        A::Expand | A::Collapse => {
+            const ACTION: &str = "expand_collapse";
+            let open = action == A::Expand;
+            let state = |open| if open { "expanded" } else { "collapsed" };
+            if crate::tree_view::is_expanded(tree, item) == Some(open) {
+                return Ok(already(ACTION, state(open)));
+            }
+            crate::tree_view::expand_item(tree, item, open).map_err(|error| {
+                format!("Element {id} ({name:?}) was not changed: {error}. {NOT_SENT}")
+            })?;
+            match crate::tree_view::is_expanded(tree, item) {
+                Some(now) if now == open => Ok(watch.look().done(ACTION, Some(state(now)))),
+                _ => Err(format!(
+                    "Element {id} ({name:?}) is still not {}. {WAS_SENT}",
+                    state(open)
+                )),
+            }
+        }
+        _ => Err(unsupported(identity, action_name(action))),
+    }
+}
+
+/// [`perform_native`] on a list view row: it is selected the way a click on it
+/// selects it.
+fn perform_list_row(
+    identity: &ElementNode,
+    list: windows::Win32::Foundation::HWND,
+    row: usize,
+    action: ElementAction,
+) -> Result<Performed, String> {
+    use ElementAction as A;
+    const ACTION: &str = "select";
+    let id = identity.element_id;
+    let name = &identity.name;
+    if !matches!(action, A::Auto | A::Select | A::AddToSelection) {
+        return Err(unsupported(identity, action_name(action)));
+    }
+    if !window::exists(list.0 as isize) || !identity.owner_is_same() {
+        return Err(format!("Element {id} ({name:?}) is gone. {NOT_SENT}"));
+    }
+    if crate::list_view::is_row_selected(list, row) == Some(true) {
+        return Ok(already(ACTION, "selected"));
+    }
+    let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
+    crate::list_view::select_row(list, row).map_err(|error| {
+        format!("Element {id} ({name:?}) was not selected: {error}. {NOT_SENT}")
+    })?;
+    if poll_until(VERIFY_TIMEOUT, || {
+        crate::list_view::is_row_selected(list, row) == Some(true)
+    }) {
+        Ok(watch.look().done(ACTION, Some("selected")))
+    } else {
+        Err(format!(
+            "Element {id} ({name:?}) is still not selected: the list did not keep it. {WAS_SENT}"
+        ))
+    }
+}
+
 fn perform_native(
     identity: &ElementNode,
     control: Control,
@@ -1317,7 +1671,12 @@ fn perform_native(
                 return Ok(already(ACTION, state(open)));
             }
             control.drop_down(open)?;
-            Ok(Sent::default().done(ACTION, Some(state(control.is_dropped_down()?))))
+            let open = control.is_dropped_down()?;
+            let mut performed = Sent::default().done(ACTION, Some(state(open)));
+            if open && control.offers_item_text() {
+                performed.items = control.item_texts(ITEMS_SHOWN + 1);
+            }
+            Ok(performed)
         }
         _ => Err(unsupported(identity, action_name(action))),
     }
@@ -1398,6 +1757,11 @@ fn set_value_native(
             ));
         }
     };
+    if field.is_read_only() {
+        return Err(format!(
+            "Element {id} ({name:?}) is read-only: it shows text but takes none. {NOT_SENT}"
+        ));
+    }
     if field.is_password() {
         if edit != ValueEdit::Replace {
             return Err(format!(
@@ -1880,7 +2244,7 @@ pub fn scroll(
     let scroller = unsafe {
         let walker = automation
             .ControlViewWalker()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error}. {NOT_SENT}"))?;
         loop {
             if let Some(scroller) =
                 pattern::<IUIAutomationScrollPattern>(&element, UIA_ScrollPatternId)
@@ -1896,7 +2260,7 @@ pub fn scroll(
             }
             element = walker.GetParentElement(&element).map_err(|_| {
                 format!(
-                    "Neither element {} ({:?}) nor any container around it can scroll {}",
+                    "Neither element {} ({:?}) nor any container around it can scroll {}. {NOT_SENT}",
                     identity.element_id,
                     identity.name,
                     if horizontal {
@@ -2175,6 +2539,25 @@ unsafe fn describe(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_opened_combo_box_list_names_its_items() {
+        let performed = Performed {
+            action: "expand_collapse",
+            state: Some("expanded"),
+            items: vec!["One".into(), "Two".into()],
+            ..Default::default()
+        };
+        assert!(
+            performed
+                .describe_unhinted()
+                .contains(r#"Its items: "One", "Two"."#)
+        );
+        let many: Vec<String> = (0..=ITEMS_SHOWN).map(|n| n.to_string()).collect();
+        let text = describe_items(&many);
+        assert!(text.contains(r#""19", ..."#));
+        assert!(!text.contains(r#""20""#));
+    }
+
     use super::*;
 
     /// Only errors saying UI Automation could not act let input be posted
@@ -2204,19 +2587,20 @@ mod tests {
         let timed_out =
             format!("The application has not finished the action after 10s. {MAYBE_SENT}");
         assert_eq!(
-            refused_if_unselected(timed_out.clone(), &unselected, &identity),
+            refused_if_unselected(timed_out.clone(), &unselected, &identity, VERIFY_TIMEOUT),
             timed_out
         );
         let refused = refused_if_unselected(
             format!("The application reported: bad parameter. {MAYBE_SENT}"),
             &unselected,
             &identity,
+            VERIFY_TIMEOUT,
         );
         assert!(has_no_uia_route(&refused), "{refused}");
         let selected = || Ok(true);
         let error = format!("The application reported: bad parameter. {MAYBE_SENT}");
         assert_eq!(
-            refused_if_unselected(error.clone(), &selected, &identity),
+            refused_if_unselected(error.clone(), &selected, &identity, VERIFY_TIMEOUT),
             error
         );
     }

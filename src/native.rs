@@ -15,19 +15,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_FINDSTRINGEXACT, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETLBTEXT,
     CB_GETLBTEXTLEN, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWNLIST,
-    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CBS_OWNERDRAWVARIABLE, ES_MULTILINE, GWL_STYLE,
-    GetClassNameW, GetDlgCtrlID, GetParent, GetWindowLongPtrW, IsWindow, LBN_SELCHANGE, LBS_NOTIFY,
-    PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND,
+    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CBS_OWNERDRAWVARIABLE, ES_MULTILINE, ES_READONLY,
+    FindWindowExW, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent, GetWindowLongPtrW, IsWindow,
+    IsWindowVisible, LBN_SELCHANGE, LBS_NOTIFY, PostMessageW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_COMMAND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GCL_STYLE,
     GetClassLongPtrW, GetClientRect, GetWindowThreadProcessId, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP,
 };
+use windows::core::PCWSTR;
 
 use crate::semantic::{MAYBE_SENT, NOT_SENT, ValueEdit};
 
-const MESSAGE_TIMEOUT_MS: u32 = 5_000;
+/// How long a control gets to answer one message. An application that takes
+/// longer is stuck for the caller, who is told so instead of kept waiting.
+const MESSAGE_TIMEOUT_MS: u32 = 1_500;
 
 /// The kinds of control this module knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +145,16 @@ impl Control {
     /// hears of it: the file dialogs keep the name to save under from those
     /// and ignore a text set on the combo box itself.
     pub fn combo_field(self) -> Option<Self> {
-        if self.kind != Kind::ComboBox || self.is_fixed_list() {
+        if self.kind != Kind::ComboBox {
+            return None;
+        }
+        // The list of an extended combo box (`ComboBoxEx32`, as in the
+        // older file dialogs) is a fixed list with the extended box's text
+        // field inside it, which the combo box does not report as its own.
+        if let Some(field) = self.edit_child() {
+            return Some(field);
+        }
+        if self.is_fixed_list() {
             return None;
         }
         let mut info = COMBOBOXINFO {
@@ -149,10 +162,33 @@ impl Control {
             ..Default::default()
         };
         unsafe { GetComboBoxInfo(self.window, &mut info) }.ok()?;
-        (!info.hwndItem.0.is_null()).then_some(Self {
+        (!info.hwndItem.0.is_null() && info.hwndItem != self.window).then_some(Self {
             kind: Kind::Edit,
             window: info.hwndItem,
         })
+    }
+
+    /// A visible edit control directly inside this control.
+    fn edit_child(self) -> Option<Self> {
+        let class: Vec<u16> = "Edit\0".encode_utf16().collect();
+        let child = unsafe {
+            FindWindowExW(
+                Some(self.window),
+                None,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+            )
+        }
+        .ok()?;
+        (!child.0.is_null() && unsafe { IsWindowVisible(child) }.as_bool()).then_some(Self {
+            kind: Kind::Edit,
+            window: child,
+        })
+    }
+
+    /// Whether this is an edit control that takes no typing.
+    pub fn is_read_only(self) -> bool {
+        self.kind == Kind::Edit && self.style() & ES_READONLY != 0
     }
 
     fn style(self) -> i32 {
@@ -265,7 +301,7 @@ impl Control {
 
     /// Whether a combo box holds nothing but its items, with no text to edit.
     pub fn is_fixed_list(self) -> bool {
-        self.style() & CBS_DROPDOWNLIST == CBS_DROPDOWNLIST
+        self.style() & CBS_DROPDOWNLIST == CBS_DROPDOWNLIST && self.edit_child().is_none()
     }
 
     /// Selects a combo box's item by its exact text, ignoring case. Returns
@@ -448,6 +484,7 @@ pub(crate) fn post_click(
         (down, WPARAM(held as usize)),
         (up, WPARAM(0)),
     ];
+    let captured_before = capture_of(target);
     for (index, (message, wparam)) in messages.into_iter().enumerate() {
         if let Err(error) = unsafe { PostMessageW(Some(target), message, wparam, at) } {
             let sent = if index == 0 { NOT_SENT } else { MAYBE_SENT };
@@ -457,7 +494,58 @@ pub(crate) fn post_click(
             ));
         }
     }
+    if button == PostedButton::Left && captured_before.is_none() {
+        release_press(target, x, y);
+    }
     Ok(target)
+}
+
+/// How long a press posted to an application gets to take hold of the mouse.
+const PRESS_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The window of `window`'s thread that holds the mouse, if one does.
+fn capture_of(window: HWND) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    (!info.hwndCapture.0.is_null()).then_some(info.hwndCapture)
+}
+
+/// Ends a drag that a posted press started. An application that starts
+/// dragging on a press takes hold of the mouse, often in a window it opens
+/// for the drag, and waits for a release that a posted click already sent to
+/// the window under it: the application then takes no input until the real
+/// mouse button goes up. The release is posted again to the window that holds
+/// the mouse, at the point pressed, so that nothing moves, and Escape after it
+/// when that does not end the drag.
+fn release_press(target: HWND, x: i32, y: i32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+    let held = || capture_of(target);
+    let deadline = std::time::Instant::now() + PRESS_SETTLE;
+    let mut holder = held();
+    while holder.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        holder = held();
+    }
+    let Some(holder) = holder else {
+        return;
+    };
+    if let Ok(at) = client_point(holder, x, y) {
+        let _ = unsafe { PostMessageW(Some(holder), WM_LBUTTONUP, WPARAM(0), at) };
+    }
+    if crate::semantic::poll_until(PRESS_SETTLE, || held().is_none()) {
+        return;
+    }
+    if let Some(holder) = held() {
+        let escape = WPARAM(VK_ESCAPE.0 as usize);
+        let _ = unsafe { PostMessageW(Some(holder), WM_KEYDOWN, escape, LPARAM(1)) };
+        let _ = unsafe { PostMessageW(Some(holder), WM_KEYUP, escape, LPARAM(0xC000_0001)) };
+    }
 }
 
 /// Turns the wheel `notches` times at the screen point `(x, y)` inside `host`

@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 use rmcp::schemars;
 use serde::Deserialize;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, UIA_E_TIMEOUT,
-};
+use windows::Win32::UI::Accessibility::UIA_E_TIMEOUT;
 
 use crate::params::{BoolOrString, ListOrString, opt_bool};
 use crate::tools::screenshot;
@@ -116,6 +114,17 @@ fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> b
         x.class_name == "ApplicationFrameWindow" && y.class_name.starts_with("Windows.UI.Core")
     };
     !a.title.is_empty() && a.title == b.title && (frame_and_core(a, b) || frame_and_core(b, a))
+}
+
+/// Whether `candidate` is read along with the window a caller named.
+///
+/// The window that owns the named one is left out: naming a tool window or a
+/// dialog asks for it, not for the application window behind it, and the
+/// owner's controls would only take the scan's time. One application answers
+/// UI Automation one request at a time, so reading the owner as well can
+/// leave the named window unread when the time is up.
+fn related(named: &window::SnapshotWindow, candidate: &window::SnapshotWindow) -> bool {
+    same_application(named, candidate) && !window::owned_by(named.handle, candidate.handle)
 }
 
 /// Most window titles a failed lookup suggests.
@@ -252,9 +261,9 @@ fn select_scan_targets<'a>(
         crate::deadline::involve(target.pid);
         let mut application_windows = vec![target];
         application_windows.extend(
-            windows.iter().filter(|candidate| {
-                candidate.handle != handle && same_application(target, candidate)
-            }),
+            windows
+                .iter()
+                .filter(|candidate| candidate.handle != handle && related(target, candidate)),
         );
         return Ok(application_windows);
     }
@@ -265,9 +274,11 @@ fn select_scan_targets<'a>(
         // half of the frame/core pair, which lives in a different process and
         // is where the controls actually are.
         let mut application_windows = vec![best];
-        application_windows.extend(windows.iter().filter(|candidate| {
-            candidate.handle != best.handle && same_application(best, candidate)
-        }));
+        application_windows.extend(
+            windows
+                .iter()
+                .filter(|candidate| candidate.handle != best.handle && related(best, candidate)),
+        );
         return Ok(application_windows);
     }
 
@@ -436,6 +447,13 @@ fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, Str
     Ok(retain(result))
 }
 
+/// Begins the note naming the windows read through their window messages.
+pub(crate) const READ_BY_MESSAGES: &str = "Read through window messages";
+
+/// How long an action may scan a window, so that the scan, the action and
+/// reading its effect fit in the call's limit (`deadline::BASE_LIMIT`).
+const ACTION_SCAN_BUDGET_MS: u64 = 1200;
+
 /// A capture of the application owning `handle` that gives its controls ids,
 /// for an action reporting the controls it brought up. Only the counts are
 /// rendered: the caller reads the node lists.
@@ -443,6 +461,7 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
     let params = SnapshotParams {
         use_dom: Some(BoolOrString::Bool(state::last_used_dom(handle))),
         summary: Some(BoolOrString::Bool(true)),
+        timeout_ms: Some(ACTION_SCAN_BUDGET_MS),
         ..Default::default()
     };
     capture_inner(
@@ -452,6 +471,36 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
         None,
         Duration::ZERO,
     )
+}
+
+/// How old a kept read of a window may be for an action to name its control
+/// from it rather than read the window again.
+const RECENT_READ: Duration = Duration::from_secs(3);
+
+/// The kept read of the window whose title fuzzily matches `query`, or of the
+/// latest Snapshot's window, when it is recent, read to the end, and nothing
+/// has come up since that it would leave out: no window of the application
+/// opened, and no dialog blocks it.
+pub(crate) fn recent_read_of(query: Option<&str>) -> Option<state::DesktopState> {
+    let handle = match query {
+        Some(query) => {
+            find_window(query, &window::list_snapshot_windows())
+                .ok()?
+                .handle
+        }
+        None => state::latest_target()?,
+    };
+    let kept = state::kept_state_of(handle)?;
+    let fresh = kept
+        .taken_at
+        .is_some_and(|taken| taken.elapsed() < RECENT_READ);
+    if !fresh || !kept.partly_read.is_empty() || !window::is_enabled(handle) {
+        return None;
+    }
+    let shown_since = window::titled_windows_of(window::process_id(handle))
+        .iter()
+        .any(|shown| !kept.windows.contains(&shown.handle));
+    (!shown_since).then_some(kept)
 }
 
 /// Like [`capture_window_with_ids`], for the window whose title fuzzily
@@ -477,6 +526,7 @@ pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<Snaps
         window: query.map(str::to_string),
         use_dom: Some(BoolOrString::Bool(use_dom)),
         summary: Some(BoolOrString::Bool(true)),
+        timeout_ms: Some(ACTION_SCAN_BUDGET_MS),
         ..Default::default()
     };
     capture_inner(
@@ -490,8 +540,17 @@ pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<Snaps
 
 /// Keeps a capture's element ids, as a Snapshot of its windows does.
 pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
+    // Controls of kinds window messages cannot read have no id in any read,
+    // so they make no window partly read.
+    let partly_read = if result.actionable_complete {
+        Vec::new()
+    } else {
+        result.scanned_windows.clone()
+    };
     state::set_state(state::DesktopState {
         generation: result.generation,
+        partly_read,
+        taken_at: Some(Instant::now()),
         windows: result.scanned_windows,
         whole_desktop: result.whole_desktop,
         interactive_nodes: result.interactive_nodes,
@@ -519,6 +578,8 @@ const CHROMIUM_PAGE_HOST: &str = "Chrome Legacy Window";
 #[allow(clippy::large_enum_variant)] // short-lived result; avoid an allocation on each window walk
 enum WalkWindowResult {
     Success((uia::RawElement, Vec<uia::RawElement>)),
+    /// UI Automation read the window until the scan's time ran out.
+    Partial((uia::RawElement, Vec<uia::RawElement>)),
     /// UI Automation could not read the window, and its standard controls
     /// were read through their window messages instead.
     Win32(crate::win32_tree::Win32Read),
@@ -531,9 +592,11 @@ enum WalkWindowResult {
 }
 
 /// Least time one window's walk is allowed when a capture is about a single
-/// application. A slow provider's complete tree late beats none: it is
-/// reported as an overrun instead of being cut off.
-const SINGLE_WINDOW_GRACE: Duration = Duration::from_secs(15);
+/// application. A slow provider's complete tree a little late beats none: it
+/// is reported as an overrun instead of being cut off. A provider that takes
+/// longer than this is stuck, and the window is read through its window
+/// messages instead.
+const SINGLE_WINDOW_GRACE: Duration = Duration::from_millis(2500);
 
 /// Maximum time a window gets to answer the responsiveness probe.
 const MAX_RESPONSE_WAIT: Duration = Duration::from_millis(500);
@@ -542,6 +605,27 @@ const STALLED_RESPONSE_WAIT: Duration = Duration::from_millis(300);
 /// How long a dialog, or a window one blocks, gets to answer UI Automation
 /// before its controls are read through their window messages instead.
 const MODAL_PROBE_WAIT: Duration = Duration::from_millis(600);
+
+/// The share of what is left of the scan that UI Automation gets for such a
+/// window once it answered the probe; the rest is for its window messages.
+const MODAL_UIA_SHARE: f32 = 0.6;
+
+/// The share of what is left of the scan that UI Automation gets for any
+/// other window; the rest is for its window messages when it takes longer.
+const UIA_SHARE: f32 = 0.9;
+
+/// Most time a walk may run past the scan's deadline when the capture is
+/// about one application (see [`SINGLE_WINDOW_GRACE`]), so that the call
+/// still answers within three seconds.
+const GRACE_PAST_DEADLINE: Duration = Duration::from_millis(400);
+
+/// The share of a walk's wait after which a window read one level at a time
+/// stops asking, so that what it read arrives before the wait ends.
+const LEVEL_WALK_SHARE: f32 = 0.9;
+
+/// How long an application whose walk did not come back gets to answer
+/// another request, before its windows are read through their messages.
+const UNANSWERED_PROBE: Duration = Duration::from_millis(300);
 
 /// How long to keep re-enumerating while the foreground window is missing
 /// from the scan list, and how long to wait between attempts.
@@ -579,45 +663,29 @@ fn enumerate_scan_windows(
     }
 }
 
-/// The UIA objects one thread walks windows with.
+/// How a capture walks its windows. Each walk builds its own UIA objects on a
+/// thread of its own (see [`walk_window_with_retry`]).
 struct Walker {
-    automation: IUIAutomation,
-    condition: IUIAutomationCondition,
-    cache_request: IUIAutomationCacheRequest,
     mode: uia::ReadMode,
     allow_native_fallback: bool,
-    /// The whole-subtree condition and cache request browser DOM capture
-    /// walks with, when `use_dom` asked for it.
-    dom: Option<(IUIAutomationCondition, IUIAutomationCacheRequest)>,
+    collect_text: bool,
+    /// Whether a browser's window is walked through its whole DOM subtree.
+    use_dom: bool,
 }
 
 impl Walker {
-    fn new(use_dom: bool, collect_text: bool, mode: uia::ReadMode) -> Result<Self, String> {
-        let automation = uia::create_automation().map_err(|e| e.to_string())?;
-        let condition =
-            uia::build_condition(&automation, collect_text).map_err(|e| e.to_string())?;
-        let cache_request =
-            uia::build_cache_request(&automation, &condition, mode).map_err(|e| e.to_string())?;
-        let dom = if use_dom {
-            let dom_condition = uia::build_dom_condition(&automation).map_err(|e| e.to_string())?;
-            let dom_cache_request = uia::build_cache_request(&automation, &dom_condition, mode)
-                .map_err(|e| e.to_string())?;
-            Some((dom_condition, dom_cache_request))
-        } else {
-            None
-        };
-        Ok(Self {
-            automation,
-            condition,
-            cache_request,
+    fn new(use_dom: bool, collect_text: bool, mode: uia::ReadMode) -> Self {
+        Self {
             mode,
             allow_native_fallback: collect_text && mode == uia::ReadMode::Snapshot,
-            dom,
-        })
+            collect_text,
+            use_dom,
+        }
     }
 
     /// Walks the window `handle` — through the DOM condition when `browser`
-    /// and one was built — and says whether the walk finished past `deadline`.
+    /// and the capture asked for it — and says whether the walk finished past
+    /// `deadline`.
     fn walk(
         &self,
         (handle, browser): (isize, bool),
@@ -625,13 +693,9 @@ impl Walker {
         grace: Duration,
         max_retries: u32,
     ) -> (WalkWindowResult, bool) {
-        let (condition, cache_request) = match &self.dom {
-            Some((condition, cache_request)) if browser => (condition, cache_request),
-            _ => (&self.condition, &self.cache_request),
-        };
         let result = walk_window_with_retry(
             self,
-            (condition, cache_request),
+            self.use_dom && browser,
             HWND(handle as *mut _),
             deadline,
             grace,
@@ -674,9 +738,8 @@ fn walk_scan_targets(
             (win.handle, win.is_browser())
         })
         .collect();
+    let walker = Walker::new(use_dom, collect_text, mode);
     if threads <= 1 {
-        uia::ensure_com_initialized()?;
-        let walker = Walker::new(use_dom, collect_text, mode)?;
         return Ok(targets
             .into_iter()
             .map(|target| walker.walk(target, deadline, grace, max_retries))
@@ -690,8 +753,6 @@ fn walk_scan_targets(
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| -> Result<(), String> {
-                    let _com = uia::ComApartment::enter()?;
-                    let walker = Walker::new(use_dom, collect_text, mode)?;
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&target) = targets.get(index) else {
@@ -743,13 +804,12 @@ fn bounded_retry_delay(now: Instant, deadline: Instant, requested: Duration) -> 
 /// backoff (0.5s, 1s, 2s — docs/SPEC.md "Snapshot 性能設計").
 fn walk_window_with_retry(
     walker: &Walker,
-    tree: (&IUIAutomationCondition, &IUIAutomationCacheRequest),
+    dom: bool,
     hwnd: HWND,
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
 ) -> WalkWindowResult {
-    let (condition, cache_request) = tree;
     let mut attempt = 0;
     let mut last_error = None;
     // A UI Automation request would wait for the call before it, which is
@@ -777,7 +837,8 @@ fn walk_window_with_retry(
         return crate::win32_tree::walk_window(hwnd, blocked).map_or_else(
             || {
                 WalkWindowResult::Failed(
-                    "it is still carrying out an earlier action, and answers no UI Automation                      request until that ends"
+                    "it is still carrying out an earlier action, and answers no UI Automation \
+                     request until that ends"
                         .to_string(),
                 )
             },
@@ -794,16 +855,86 @@ fn walk_window_with_retry(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return last_error.map_or(WalkWindowResult::DeadlineExceeded, WalkWindowResult::Failed);
         };
-        let _ = uia::set_scan_timeouts(&walker.automation, remaining, grace);
-        let error = match uia::walk_window(
-            &walker.automation,
-            cache_request,
-            condition,
-            hwnd,
-            walker.mode,
-        ) {
-            Ok(result) => return WalkWindowResult::Success(result),
-            Err(error) => error,
+        // UI Automation's own timeouts bound each request to the window, not
+        // a walk made of many: a provider can take every one of them in time
+        // and still spend many seconds on a large window, and a request of
+        // another program, or of an earlier run of this one, can hold the
+        // application past them. The walk goes out on a thread of its own,
+        // and the window is read through its window messages when it does
+        // not come back in time.
+        let (mode, collect_text) = (walker.mode, walker.collect_text);
+        let wait = remaining.mul_f32(if modal { MODAL_UIA_SHARE } else { UIA_SHARE })
+            + grace.min(GRACE_PAST_DEADLINE);
+        let progress = std::sync::Arc::new(uia::LevelWalk::default());
+        let shared = std::sync::Arc::clone(&progress);
+        // A window read one level at a time can be held up by one element
+        // whose provider runs in this process; the application still answers
+        // other requests then, and is asked whether it does (below).
+        let walked = crate::semantic::ask_within_counting(
+            handle,
+            wait,
+            dom || modal,
+            move |automation| -> windows::core::Result<_> {
+                uia::set_scan_timeouts(automation, wait, Duration::ZERO)?;
+                let window = HWND(handle as *mut core::ffi::c_void);
+                if !dom {
+                    // Stops early enough for the answer to arrive in time.
+                    let stop = Instant::now() + wait.mul_f32(LEVEL_WALK_SHARE);
+                    let complete = uia::walk_window_by_level(
+                        automation,
+                        window,
+                        mode,
+                        collect_text,
+                        stop,
+                        &shared,
+                    )?;
+                    return Ok(shared.read().map(|read| (read, complete)));
+                }
+                // A page's DOM is many small nodes a browser answers quickly
+                // in one piece, and slowly one request at a time.
+                let condition = uia::build_dom_condition(automation)?;
+                let cache_request = uia::build_cache_request(automation, &condition, mode)?;
+                uia::walk_window(automation, &cache_request, &condition, window, mode)
+                    .map(|read| Some((read, true)))
+            },
+        );
+        let error = match walked {
+            Some(Ok(Some((read, true)))) => return WalkWindowResult::Success(read),
+            Some(Ok(Some((read, false)))) => return WalkWindowResult::Partial(read),
+            Some(Ok(None)) => return WalkWindowResult::DeadlineExceeded,
+            Some(Err(error)) => error,
+            None => {
+                let pid = window::process_id(handle);
+                if let Some(element) = progress.asking() {
+                    uia::mark_unanswered(pid, element);
+                }
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_default()
+                    + grace.min(GRACE_PAST_DEADLINE);
+                // The walk did not come back: when the application still
+                // answers, what was read is kept; otherwise its controls are
+                // read through their window messages.
+                if !dom
+                    && !modal
+                    && crate::semantic::answers_ui_automation(handle, left.min(UNANSWERED_PROBE))
+                    && let Some(read) = progress.read()
+                {
+                    return WalkWindowResult::Partial(read);
+                }
+                if walker.allow_native_fallback || modal {
+                    return crate::win32_tree::walk_window(hwnd, !window::is_enabled(handle))
+                        .map_or_else(
+                            || {
+                                WalkWindowResult::Failed(
+                                    "it does not answer UI Automation".to_string(),
+                                )
+                            },
+                            WalkWindowResult::Win32,
+                        );
+                }
+                return WalkWindowResult::DeadlineExceeded;
+            }
         };
         if error.code().0 as u32 == UIA_E_TIMEOUT {
             return if walker.allow_native_fallback
@@ -1110,7 +1241,11 @@ impl Narrowing {
                 } else {
                     format!(" #{}", node.automation_id)
                 };
-                let covered = if *covered { " [covered]" } else { "" };
+                let covered = format!(
+                    "{}{}",
+                    disabled_mark(node),
+                    if *covered { " [covered]" } else { "" }
+                );
                 let id = if node.informative {
                     String::new()
                 } else {
@@ -1149,12 +1284,19 @@ pub(crate) fn control_line(node: &state::ElementNode) -> String {
 
 fn format_informative_line(node: &state::ElementNode) -> String {
     format!(
-        "({},{}) {} \"{}\"",
+        "({},{}) {} \"{}\"{}",
         node.center.0,
         node.center.1,
         node.control_type,
-        display_name(&node.name)
+        display_name(&node.name),
+        disabled_mark(node)
     )
+}
+
+/// Why a control is listed without an id when it is one that is acted on: it
+/// is greyed out, so nothing can act on it until the application enables it.
+fn disabled_mark(node: &state::ElementNode) -> &'static str {
+    if node.disabled { " [disabled]" } else { "" }
 }
 
 /// For each element, whether no other of its window has the same type,
@@ -1774,6 +1916,10 @@ fn capture_inner(
             let hwnd = HWND(win.handle as *mut _);
             let (root_raw, elements) = match walk {
                 WalkWindowResult::Success(result) => result,
+                WalkWindowResult::Partial(result) => {
+                    uia_truncated = true;
+                    result
+                }
                 WalkWindowResult::Win32(read) => {
                     if !read.elements.is_empty() {
                         win32_windows.push(window_name(win));
@@ -2159,15 +2305,15 @@ fn capture_inner(
         && unresponsive_windows.is_empty()
         && unreadable_windows.is_empty()
         && !win32_partial;
-    let actionable_complete = complete
-        || win32_partial
-            && use_ui_tree
-            && !uia_truncated
-            && !ia2_truncated
-            && blocked_windows.is_empty()
-            && hidden_page.is_none()
-            && unresponsive_windows.is_empty()
-            && unreadable_windows.is_empty();
+    // Controls a window read through its messages cannot list have no id,
+    // and a window that stopped responding takes no action, so neither hides
+    // a control that could be acted on.
+    let actionable_complete = use_ui_tree
+        && !uia_truncated
+        && !ia2_truncated
+        && blocked_windows.is_empty()
+        && hidden_page.is_none()
+        && unreadable_windows.is_empty();
     let timeout_ms = scan_options.timeout.as_millis();
     let mut scan_notes = String::new();
     if uia_truncated {
@@ -2201,7 +2347,7 @@ fn capture_inner(
     }
     if !win32_windows.is_empty() {
         scan_notes += &format!(
-            "\nRead through window messages, because UI Automation cannot read them: {}. \
+            "\n{READ_BY_MESSAGES}, because UI Automation cannot read them: {}. \
              Only their standard controls are listed; their ids can be pressed, checked, \
              selected and typed into as usual.{}",
             win32_windows.join(", "),
