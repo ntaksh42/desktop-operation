@@ -115,6 +115,11 @@ pub struct DesktopState {
     pub value_text: Vec<(isize, String)>,
     /// Whether browser windows were read for their page only.
     pub use_dom: bool,
+    /// Windows of `windows` that were not read to the end, so a control that
+    /// can be acted on and is missing here may still have been there.
+    pub partly_read: Vec<isize>,
+    /// When the windows were read.
+    pub taken_at: Option<std::time::Instant>,
 }
 
 impl ElementNode {
@@ -228,8 +233,34 @@ pub(crate) fn combined_state() -> Option<DesktopState> {
             .informative_nodes
             .extend(state.informative_nodes.iter().cloned());
         combined.value_text.extend(state.value_text.iter().cloned());
+        combined.partly_read.extend(&state.partly_read);
     }
+    // A window some kept Snapshot read to the end is known in full.
+    let read_in_full: Vec<isize> = kept
+        .iter()
+        .flat_map(|state| {
+            state
+                .windows
+                .iter()
+                .filter(|window| !state.partly_read.contains(window))
+        })
+        .copied()
+        .collect();
+    combined
+        .partly_read
+        .retain(|window| !read_in_full.contains(window));
     Some(combined)
+}
+
+/// The latest kept Snapshot that read `window` as part of its application,
+/// not of the whole desktop.
+pub(crate) fn kept_state_of(window: isize) -> Option<DesktopState> {
+    state_lock()
+        .iter()
+        .rev()
+        .find(|state| state.windows.contains(&window))
+        .filter(|state| !state.whole_desktop)
+        .cloned()
 }
 
 /// The window the kept Snapshot that read `window` was taken of. A menu or

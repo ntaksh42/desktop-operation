@@ -6,25 +6,26 @@
 //! hands out through `LVM_GETITEMTEXTW`. That message passes a pointer, so the
 //! buffer it points to is placed in the list view's own process.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
-use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
-use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
-};
-use windows::Win32::System::Threading::{
-    IsWow64Process, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::Accessibility::{UIA_ListControlTypeId, UIA_ListItemControlTypeId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, IsWindowVisible};
 use windows::core::BOOL;
 
+use crate::remote_buffer::RemoteBuffer;
 use crate::uia::{MAX_VALUE_CHARS, RawElement};
 use crate::win32_tree::{class_name, rect_of, send};
 
 const LVM_GETITEMCOUNT: u32 = 0x1004;
 const LVM_GETHEADER: u32 = 0x101F;
 const LVM_GETITEMTEXTW: u32 = 0x1073;
+const LVM_GETITEMRECT: u32 = 0x100E;
+const LVM_ENSUREVISIBLE: u32 = 0x1013;
+const LVM_GETTOPINDEX: u32 = 0x1027;
+const LVM_GETCOUNTPERPAGE: u32 = 0x1028;
+const LVM_SETITEMSTATE: u32 = 0x102B;
+const LVM_GETITEMSTATE: u32 = 0x102C;
+const LVIS_FOCUSED: u32 = 0x1;
+const LVIS_SELECTED: u32 = 0x2;
 const HDM_GETITEMCOUNT: u32 = 0x1200;
 
 /// Columns read per row. The first one with text names the row.
@@ -40,12 +41,17 @@ const CELL_CHARS: usize = 260;
 /// The automation id prefix UI Automation gives a list view's rows.
 const ROW_ID_PREFIX: &str = "ListViewItem-";
 
+/// The automation id UI Automation gives row `row`.
+pub(crate) fn row_id(row: usize) -> String {
+    format!("{ROW_ID_PREFIX}{row}")
+}
+
 /// The row a list item's automation id names.
 pub(crate) fn row_of(automation_id: &str) -> Option<usize> {
     automation_id.strip_prefix(ROW_ID_PREFIX)?.parse().ok()
 }
 
-fn is_list_view(window: HWND) -> bool {
+pub(crate) fn is_list_view(window: HWND) -> bool {
     class_name(window)
         .split('.')
         .any(|part| part.eq_ignore_ascii_case("SysListView32"))
@@ -98,6 +104,20 @@ fn list_for(lists: &[(HWND, RECT)], bounds: &RECT) -> Option<HWND> {
         .map(|(list, _)| *list)
 }
 
+/// The smallest list view among `lists` around a row with bounds `row`.
+fn list_around(lists: &[(HWND, RECT)], row: &RECT) -> Option<HWND> {
+    let center_x = (row.left + row.right) / 2;
+    let center_y = (row.top + row.bottom) / 2;
+    lists
+        .iter()
+        .filter(|(_, rect)| {
+            (rect.left..rect.right).contains(&center_x)
+                && (rect.top..rect.bottom).contains(&center_y)
+        })
+        .min_by_key(|(_, rect)| area(rect))
+        .map(|(list, _)| *list)
+}
+
 /// The list a row at `parent` belongs to: the nearest list above it (a list
 /// that groups its rows puts a group between), else its parent.
 fn list_element(elements: &[RawElement], parent: usize) -> usize {
@@ -113,13 +133,14 @@ fn list_element(elements: &[RawElement], parent: usize) -> usize {
 
 /// Names the unnamed rows of the list views among `elements`, read from the
 /// window `window`. A row's other columns, when they hold text, become its
-/// value. Rows that cannot be read keep their empty name.
+/// value, for a named row too. Rows that cannot be read keep what they had.
 pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
     let rows: Vec<(usize, usize, usize)> = elements
         .iter()
         .enumerate()
         .filter(|(_, element)| {
-            element.control_type == UIA_ListItemControlTypeId.0 && element.name.trim().is_empty()
+            element.control_type == UIA_ListItemControlTypeId.0
+                && (element.name.trim().is_empty() || element.value.is_empty())
         })
         .filter_map(|(index, element)| {
             let row = row_of(&element.automation_id)?;
@@ -139,7 +160,12 @@ pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
     }
     let mut readers: Vec<(isize, Option<RowReader>)> = Vec::new();
     for (index, parent, row) in rows {
-        let Some(list) = list_for(&lists, &elements[parent].rect) else {
+        // A list with nothing to scroll is not among the elements, so the
+        // row's parent can be the pane around it; the row itself is inside
+        // its list view.
+        let Some(list) = list_for(&lists, &elements[parent].rect)
+            .or_else(|| list_around(&lists, &elements[index].rect))
+        else {
             continue;
         };
         let reader = match readers
@@ -154,14 +180,16 @@ pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
         };
         let Some(cells) = reader
             .as_ref()
-            .filter(|reader| !reader.unanswered.get())
+            .filter(|reader| !reader.remote.is_unanswered())
             .and_then(|reader| reader.row(row))
         else {
             continue;
         };
         let element = &mut elements[index];
         if let Some((name, rest)) = name_and_rest(&cells) {
-            element.name = name;
+            if element.name.trim().is_empty() {
+                element.name = name;
+            }
             if element.value.is_empty() {
                 element.value = rest.chars().take(MAX_VALUE_CHARS).collect();
             }
@@ -181,6 +209,72 @@ pub(crate) fn row_name(list: isize, row: usize) -> Option<String> {
     name_and_rest(&reader.row(row)?).map(|(name, _)| name)
 }
 
+/// The rows of the list view `list` it shows, at most `limit` of them, as
+/// `(row, name, the other cells)`. Rows with no text are left out.
+pub(crate) fn shown_rows(list: HWND, limit: usize) -> Vec<(usize, String, String)> {
+    let top = send(list, LVM_GETTOPINDEX, 0, 0).unwrap_or(0);
+    // One more row than fits whole: the last one may show in part.
+    let shown = send(list, LVM_GETCOUNTPERPAGE, 0, 0).unwrap_or(limit) + 1;
+    let Some(reader) = RowReader::open(list) else {
+        return Vec::new();
+    };
+    (top..reader.rows.min(top + shown.min(limit)))
+        .filter_map(|row| {
+            let (name, rest) = name_and_rest(&reader.row(row)?)?;
+            Some((row, name, rest))
+        })
+        .collect()
+}
+
+/// Whether row `row` of the list view `list` is selected, `None` when it does
+/// not answer.
+pub(crate) fn is_row_selected(list: HWND, row: usize) -> Option<bool> {
+    send(list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize)
+        .map(|state| state as u32 & LVIS_SELECTED != 0)
+}
+
+/// Makes row `row` the only selected row of the list view `list`, the way a
+/// click on it does, and scrolls it into view. The list view tells its window
+/// of the change itself.
+pub(crate) fn select_row(list: HWND, row: usize) -> Result<(), String> {
+    if !is_list_view(list) {
+        return Err("The list is gone".to_string());
+    }
+    let reader = RowReader::open(list).ok_or("The list could not be read")?;
+    // Every row (-1) loses its selection first.
+    reader.set_state(usize::MAX, 0, LVIS_SELECTED)?;
+    let both = LVIS_SELECTED | LVIS_FOCUSED;
+    reader.set_state(row, both, both)?;
+    let _ = send(list, LVM_ENSUREVISIBLE, row, 0);
+    Ok(())
+}
+
+/// Where row `row` of the list view `list` is on the screen.
+pub(crate) fn row_rect(list: HWND, row: usize) -> Option<RECT> {
+    let reader = RowReader::open(list)?;
+    let mut rect = reader.item_rect(row)?;
+    let mut corners = [
+        windows::Win32::Foundation::POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        windows::Win32::Foundation::POINT {
+            x: rect.right,
+            y: rect.bottom,
+        },
+    ];
+    unsafe {
+        windows::Win32::Graphics::Gdi::MapWindowPoints(Some(list), None, &mut corners);
+    }
+    rect = RECT {
+        left: corners[0].x,
+        top: corners[0].y,
+        right: corners[1].x,
+        bottom: corners[1].y,
+    };
+    Some(rect)
+}
+
 /// The first cell with text, and the cells with text after it joined.
 fn name_and_rest(cells: &[String]) -> Option<(String, String)> {
     let mut filled = cells
@@ -195,17 +289,9 @@ fn name_and_rest(cells: &[String]) -> Option<(String, String)> {
 /// Reads one list view's cells through a buffer in its process.
 struct RowReader {
     list: HWND,
-    process: HANDLE,
-    buffer: *mut core::ffi::c_void,
-    /// Whether the process is 32-bit, which lays `LVITEMW` out with 4-byte
-    /// pointers.
-    narrow: bool,
+    remote: RemoteBuffer,
     columns: usize,
     rows: usize,
-    /// Set when the list view did not answer in time. The message stays in its
-    /// queue and may still write to the buffer, so the buffer is then left in
-    /// place rather than freed.
-    unanswered: std::cell::Cell<bool>,
 }
 
 /// Bytes set aside for `LVITEMW` at the start of the buffer, the cell's text
@@ -216,57 +302,31 @@ impl RowReader {
     fn open(list: HWND) -> Option<Self> {
         let rows = send(list, LVM_GETITEMCOUNT, 0, 0)?;
         let header = send(list, LVM_GETHEADER, 0, 0).unwrap_or(0);
+        // A list view without a header still has its columns, and a column
+        // it does not have reads as empty.
         let columns = if header == 0 {
-            1
+            MAX_COLUMNS
         } else {
-            send(HWND(header as *mut _), HDM_GETITEMCOUNT, 0, 0).map_or(1, |count| {
-                (count as isize).clamp(1, MAX_COLUMNS as isize) as usize
-            })
+            send(HWND(header as *mut _), HDM_GETITEMCOUNT, 0, 0)
+                .filter(|&count| count > 0)
+                .map_or(MAX_COLUMNS, |count| count.min(MAX_COLUMNS))
         };
-        let pid = crate::window::process_id(list.0 as isize);
-        unsafe {
-            let process = OpenProcess(
-                PROCESS_VM_OPERATION
-                    | PROCESS_VM_READ
-                    | PROCESS_VM_WRITE
-                    | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                pid,
-            )
-            .ok()?;
-            let mut wow64 = BOOL(0);
-            let narrow = cfg!(target_pointer_width = "32")
-                || (IsWow64Process(process, &mut wow64).is_ok() && wow64.as_bool());
-            let buffer = VirtualAllocEx(
-                process,
-                None,
-                ITEM_BYTES + CELL_CHARS * 2,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            );
-            if buffer.is_null() {
-                let _ = CloseHandle(process);
-                return None;
-            }
-            Some(Self {
-                list,
-                process,
-                buffer,
-                narrow,
-                columns,
-                rows,
-                unanswered: std::cell::Cell::new(false),
-            })
-        }
+        let remote = RemoteBuffer::open(list, ITEM_BYTES + CELL_CHARS * 2)?;
+        Some(Self {
+            list,
+            remote,
+            columns,
+            rows,
+        })
     }
 
     /// The `LVITEMW` asking for column `column` into the buffer's text area.
     fn item(&self, column: usize) -> Vec<u8> {
         let mut item = vec![0u8; ITEM_BYTES];
-        let text = self.buffer as u64 + ITEM_BYTES as u64;
+        let text = self.remote.address() + ITEM_BYTES as u64;
         // mask, iItem, iSubItem, state, stateMask, then pszText and cchTextMax.
         item[8..12].copy_from_slice(&(column as i32).to_le_bytes());
-        if self.narrow {
+        if self.remote.narrow {
             item[20..24].copy_from_slice(&(text as u32).to_le_bytes());
             item[24..28].copy_from_slice(&(CELL_CHARS as i32).to_le_bytes());
         } else {
@@ -277,36 +337,55 @@ impl RowReader {
     }
 
     fn cell(&self, row: usize, column: usize) -> Option<String> {
-        let item = self.item(column);
-        unsafe {
-            WriteProcessMemory(
-                self.process,
-                self.buffer,
-                item.as_ptr().cast(),
-                item.len(),
-                None,
-            )
-            .ok()?;
-        }
-        let Some(length) = send(self.list, LVM_GETITEMTEXTW, row, self.buffer as isize) else {
-            self.unanswered.set(true);
-            return None;
-        };
-        let length = length.min(CELL_CHARS - 1);
-        let mut text = vec![0u16; length];
+        self.remote.write(&self.item(column))?;
+        let length = self
+            .remote
+            .ask(self.list, LVM_GETITEMTEXTW, row)?
+            .min(CELL_CHARS - 1);
+        let mut bytes = vec![0u8; length * 2];
         if length > 0 {
-            unsafe {
-                ReadProcessMemory(
-                    self.process,
-                    (self.buffer as usize + ITEM_BYTES) as *const _,
-                    text.as_mut_ptr().cast(),
-                    length * 2,
-                    None,
-                )
-                .ok()?;
-            }
+            self.remote.read(ITEM_BYTES, &mut bytes)?;
         }
+        let text: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
         Some(String::from_utf16_lossy(&text))
+    }
+
+    /// Sets the `mask` bits of row `row`'s state (every row for `usize::MAX`)
+    /// to those of `state`.
+    fn set_state(&self, row: usize, state: u32, mask: u32) -> Result<(), String> {
+        // mask, iItem, iSubItem, state, stateMask: the same at either width.
+        let mut item = vec![0u8; ITEM_BYTES];
+        item[12..16].copy_from_slice(&state.to_le_bytes());
+        item[16..20].copy_from_slice(&mask.to_le_bytes());
+        self.remote
+            .write(&item)
+            .ok_or("The list's process could not be written to")?;
+        match self.remote.ask(self.list, LVM_SETITEMSTATE, row) {
+            Some(0) => Err("The list did not take the selection".to_string()),
+            Some(_) => Ok(()),
+            None => Err("The list did not answer".to_string()),
+        }
+    }
+
+    /// Row `row`'s box in the list view's client area.
+    fn item_rect(&self, row: usize) -> Option<RECT> {
+        // The box's left asks for the whole row (`LVIR_BOUNDS`, 0).
+        self.remote.write(&[0u8; 16])?;
+        if self.remote.ask(self.list, LVM_GETITEMRECT, row)? == 0 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        self.remote.read(0, &mut bytes)?;
+        let value = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        Some(RECT {
+            left: value(0),
+            top: value(4),
+            right: value(8),
+            bottom: value(12),
+        })
     }
 
     fn row(&self, row: usize) -> Option<Vec<String>> {
@@ -317,23 +396,12 @@ impl RowReader {
         for column in 0..self.columns {
             // A column that cannot be read leaves the others to name the row,
             // but a list view that stopped answering is asked nothing more.
-            if self.unanswered.get() {
+            if self.remote.is_unanswered() {
                 break;
             }
             cells.push(self.cell(row, column).unwrap_or_default());
         }
         cells.iter().any(|cell| !cell.is_empty()).then_some(cells)
-    }
-}
-
-impl Drop for RowReader {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.unanswered.get() {
-                let _ = VirtualFreeEx(self.process, self.buffer, 0, MEM_RELEASE);
-            }
-            let _ = CloseHandle(self.process);
-        }
     }
 }
 
@@ -552,6 +620,34 @@ mod tests {
         assert_eq!(named(4), ("", "", None));
         assert_eq!(row_name(list, 1).as_deref(), Some("Model-B"));
         assert_eq!(row_name(list, 9), None);
+        close(top);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    fn a_row_is_read_selected_and_placed_through_messages() {
+        static ROWS: [[&str; 2]; 3] = [["Alpha", "1"], ["Beta", "2"], ["Gamma", "3"]];
+        let (list, top) = show_list(&ROWS);
+        let list = HWND(list as *mut _);
+        let rows = shown_rows(list, 10);
+        assert_eq!(
+            rows,
+            [
+                (0, "Alpha".to_string(), "1".to_string()),
+                (1, "Beta".to_string(), "2".to_string()),
+                (2, "Gamma".to_string(), "3".to_string()),
+            ]
+        );
+        assert_eq!(shown_rows(list, 2).len(), 2);
+        select_row(list, 0).unwrap();
+        select_row(list, 2).unwrap();
+        assert_eq!(is_row_selected(list, 0), Some(false));
+        assert_eq!(is_row_selected(list, 2), Some(true));
+        let first = row_rect(list, 0).unwrap();
+        let third = row_rect(list, 2).unwrap();
+        let shown = rect_of(list);
+        assert!(first.top >= shown.top && first.left >= shown.left);
+        assert!(third.top > first.top && third.bottom <= shown.bottom);
         close(top);
     }
 }

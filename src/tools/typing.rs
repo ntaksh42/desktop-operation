@@ -168,10 +168,22 @@ fn posted_keys((x, y): (i32, i32), text: &str, enter: bool) -> Result<(), String
     crate::delivery::attempt_instead();
     let target = post_click(host, x, y, PostedButton::Left)?;
     // The click has to move the focus before the characters arrive; some
-    // controls open their editor on it.
+    // controls open their editor on it. The focus has to be where the click
+    // went: a control that places its editor by where the real mouse is, not
+    // by the click it was sent, opens it on another cell.
+    let at_point = |window: windows::Win32::Foundation::HWND| {
+        let rect = crate::win32_tree::rect_of(window);
+        (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+    };
     let mut focus = None;
     crate::semantic::poll_until(Duration::from_millis(500), || {
-        focus = thread_focus(target).filter(|&focus| is_within(focus, target));
+        focus = thread_focus(target)
+            .filter(|&focus| is_within(focus, target))
+            .filter(|&focus| {
+                at_point(focus)
+                    || unsafe { windows::Win32::UI::WindowsAndMessaging::GetParent(focus) }
+                        .is_ok_and(|parent| parent != target && at_point(parent))
+            });
         focus.is_some()
     });
     let Some(focus) = focus else {

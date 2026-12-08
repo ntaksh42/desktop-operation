@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// How long a call may take beyond the waits its caller asked for.
-pub const BASE_LIMIT: Duration = Duration::from_secs(10);
+/// How long a call may take beyond the waits its caller asked for. An
+/// application that has not answered by then is treated as stuck: with
+/// [`READ_LIMIT`] for reading its dialogs, the caller hears so within 3s.
+pub const BASE_LIMIT: Duration = Duration::from_secs(2);
 
 /// One tool call running on a blocking thread.
 #[derive(Debug)]
@@ -24,6 +26,39 @@ pub struct Call {
     involved: Mutex<Vec<u32>>,
     /// Whether the caller let the call bring windows to the front.
     headed: AtomicBool,
+    /// What a call that reports its actions ([`track_sending`]) has sent.
+    progress: Mutex<Option<Progress>>,
+}
+
+/// What a call that sends its actions one at a time has sent so far.
+#[derive(Debug, Default, Clone, Copy)]
+struct Progress {
+    sent: bool,
+    unknown: bool,
+    sending: bool,
+}
+
+/// What an abandoned call had sent when it was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// None of its actions began, and none will.
+    Nothing,
+    /// Actions reached the application, and no more will be sent.
+    Delivered,
+    /// An action was under way, or did not say whether it arrived.
+    Unknown,
+}
+
+impl Progress {
+    fn sent(self) -> Sent {
+        if self.sending || self.unknown {
+            Sent::Unknown
+        } else if self.sent {
+            Sent::Delivered
+        } else {
+            Sent::Nothing
+        }
+    }
 }
 
 impl Call {
@@ -52,6 +87,51 @@ pub fn current() -> Option<Arc<Call>> {
 pub fn note_headed() {
     if let Some(call) = current() {
         call.headed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Notes that the call this thread runs reports each action it sends with
+/// [`may_send`] and [`sent`], so that it can be answered with what it sent
+/// when it is abandoned.
+pub fn track_sending() {
+    if let Some(call) = current() {
+        *call.progress.lock().unwrap_or_else(PoisonError::into_inner) = Some(Progress::default());
+    }
+}
+
+/// Notes that the call this thread runs is about to send an action. `false`
+/// when the call was abandoned: it was answered as having sent what it had,
+/// so it must send nothing more.
+pub fn may_send() -> bool {
+    let Some(call) = current() else {
+        return true;
+    };
+    let mut progress = call.progress.lock().unwrap_or_else(PoisonError::into_inner);
+    if call.is_abandoned() {
+        return false;
+    }
+    if let Some(progress) = progress.as_mut() {
+        progress.sending = true;
+    }
+    true
+}
+
+/// Notes what became of the action [`may_send`] let through: `Some(true)`
+/// reached the application, `Some(false)` did not, `None` may have.
+pub fn sent(delivered: Option<bool>) {
+    if let Some(call) = current()
+        && let Some(progress) = call
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+    {
+        progress.sending = false;
+        match delivered {
+            Some(true) => progress.sent = true,
+            Some(false) => {}
+            None => progress.unknown = true,
+        }
     }
 }
 
@@ -125,10 +205,14 @@ pub enum Outcome<R> {
 
 /// How long reading the desktop after a call is abandoned may take; a busy
 /// application answers each message only after a timeout.
-const READ_LIMIT: Duration = Duration::from_secs(3);
+const READ_LIMIT: Duration = Duration::from_millis(900);
 
 /// How often a running call is checked for a dialog that blocks it.
 const DIALOG_POLL: Duration = Duration::from_millis(250);
+
+/// How long a call gets to end on its own once a dialog it brought up is
+/// found.
+const DIALOG_FINISH: Duration = Duration::from_millis(500);
 
 /// Runs `work` on a blocking thread and waits for it up to `limit`.
 pub async fn run<R: Send + 'static>(
@@ -154,6 +238,7 @@ pub async fn run_watched<R: Send + 'static>(
         abandoned: AtomicBool::new(false),
         involved: Mutex::new(Vec::new()),
         headed: AtomicBool::new(false),
+        progress: Mutex::new(None),
     });
     // A dialog already open is not one this call brought up: the call may be
     // there to answer it, and reading its owner windows can take a while.
@@ -205,12 +290,26 @@ pub async fn run_watched<R: Send + 'static>(
                     .await
                     .unwrap_or(false);
                 if blocked {
-                    break Waited::Dialog(started.elapsed());
+                    // The call may have done its part already and be reading
+                    // the window after it, which the dialog does not hold up:
+                    // its own answer says more than one read from outside.
+                    let finish = (tokio::time::Instant::now() + DIALOG_FINISH).min(deadline);
+                    match tokio::time::timeout_at(finish, &mut task).await {
+                        Ok(Ok(result)) => return Outcome::Done(result),
+                        Ok(Err(error)) => return Outcome::Panicked(error.to_string()),
+                        Err(_) => break Waited::Dialog(started.elapsed()),
+                    }
                 }
             }
         }
     };
-    call.abandoned.store(true, Ordering::Release);
+    // Under the lock `may_send` takes, so that no action begins after what was
+    // sent is read.
+    let sent = {
+        let progress = call.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        call.abandoned.store(true, Ordering::Release);
+        progress.map(Progress::sent)
+    };
     let id = call.id;
     let involved = call
         .involved
@@ -218,10 +317,11 @@ pub async fn run_watched<R: Send + 'static>(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let headed = call.headed.load(Ordering::Relaxed);
-    let read = tokio::task::spawn_blocking(move || Stall::read(waited, id, &involved, headed));
+    let read =
+        tokio::task::spawn_blocking(move || Stall::read(waited, sent, id, &involved, headed));
     let stall = match tokio::time::timeout(READ_LIMIT, read).await {
         Ok(Ok(stall)) => stall,
-        _ => Stall::without_dialogs(waited),
+        _ => Stall::without_dialogs(waited, sent),
     };
     Outcome::TimedOut(stall)
 }
@@ -240,40 +340,53 @@ pub struct Stall {
     pub text: String,
     /// A picture of the first dialog found.
     pub png: Option<Vec<u8>>,
+    /// What the call had sent, when it reports that.
+    pub sent: Option<Sent>,
 }
 
 impl Stall {
-    fn without_dialogs(waited: Waited) -> Self {
+    fn without_dialogs(waited: Waited, sent: Option<Sent>) -> Self {
         Self {
             text: format!(
                 "{} No dialog was found; Screenshot shows what the application is doing.",
-                lead(waited)
+                lead(waited, sent)
             ),
             png: None,
+            sent,
         }
     }
 
     /// Reads the dialogs the call may wait on. Only a `headed` call's window
     /// is brought to the front for a picture; otherwise the caller is told
     /// how to look at it.
-    fn read(waited: Waited, call: u64, involved: &[u32], headed: bool) -> Self {
-        let dialogs = crate::win32_tree::dialogs(Duration::from_secs(1));
+    fn read(waited: Waited, sent: Option<Sent>, call: u64, involved: &[u32], headed: bool) -> Self {
+        let dialogs = crate::win32_tree::dialogs(Duration::from_millis(700));
         stall(call, dialogs.iter().map(|dialog| dialog.pid));
         if dialogs.is_empty() {
             let Some(window) = involved
                 .iter()
                 .find_map(|&pid| crate::window::titled_windows_of(pid).into_iter().next())
             else {
-                return Self::without_dialogs(waited);
+                return Self::without_dialogs(waited, sent);
             };
             let (look, png) = picture(window.handle, &window.title, headed);
             return Self {
-                text: format!("{} No dialog was found. {look}", lead(waited)),
+                text: format!("{} No dialog was found. {look}", lead(waited, sent)),
                 png,
+                sent,
             };
         }
-        let mut text = lead(waited);
+        let mut text = lead(waited, sent);
         for dialog in &dialogs {
+            // A dialog whose own thread stopped is not what the call waits
+            // for: its application is busy, and answering it does nothing.
+            if crate::window::is_hung(dialog.handle) {
+                text.push_str(&format!(
+                    "\nDialog \"{}\" is open but not responding: its application is busy.",
+                    dialog.title
+                ));
+                continue;
+            }
             text.push_str(&format!(
                 "\nA dialog is waiting for an answer: \"{}\"",
                 dialog.title
@@ -302,7 +415,7 @@ impl Stall {
         let (look, png) = picture(dialog.handle, &dialog.title, headed);
         text.push('\n');
         text.push_str(&look);
-        Self { text, png }
+        Self { text, png, sent }
     }
 }
 
@@ -339,24 +452,53 @@ fn picture_in_front(handle: isize) -> Option<Vec<u8>> {
     crate::tools::screenshot::encode_png(&image).ok()
 }
 
-fn lead(waited: Waited) -> String {
+/// `limit` as seconds, with a decimal only when it has one: "2s", "2.5s".
+fn seconds(limit: Duration) -> String {
+    let tenths = (limit.as_millis() + 50) / 100;
+    if tenths.is_multiple_of(10) {
+        format!("{}s", tenths / 10)
+    } else {
+        format!("{}.{}s", tenths / 10, tenths % 10)
+    }
+}
+
+fn lead(waited: Waited, sent: Option<Sent>) -> String {
     let why = match waited {
-        Waited::Limit(limit) => format!("The call did not finish within {}s", limit.as_secs()),
+        Waited::Limit(limit) => format!("The call did not finish within {}", seconds(limit)),
         Waited::Dialog(after) => format!(
             "After {:.1}s the application showed a dialog and answers nothing else until it is \
              answered",
             after.as_secs_f64()
         ),
     };
-    format!(
-        "{why}, so the call was answered without its result and left running. What it sent may \
-         still take effect: look before repeating it."
-    )
+    let what = match sent {
+        Some(Sent::Nothing) => "It had sent nothing yet, and sends nothing more.",
+        Some(Sent::Delivered) => {
+            "What it sent reached the application, and it sends nothing more; its result was not \
+             read: look before repeating it."
+        }
+        Some(Sent::Unknown) | None => {
+            "What it sent may still take effect: look before repeating it."
+        }
+    };
+    format!("{why}, so the call was answered without its result and left running. {what}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_read_as_seconds() {
+        assert_eq!(seconds(Duration::from_secs(2)), "2s");
+        assert_eq!(seconds(Duration::from_millis(2500)), "2.5s");
+        assert_eq!(seconds(Duration::from_millis(3020)), "3s");
+    }
+
+    #[test]
+    fn a_stuck_call_is_answered_within_three_seconds() {
+        assert!(BASE_LIMIT + READ_LIMIT <= Duration::from_secs(3));
+    }
     use crate::tool_policy::{Observation, wait_for_observers, with_input_lock};
 
     #[tokio::test(flavor = "multi_thread")]
@@ -502,6 +644,39 @@ mod tests {
         assert!(current().is_none());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_call_says_what_it_sent_and_sends_no_more() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let outcome = run(Duration::from_millis(200), move || {
+            track_sending();
+            assert!(may_send());
+            sent(Some(true));
+            std::thread::sleep(Duration::from_millis(400));
+            tx.send(may_send()).unwrap();
+        })
+        .await;
+        let Outcome::TimedOut(stall) = outcome else {
+            panic!("the call should have been answered without its result");
+        };
+        assert_eq!(stall.sent, Some(Sent::Delivered));
+        assert!(stall.text.contains("reached the application"));
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_abandoned_mid_action_may_have_sent_it() {
+        let outcome = run(Duration::from_millis(200), || {
+            track_sending();
+            assert!(may_send());
+            std::thread::sleep(Duration::from_millis(400));
+        })
+        .await;
+        let Outcome::TimedOut(stall) = outcome else {
+            panic!("the call should have been answered without its result");
+        };
+        assert_eq!(stall.sent, Some(Sent::Unknown));
+    }
+
     #[test]
     fn processes_of_a_call_that_ended_first_are_not_kept() {
         let call = Call {
@@ -509,6 +684,7 @@ mod tests {
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
+            progress: Mutex::new(None),
         };
         end(&call);
         stall(call.id, [u32::MAX - 1]);
@@ -519,6 +695,7 @@ mod tests {
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
+            progress: Mutex::new(None),
         };
         stall(call.id, [u32::MAX - 2]);
         assert!(is_stalled(u32::MAX - 2));

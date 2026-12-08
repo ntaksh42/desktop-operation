@@ -550,6 +550,10 @@ unsafe fn render_gdi(
 /// black. Missing from the `windows` crate's metadata.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
+/// How long a window gets to show it answers before it is captured from the
+/// screen instead of asked to draw itself.
+const RESPONSE_WAIT: Duration = Duration::from_millis(300);
+
 /// Which path produced a window capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCapture {
@@ -617,27 +621,34 @@ pub fn capture_window(handle: isize) -> Result<(image::RgbaImage, RECT, WindowCa
 
         let full_width = window_rect.right - window_rect.left;
         let full_height = window_rect.bottom - window_rect.top;
-        let printed = render_gdi(full_width, full_height, |hdc_mem, _| {
-            PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT)
-                .ok()
-                .map_err(|e| format!("PrintWindow failed: {e}"))
-        })
-        .and_then(|pixels| {
-            let full = image::RgbaImage::from_raw(full_width as u32, full_height as u32, pixels)
-                .ok_or("Failed to build image buffer from captured pixels")?;
-            let mut image = image::RgbaImage::new(width as u32, height as u32);
-            copy_rgba_region(
-                &full,
-                &mut image,
-                (
-                    (bounds.left - window_rect.left) as u32,
-                    (bounds.top - window_rect.top) as u32,
-                ),
-                (0, 0),
-                (width as u32, height as u32),
-            );
-            Ok(image)
-        });
+        // PrintWindow waits for the window's thread to draw, which a window
+        // that stopped answering never does.
+        let printed = if !crate::window::is_responding(handle, RESPONSE_WAIT) {
+            Err("The window is not responding".to_string())
+        } else {
+            render_gdi(full_width, full_height, |hdc_mem, _| {
+                PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT)
+                    .ok()
+                    .map_err(|e| format!("PrintWindow failed: {e}"))
+            })
+            .and_then(|pixels| {
+                let full =
+                    image::RgbaImage::from_raw(full_width as u32, full_height as u32, pixels)
+                        .ok_or("Failed to build image buffer from captured pixels")?;
+                let mut image = image::RgbaImage::new(width as u32, height as u32);
+                copy_rgba_region(
+                    &full,
+                    &mut image,
+                    (
+                        (bounds.left - window_rect.left) as u32,
+                        (bounds.top - window_rect.top) as u32,
+                    ),
+                    (0, 0),
+                    (width as u32, height as u32),
+                );
+                Ok(image)
+            })
+        };
         let print_error = match printed {
             Ok(image) if !is_blank(&image) => {
                 return Ok((image, bounds, WindowCapture::PrintWindow));

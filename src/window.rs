@@ -18,10 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GA_ROOT,
     GA_ROOTOWNER, GUITHREADINFO, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MoveWindow, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_NULL,
-    WS_CAPTION, WS_POPUP, WindowFromPoint,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MoveWindow, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WM_NULL, WS_CAPTION, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -34,7 +34,17 @@ pub struct WindowInfo {
 }
 
 /// Classes belonging to shell chrome (desktop, taskbar), excluded from enumeration.
-const EXCLUDED_CLASSES: &[&str] = &["Progman", "Shell_TrayWnd", crate::badge::CLASS_NAME];
+const EXCLUDED_CLASSES: &[&str] = &[
+    "Progman",
+    "Shell_TrayWnd",
+    crate::badge::CLASS_NAME,
+    GHOST_CLASS,
+];
+
+/// The class of the stand-in Windows shows over a window that stopped
+/// responding. It carries that window's title, and acts on nothing: the
+/// window itself is still there to be named.
+const GHOST_CLASS: &str = "Ghost";
 
 /// Enumerates visible, titled top-level windows, skipping desktop/taskbar shell windows.
 pub fn list_windows() -> Vec<WindowInfo> {
@@ -218,12 +228,16 @@ unsafe extern "system" fn enum_snapshot_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
         {
             return true.into();
         }
+        let class_name = window_class_name(hwnd);
+        if class_name == GHOST_CLASS {
+            return true.into();
+        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         windows.push(SnapshotWindow::new(
             hwnd.0 as isize,
             window_title(hwnd),
-            window_class_name(hwnd),
+            class_name,
             pid,
         ));
         true.into()
@@ -333,6 +347,21 @@ pub fn titled_windows_of(pid: u32) -> Vec<WindowInfo> {
                 .contains("tooltip")
         })
         .collect()
+}
+
+/// Whether Windows counts the window `handle` as not responding: its thread
+/// has not taken a message for several seconds. Sends it nothing.
+pub fn is_hung(handle: isize) -> bool {
+    unsafe { IsHungAppWindow(HWND(handle as *mut _)) }.as_bool()
+}
+
+/// Whether a visible window of process `pid` is not responding (see
+/// [`is_hung`]). Such a process can hold every UI Automation request to it,
+/// even one to a window of it that still takes messages.
+pub fn has_hung_window(pid: u32) -> bool {
+    list_windows()
+        .into_iter()
+        .any(|window| window.pid == pid && is_hung(window.handle))
 }
 
 /// Every top-level window, visible or not.
@@ -477,7 +506,7 @@ pub fn is_owned(handle: isize) -> bool {
 }
 
 /// Whether `owner` owns `handle`, directly or through the windows between.
-fn owned_by(handle: isize, owner: isize) -> bool {
+pub fn owned_by(handle: isize, owner: isize) -> bool {
     let mut current = HWND(handle as *mut _);
     // Ownership chains are short; the bound only guards against a cycle.
     for _ in 0..16 {

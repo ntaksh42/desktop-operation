@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, POINT, RECT, VARIANT_FALSE, VARIANT_TRUE};
@@ -112,6 +113,34 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
+}
+
+/// Loads UI Automation on a thread that keeps the process's multithreaded
+/// apartment open for as long as the server runs.
+///
+/// Every walk runs on a thread of its own, and the first one in a process
+/// paid for loading UI Automation and its providers, about half a second,
+/// which was enough to put the first scan over its time. With an apartment
+/// that stays open, what was loaded stays loaded between calls too.
+pub fn prefetch_ui_automation() {
+    std::thread::spawn(|| {
+        if ensure_com_initialized().is_err() {
+            return;
+        }
+        if let Ok(automation) = create_automation() {
+            unsafe {
+                if let (Ok(root), Ok(condition)) = (
+                    automation.GetRootElement(),
+                    automation.CreateTrueCondition(),
+                ) {
+                    let _ = root.FindAll(TreeScope_Children, &condition);
+                }
+            }
+        }
+        loop {
+            std::thread::park();
+        }
+    });
 }
 
 /// How long a connection to a provider, and one call into it, may take before
@@ -785,6 +814,211 @@ pub(crate) fn walk_window(
             crate::list_view::name_rows(hwnd, &mut elements);
         }
         Ok((root_raw, elements))
+    }
+}
+
+/// What a walk one level at a time has read so far, shared with the thread
+/// that waits for it, so that a walk held up by one element still gives what
+/// it read before.
+#[derive(Default)]
+pub(crate) struct LevelWalk {
+    root: Mutex<Option<RawElement>>,
+    elements: Mutex<Vec<RawElement>>,
+    /// The runtime id of the element whose children are being asked for.
+    asking: Mutex<Option<Vec<i32>>>,
+}
+
+impl LevelWalk {
+    /// The window's own element and the listed ones read so far, when the
+    /// window's own element was read.
+    pub(crate) fn read(&self) -> Option<(RawElement, Vec<RawElement>)> {
+        let root = lock(&self.root).clone()?;
+        Some((root, lock(&self.elements).clone()))
+    }
+
+    /// The element whose children were asked for and not given yet.
+    pub(crate) fn asking(&self) -> Option<Vec<i32>> {
+        lock(&self.asking).clone()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Elements that were asked for their children and never answered, with the
+/// process they belong to. A provider that stops on one element does so every
+/// time, and a request that does not return cannot be called back.
+static UNANSWERED: Mutex<Vec<(u32, Vec<i32>)>> = Mutex::new(Vec::new());
+
+/// Remembers that the element `runtime_id` of process `pid` did not answer a
+/// request for its children, so that later walks pass over them.
+pub(crate) fn mark_unanswered(pid: u32, runtime_id: Vec<i32>) {
+    let mut unanswered = lock(&UNANSWERED);
+    if !unanswered
+        .iter()
+        .any(|(p, id)| *p == pid && *id == runtime_id)
+    {
+        unanswered.push((pid, runtime_id));
+    }
+}
+
+/// Walks one top-level window like [`walk_window`], but one level at a time:
+/// each request asks for the children of one element, and the walk does not
+/// descend into an element that is off screen and has no size, nor into one
+/// that did not answer before (see [`mark_unanswered`]), nor ask anything once
+/// `deadline` has passed.
+///
+/// A provider answers a whole-subtree request in one piece, so it spends as
+/// long on the parts of a window nobody can see (a hidden page of a property
+/// grid, a collapsed pane) as on the rest, and the request cannot be cut
+/// short: one left running keeps the application's UI thread busy, and every
+/// later request to it waits. Here an unfinished walk costs at most one
+/// level of one element. What it reads goes to `progress`; the `bool` says
+/// whether the walk was complete.
+pub(crate) fn walk_window_by_level(
+    automation: &IUIAutomation,
+    hwnd: HWND,
+    mode: ReadMode,
+    include_text: bool,
+    deadline: std::time::Instant,
+    progress: &LevelWalk,
+) -> WinResult<bool> {
+    unsafe {
+        let everything = automation.CreateTrueCondition()?;
+        let shown =
+            automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &variant_bool(false))?;
+        let cache = build_cache_request(automation, &everything, mode)?;
+        cache.SetTreeScope(TreeScope_Element)?;
+        // Each element is asked for its children, so it needs a live reference.
+        cache.SetAutomationElementMode(AutomationElementMode_Full)?;
+        let root = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
+        *lock(&progress.root) = Some(read_element(&root, mode));
+        let pid = crate::window::process_id(hwnd.0 as isize);
+        let walk = Level {
+            everything: &everything,
+            shown: &shown,
+            cache: &cache,
+            mode,
+            include_text,
+            deadline,
+            unanswered: lock(&UNANSWERED)
+                .iter()
+                .filter(|(p, _)| *p == pid)
+                .map(|(_, id)| id.clone())
+                .collect(),
+            progress,
+        };
+        let complete = walk.collect_children(&root, None);
+        if mode != ReadMode::ElementPoll {
+            crate::list_view::name_rows(hwnd, &mut lock(&progress.elements));
+        }
+        Ok(complete)
+    }
+}
+
+/// Control types whose children are items, many of them possibly out of view.
+const ITEM_CONTAINER_TYPES: &[i32] = &[
+    UIA_ListControlTypeId.0,
+    UIA_TreeControlTypeId.0,
+    UIA_DataGridControlTypeId.0,
+    UIA_TableControlTypeId.0,
+];
+
+/// Whether [`build_condition`] would take `element`.
+unsafe fn is_listed(element: &IUIAutomationElement, raw: &RawElement, include_text: bool) -> bool {
+    INTERACTIVE_CONTROL_TYPES.contains(&raw.control_type)
+        || include_text && INFORMATIVE_CONTROL_TYPES.contains(&raw.control_type)
+        || raw.control_type == WINDOW_CONTROL_TYPE
+        || unsafe {
+            element
+                .GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .is_ok()
+        }
+}
+
+/// One walk of [`walk_window_by_level`].
+struct Level<'a> {
+    everything: &'a IUIAutomationCondition,
+    /// Only the elements on screen, for the items of a list, tree or table.
+    shown: &'a IUIAutomationCondition,
+    cache: &'a IUIAutomationCacheRequest,
+    mode: ReadMode,
+    include_text: bool,
+    deadline: std::time::Instant,
+    unanswered: Vec<Vec<i32>>,
+    progress: &'a LevelWalk,
+}
+
+impl Level<'_> {
+    /// Adds the listed descendants of `element` to the progress, depth first,
+    /// and says whether it reached every one before the deadline.
+    fn collect_children(
+        &self,
+        element: &IUIAutomationElement,
+        parent_index: Option<usize>,
+    ) -> bool {
+        if std::time::Instant::now() >= self.deadline {
+            return false;
+        }
+        unsafe {
+            let runtime_id = element
+                .GetRuntimeId()
+                .ok()
+                .and_then(|array| runtime_id_from_safe_array(array).ok())
+                .unwrap_or_default();
+            if !runtime_id.is_empty() && self.unanswered.contains(&runtime_id) {
+                return true;
+            }
+            *lock(&self.progress.asking) = Some(runtime_id);
+            // A list holds its items whether they are scrolled into view or
+            // not, and the ones out of view are not shown to the caller.
+            // Asking for those on screen only spares reading the rest.
+            let holds_items = element
+                .CachedControlType()
+                .is_ok_and(|kind| ITEM_CONTAINER_TYPES.contains(&kind.0));
+            let condition = if holds_items {
+                self.shown
+            } else {
+                self.everything
+            };
+            let answer = element.FindAllBuildCache(TreeScope_Children, condition, self.cache);
+            *lock(&self.progress.asking) = None;
+            // A leaf answers with S_OK and a null array (see
+            // `collect_cached_children`); an element that went away answers
+            // with an error. Neither has anything more to read.
+            let Ok(array) = answer else {
+                return true;
+            };
+            let len = array.Length().unwrap_or(0).max(0);
+            for index in 0..len {
+                let Ok(child) = array.GetElement(index) else {
+                    continue;
+                };
+                let mut raw = read_element(&child, self.mode);
+                let hidden = raw.is_offscreen
+                    && (raw.rect.right <= raw.rect.left || raw.rect.bottom <= raw.rect.top);
+                // A Win32 list view's row holds only its cells, which the
+                // list view gives through its messages far faster (see
+                // `list_view::name_rows`).
+                let list_view_row = raw.control_type == UIA_ListItemControlTypeId.0
+                    && crate::list_view::row_of(&raw.automation_id).is_some();
+                let child_parent = if is_listed(&child, &raw, self.include_text) {
+                    raw.parent_index = parent_index;
+                    let mut elements = lock(&self.progress.elements);
+                    elements.push(raw);
+                    Some(elements.len() - 1)
+                } else {
+                    parent_index
+                };
+                if !hidden && !list_view_row && !self.collect_children(&child, child_parent) {
+                    return false;
+                }
+            }
+            true
+        }
     }
 }
 

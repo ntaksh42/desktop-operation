@@ -11,13 +11,15 @@ use std::collections::HashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_EditControlTypeId, UIA_RadioButtonControlTypeId, UIA_TextControlTypeId,
+    UIA_EditControlTypeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_TextControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, EnumChildWindows, GW_OWNER, GWL_STYLE, GetClassNameW, GetParent, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    WM_GETTEXT, WM_GETTEXTLENGTH,
+    BM_GETCHECK, CB_GETDROPPEDSTATE, EnumChildWindows, FindWindowExW, GW_OWNER, GWL_STYLE,
+    GetClassNameW, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 use windows::core::BOOL;
 
@@ -27,6 +29,89 @@ use crate::uia::{MAX_VALUE_CHARS, RawElement, WINDOW_CONTROL_TYPE};
 /// Starts the runtime id of a control read here, which UI Automation never
 /// hands out, so a later Snapshot finds it again by its window handle.
 const RUNTIME_ID_MARK: i32 = 0x5732_3332; // "W232"
+
+/// Whether a control with this runtime id was read here.
+pub(crate) fn read_here(runtime_id: &[i32]) -> bool {
+    runtime_id.first() == Some(&RUNTIME_ID_MARK)
+}
+
+/// Ends the runtime id of a window's close button, after the window's handle.
+const CLOSE_BUTTON: i32 = -1;
+
+/// The window whose close button an element read here is.
+pub(crate) fn close_button_of(runtime_id: &[i32], window: isize) -> Option<HWND> {
+    (read_here(runtime_id) && runtime_id.get(2) == Some(&CLOSE_BUTTON))
+        .then_some(HWND(window as *mut _))
+}
+
+/// The close button in `window`'s title bar, as Active Accessibility's own
+/// reading of the title bar gives it, when the window has one that can be
+/// used. A dialog that has no cancel button is often closed only there.
+fn close_button(window: HWND) -> Option<RawElement> {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+    use windows::Win32::UI::WindowsAndMessaging::{OBJID_TITLEBAR, WS_SYSMENU};
+    use windows::core::Interface;
+    /// The close button among the title bar's parts.
+    const CLOSE: i32 = 5;
+    const STATE_SYSTEM_UNAVAILABLE: i32 = 0x1;
+    const STATE_SYSTEM_INVISIBLE: i32 = 0x8000;
+    if style(window) & WS_SYSMENU.0 as i32 == 0 {
+        return None;
+    }
+    let (name, rect) = unsafe {
+        // Already set up on this thread, either way is fine.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(window, OBJID_TITLEBAR.0 as u32, &IAccessible::IID, &mut raw)
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let title_bar = IAccessible::from_raw(raw);
+        let close = VARIANT::from(CLOSE);
+        let state = i32::try_from(&title_bar.get_accState(&close).ok()?).unwrap_or(0);
+        if state & (STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE) != 0 {
+            return None;
+        }
+        let name = title_bar.get_accName(&close).ok()?.to_string();
+        let (mut left, mut top, mut width, mut height) = (0, 0, 0, 0);
+        title_bar
+            .accLocation(&mut left, &mut top, &mut width, &mut height, &close)
+            .ok()?;
+        let rect = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        (name.trim().to_string(), rect)
+    };
+    if name.is_empty() || rect.right <= rect.left {
+        return None;
+    }
+    Some(RawElement {
+        parent_index: None,
+        runtime_id: vec![RUNTIME_ID_MARK, window.0 as isize as i32, CLOSE_BUTTON],
+        supported_actions: vec![SupportedAction::Invoke],
+        control_type: UIA_ButtonControlTypeId.0,
+        name,
+        automation_id: String::new(),
+        rect,
+        is_enabled: unsafe { IsWindowEnabled(window) }.as_bool(),
+        is_offscreen: false,
+        has_keyboard_focus: false,
+        is_modal: false,
+        clickable_point: None,
+        is_scrollable: false,
+        scroll_position: Default::default(),
+        value: String::new(),
+        states: Vec::new(),
+        native_window: Some(window.0 as isize),
+        list_view: None,
+    })
+}
 
 /// How long one control gets to answer a message.
 const MESSAGE_TIMEOUT_MS: u32 = 500;
@@ -42,7 +127,9 @@ const BS_3STATE: i32 = 0x05;
 const BS_AUTO3STATE: i32 = 0x06;
 const BS_GROUPBOX: i32 = 0x07;
 const BS_AUTORADIOBUTTON: i32 = 0x09;
+const BS_OWNERDRAW: i32 = 0x0B;
 const ES_PASSWORD: i32 = 0x20;
+const ES_READONLY: i32 = 0x800;
 
 /// What a control is, as far as reading it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +219,52 @@ pub(crate) fn window_text(window: HWND) -> Option<String> {
 
 /// A check box's or radio button's state: 0 off, 1 on, 2 partly on.
 pub(crate) fn check_state(window: HWND) -> Option<usize> {
+    if style(window) & BS_TYPEMASK == BS_OWNERDRAW {
+        return drawn_button(window).map(|(_, state)| state);
+    }
     send(window, BM_GETCHECK, 0, 0)
+}
+
+/// What a button its application draws itself is, and its state as
+/// `check_state` gives it, as the button tells Active Accessibility. The
+/// button's style says only that it is drawn, and a box drawn this way keeps
+/// its check mark to itself.
+fn drawn_button(window: HWND) -> Option<(Role, usize)> {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        AccessibleObjectFromWindow, IAccessible, ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_RADIOBUTTON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::OBJID_CLIENT;
+    use windows::core::Interface;
+    const STATE_SYSTEM_CHECKED: i32 = 0x10;
+    const STATE_SYSTEM_MIXED: i32 = 0x20;
+    // A window that stopped answering would hold the calls below.
+    send(window, WM_GETTEXTLENGTH, 0, 0)?;
+    unsafe {
+        // Already set up on this thread, either way is fine.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(window, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut raw)
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let accessible = IAccessible::from_raw(raw);
+        let me = VARIANT::from(0i32);
+        let role = i32::try_from(&accessible.get_accRole(&me).ok()?).ok()? as u32;
+        let state = i32::try_from(&accessible.get_accState(&me).ok()?).unwrap_or(0);
+        let checked = if state & STATE_SYSTEM_MIXED != 0 {
+            2
+        } else {
+            usize::from(state & STATE_SYSTEM_CHECKED != 0)
+        };
+        match role {
+            ROLE_SYSTEM_CHECKBUTTON => Some((Role::CheckBox, checked)),
+            ROLE_SYSTEM_RADIOBUTTON => Some((Role::Radio, checked)),
+            _ => Some((Role::Button, checked)),
+        }
+    }
 }
 
 /// The label on the field's row, ending left of it, nearest first: the way a
@@ -171,7 +303,13 @@ pub(crate) struct Win32Read {
 /// Reads the visible standard controls of `window`. `None` when it has none
 /// and `allow_empty` is false: that says nothing about the window, whose
 /// controls may be drawn by the application rather than be windows.
+/// Windows the system draws for a control elsewhere, with nothing of their
+/// own to read: the open list of a combo box, whose items the combo box
+/// answers for, and the shadow under a menu or list.
+const DRAWN_FOR_ANOTHER: [&str; 2] = ["ComboLBox", "SysShadow"];
+
 pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> {
+    let allow_empty = allow_empty || DRAWN_FOR_ANOTHER.contains(&class_name(window).as_str());
     let mut children: Vec<HWND> = Vec::new();
     unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
@@ -214,12 +352,29 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         if parent != window && role_of(&class_name(parent), style(parent)) == Some(Role::ComboBox) {
             continue;
         }
+        // A list view's header belongs to the list view.
+        if crate::list_view::is_list_view(parent) {
+            continue;
+        }
+        if crate::list_view::is_list_view(child) {
+            push_list_view(child, parent, &mut elements, &mut index_of);
+            has_control = true;
+            continue;
+        }
+        if crate::tree_view::is_tree_view(child) {
+            push_tree_view(child, parent, &mut elements, &mut index_of);
+            has_control = true;
+            continue;
+        }
         let style = style(child);
-        let Some(role) = role_of(&class_name(child), style) else {
+        let Some(mut role) = role_of(&class_name(child), style) else {
             // A container is read through the controls inside it.
             unlisted |= !has_visible_child(child);
             continue;
         };
+        if role == Role::Button && style & BS_TYPEMASK == BS_OWNERDRAW {
+            role = drawn_button(child).map_or(role, |(drawn, _)| drawn);
+        }
         let text = window_text(child).unwrap_or_default();
         let enabled = unsafe { IsWindowEnabled(child) }.as_bool();
         let mut actions = Vec::new();
@@ -257,17 +412,37 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
             Role::Edit | Role::ComboBox => {
                 if role == Role::ComboBox {
                     actions.push(SupportedAction::ExpandCollapse);
-                    states.push("collapsed");
+                    states.push(match send(child, CB_GETDROPPEDSTATE, 0, 0) {
+                        Some(0) | None => "collapsed",
+                        Some(_) => "expanded",
+                    });
                 }
                 if !(role == Role::Edit && style & ES_PASSWORD != 0) {
+                    // An extended combo box keeps its text in the field
+                    // inside its list, which is not listed on its own.
+                    let text = if role == Role::ComboBox && text.is_empty() {
+                        edit_inside(child).and_then(window_text).unwrap_or_default()
+                    } else {
+                        text.clone()
+                    };
                     value = shorten(&text);
                 }
-                let pending = pending_label.remove(&(parent.0 as isize));
+                if role == Role::Edit && style & ES_READONLY != 0 {
+                    states.push("read-only");
+                }
+                // The list of an extended combo box sits inside it, and the
+                // label beside the box belongs to the form around it.
+                let form = if class_name(parent) == "ComboBoxEx32" {
+                    unsafe { GetParent(parent) }.unwrap_or(parent)
+                } else {
+                    parent
+                };
+                let pending = pending_label.remove(&(form.0 as isize));
                 let beside = label_beside(
                     rect_of(child),
                     labels
                         .iter()
-                        .filter(|(owner, _, _)| *owner == parent.0 as isize)
+                        .filter(|(owner, _, _)| *owner == form.0 as isize)
                         .map(|(_, rect, text)| (*rect, text.as_str())),
                 );
                 let label = beside.map(str::to_string).or(pending).unwrap_or_default();
@@ -308,6 +483,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
     if !has_control && !allow_empty {
         return None;
     }
+    elements.extend(close_button(window));
     let root = RawElement {
         parent_index: None,
         runtime_id: vec![RUNTIME_ID_MARK, window.0 as isize as i32],
@@ -333,6 +509,159 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         elements,
         unlisted,
     })
+}
+
+/// Most rows of one list view listed.
+const MAX_LIST_ROWS: usize = 60;
+
+/// Lists the list view `list` and the rows it shows, each named by its first
+/// cell with the other cells as its value, the way UI Automation lists them.
+fn push_list_view(
+    list: HWND,
+    parent: HWND,
+    elements: &mut Vec<RawElement>,
+    index_of: &mut HashMap<isize, usize>,
+) {
+    let handle = list.0 as isize;
+    let enabled = unsafe { IsWindowEnabled(list) }.as_bool();
+    let list_index = elements.len();
+    index_of.insert(handle, list_index);
+    elements.push(RawElement {
+        parent_index: index_of.get(&(parent.0 as isize)).copied(),
+        runtime_id: vec![RUNTIME_ID_MARK, handle as i32],
+        supported_actions: Vec::new(),
+        control_type: UIA_ListControlTypeId.0,
+        name: String::new(),
+        automation_id: String::new(),
+        rect: rect_of(list),
+        is_enabled: enabled,
+        is_offscreen: false,
+        has_keyboard_focus: false,
+        is_modal: false,
+        clickable_point: None,
+        is_scrollable: false,
+        scroll_position: Default::default(),
+        value: String::new(),
+        states: Vec::new(),
+        native_window: Some(handle),
+        list_view: None,
+    });
+    for (row, name, rest) in crate::list_view::shown_rows(list, MAX_LIST_ROWS) {
+        let Some(rect) = crate::list_view::row_rect(list, row) else {
+            continue;
+        };
+        let mut states = Vec::new();
+        if crate::list_view::is_row_selected(list, row) == Some(true) {
+            states.push("selected");
+        }
+        elements.push(RawElement {
+            parent_index: Some(list_index),
+            runtime_id: vec![RUNTIME_ID_MARK, handle as i32, row as i32],
+            supported_actions: vec![SupportedAction::SelectionItem],
+            control_type: UIA_ListItemControlTypeId.0,
+            name: shorten(&name),
+            automation_id: crate::list_view::row_id(row),
+            rect,
+            is_enabled: enabled,
+            is_offscreen: false,
+            has_keyboard_focus: false,
+            is_modal: false,
+            clickable_point: None,
+            is_scrollable: false,
+            scroll_position: Default::default(),
+            value: shorten(&rest),
+            states,
+            native_window: Some(handle),
+            list_view: Some(handle),
+        });
+    }
+}
+
+/// Most items of one tree view listed.
+const MAX_TREE_ITEMS: usize = 200;
+
+/// Lists the tree view `tree` and the items it shows, each under the item it
+/// is under.
+fn push_tree_view(
+    tree: HWND,
+    parent: HWND,
+    elements: &mut Vec<RawElement>,
+    index_of: &mut HashMap<isize, usize>,
+) {
+    let handle = tree.0 as isize;
+    let enabled = unsafe { IsWindowEnabled(tree) }.as_bool();
+    let tree_index = elements.len();
+    index_of.insert(handle, tree_index);
+    let bare = |control_type, name: String, rect, parent_index| RawElement {
+        parent_index,
+        runtime_id: vec![RUNTIME_ID_MARK, handle as i32],
+        supported_actions: Vec::new(),
+        control_type,
+        name,
+        automation_id: String::new(),
+        rect,
+        is_enabled: enabled,
+        is_offscreen: false,
+        has_keyboard_focus: false,
+        is_modal: false,
+        clickable_point: None,
+        is_scrollable: false,
+        scroll_position: Default::default(),
+        value: String::new(),
+        states: Vec::new(),
+        native_window: Some(handle),
+        list_view: None,
+    };
+    elements.push(bare(
+        UIA_TreeControlTypeId.0,
+        String::new(),
+        rect_of(tree),
+        index_of.get(&(parent.0 as isize)).copied(),
+    ));
+    let items = crate::tree_view::shown_items(tree, MAX_TREE_ITEMS);
+    let first = elements.len();
+    for item in &items {
+        let mut actions = vec![SupportedAction::SelectionItem];
+        let mut states = Vec::new();
+        if item.selected {
+            states.push("selected");
+        }
+        if item.has_children {
+            actions.push(SupportedAction::ExpandCollapse);
+            states.push(if item.expanded {
+                "expanded"
+            } else {
+                "collapsed"
+            });
+        }
+        let mut element = bare(
+            UIA_TreeItemControlTypeId.0,
+            shorten(&item.text),
+            item.rect.unwrap_or_default(),
+            Some(item.parent.map_or(tree_index, |parent| first + parent)),
+        );
+        element.runtime_id = crate::tree_view::runtime_id(RUNTIME_ID_MARK, tree, item.handle);
+        element.supported_actions = actions;
+        element.states = states;
+        // Scrolled out of view, an item has no place to show.
+        element.is_offscreen = item.rect.is_none();
+        elements.push(element);
+    }
+}
+
+/// The edit control directly inside `window`, if it has one.
+fn edit_inside(window: HWND) -> Option<HWND> {
+    let class: Vec<u16> = "Edit\0".encode_utf16().collect();
+    unsafe {
+        FindWindowExW(
+            Some(window),
+            None,
+            windows::core::PCWSTR(class.as_ptr()),
+            windows::core::PCWSTR::null(),
+        )
+    }
+    .ok()
+    .filter(|edit| !edit.0.is_null())
 }
 
 fn has_visible_child(window: HWND) -> bool {
@@ -509,6 +838,12 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
+        let read = walk_window(HWND(dialog.handle as *mut core::ffi::c_void), false);
+        let close = read
+            .iter()
+            .flat_map(|read| &read.elements)
+            .find(|element| close_button_of(&element.runtime_id, dialog.handle).is_some())
+            .map(|element| (element.name.clone(), element.rect));
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(dialog.handle as *mut core::ffi::c_void)),
@@ -521,6 +856,9 @@ mod tests {
         assert_eq!(dialog.text, "Save the changes?");
         assert_eq!(dialog.buttons.len(), 2, "{:?}", dialog.buttons);
         assert_eq!(dialog.pid, std::process::id());
+        let (name, rect) = close.expect("the title bar's close button is listed");
+        assert!(!name.is_empty());
+        assert!(rect.right > rect.left && rect.bottom > rect.top);
     }
 
     #[test]

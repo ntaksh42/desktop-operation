@@ -20,7 +20,10 @@ use crate::deadline::{self, BASE_LIMIT, Outcome, Stall};
 
 /// How long a call runs before a dialog of the application it involves ends
 /// the wait for it (see `deadline::run_watched`).
-const DIALOG_GRACE: Duration = Duration::from_secs(2);
+const DIALOG_GRACE: Duration = Duration::from_secs(1);
+
+/// How long past its budget a Snapshot may run before it is treated as stuck.
+const SCAN_MARGIN: Duration = Duration::from_secs(1);
 use crate::delivery::{self, Disposition};
 use crate::params::{BoolOrString, opt_bool};
 use crate::tool_policy::{ToolCall, wait_for_observers, with_input_lock};
@@ -254,7 +257,12 @@ impl DesktopOperationServer {
                 Disposition::DeliveryUncertain,
             )),
             Outcome::TimedOut(stall) => {
-                return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
+                let disposition = match stall.sent {
+                    Some(deadline::Sent::Nothing) => Disposition::NotDelivered,
+                    Some(deadline::Sent::Delivered) => Disposition::DeliveredUnverified,
+                    Some(deadline::Sent::Unknown) | None => Disposition::DeliveryUncertain,
+                };
+                return timed_out(stall, Some(disposition), audit);
             }
         };
         match outcome {
@@ -469,7 +477,7 @@ impl DesktopOperationServer {
             "MultiEdit",
             audit,
             params,
-            BASE_LIMIT * 3,
+            BASE_LIMIT,
             multi_edit::multi_edit,
         )
         .await
@@ -569,7 +577,9 @@ impl DesktopOperationServer {
             return as_call_result(Err(error), audit);
         }
         let budget = Duration::from_millis(snapshot::scan_budget_ms(&params));
-        let limit = BASE_LIMIT.max(budget + DIALOG_GRACE);
+        // The scan budget is the caller's to spend. The scan itself stops a
+        // little past it, so this limit only cuts off a scan that hangs.
+        let limit = budget + SCAN_MARGIN;
         // A dialog that comes up during the scan can hold the application's
         // answers until it is answered; report it after the grace instead of
         // waiting out the scan budget.

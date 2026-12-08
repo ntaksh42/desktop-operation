@@ -61,11 +61,49 @@ pub struct InvokeElementParams {
     pub window: Option<String>,
 }
 
+/// A candidate with what tells it from others of the same name: its
+/// automation id and where it is.
+fn candidate_line(node: &ElementNode) -> String {
+    let mut line = snapshot::control_line(node);
+    if !node.name.trim().is_empty() && !node.automation_id.trim().is_empty() {
+        line += &format!(" #{}", node.automation_id);
+    }
+    line += &format!(" at ({},{})", node.center.0, node.center.1);
+    line
+}
+
+/// Why a control may be missing from a window read through its messages.
+const READ_BY_MESSAGES_NOTE: &str = "Its application answers no UI Automation now (it shows a \
+     dialog, or is still carrying out an earlier action), so the window was read through its \
+     window messages, which find only its standard controls: buttons, check boxes, fields and \
+     combo boxes, not menus, lists or controls it draws itself. Answer the dialog first.";
+
 /// Most candidates listed when find and role fit more than one control.
 const MAX_LISTED_CANDIDATES: usize = 10;
 
 /// The id of the one control of `window` that `find` and `role` name, from a
 /// fresh capture kept as the window's Snapshot.
+/// The id of the one control of `window` that `find` and `role` name in its
+/// read of a moment ago, by the action before this one, which saves reading
+/// it again. `None` when there is no such read or it does not name one.
+fn find_in_recent_read(
+    window: Option<&str>,
+    find: Option<&str>,
+    role: Option<&str>,
+) -> Option<u64> {
+    let kept = snapshot::recent_read_of(window)?;
+    match fitting(
+        kept.interactive_nodes.iter().chain(&kept.scrollable_nodes),
+        find,
+        role,
+    )
+    .as_slice()
+    {
+        [only] => Some(only.element_id),
+        _ => None,
+    }
+}
+
 fn find_by_name(
     window: Option<&str>,
     find: Option<&str>,
@@ -87,7 +125,15 @@ fn find_by_name(
             find,
             role,
         );
-        refuse_disabled(&disabled).and_then(|()| choose(&fit, capture.actionable_complete))
+        refuse_disabled(&disabled)
+            .and_then(|()| choose(&fit, capture.actionable_complete))
+            .map_err(|error| {
+                if capture.text.contains(snapshot::READ_BY_MESSAGES) {
+                    format!("{error}\n{READ_BY_MESSAGES_NOTE}")
+                } else {
+                    error
+                }
+            })
     } else {
         choose(&fit, capture.actionable_complete)
     };
@@ -154,7 +200,7 @@ fn choose(fit: &[&ElementNode], complete: bool) -> Result<u64, String> {
             });
             for node in candidates.iter().take(MAX_LISTED_CANDIDATES) {
                 message += "\n  ";
-                message += &snapshot::control_line(node);
+                message += &candidate_line(node);
             }
             let more = candidates.len().saturating_sub(MAX_LISTED_CANDIDATES);
             if more > 0 {
@@ -376,6 +422,7 @@ pub fn act(params: InvokeElementParams) -> Result<Acted, Outcome> {
 }
 
 fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
+    crate::deadline::track_sending();
     let mut ids: Vec<u64> = params.element_id.into_iter().collect();
     if let Some(more) = params.element_ids {
         ids.extend(more.into_list()?);
@@ -414,12 +461,28 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         })
         .collect();
     let wait_timeout = wait_for::validate_timeout(params.wait_timeout)?;
-    if by_name {
-        ids.push(find_by_name(
+    let named = || {
+        find_by_name(
             params.window.as_deref(),
             params.find.as_deref(),
             params.role.as_deref(),
-        )?);
+        )
+    };
+    // Named from a read of a moment ago, the control can have gone since;
+    // then the window is read again and the action tried once more.
+    let mut quick = false;
+    if by_name {
+        match find_in_recent_read(
+            params.window.as_deref(),
+            params.find.as_deref(),
+            params.role.as_deref(),
+        ) {
+            Some(id) => {
+                quick = true;
+                ids.push(id);
+            }
+            None => ids.push(named()?),
+        }
     }
     // Read before acting: measure changes against the retained Snapshot of
     // each window being acted on.
@@ -428,11 +491,20 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         .flatten();
 
     // Resolved up front, so a stale id stops the whole batch before it starts.
-    let elements = ids
-        .iter()
-        .map(|id| state::resolve_element(*id))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("{}. {NOT_SENT}", error.trim_end_matches('.')))?;
+    let resolve = |ids: &[u64]| {
+        ids.iter()
+            .map(|id| state::resolve_element(*id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("{}. {NOT_SENT}", error.trim_end_matches('.')))
+    };
+    let mut elements = match resolve(&ids) {
+        Err(_) if quick => {
+            quick = false;
+            ids = vec![named()?];
+            resolve(&ids)?
+        }
+        resolved => resolved?,
+    };
     let mut messages = Vec::with_capacity(elements.len());
     let mut steps: Vec<Step> = Vec::with_capacity(elements.len());
     let mut owners: Vec<(isize, u32)> = Vec::new();
@@ -441,9 +513,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut stopped = None;
     let mut failed = None;
     let mut closure = None;
-    for (index, element) in elements.iter().enumerate() {
+    for index in 0..elements.len() {
+        let mut element = elements[index].clone();
         if stopped.is_some() {
-            steps.push(Step::not_sent(element));
+            steps.push(Step::not_sent(&element));
             continue;
         }
         let owner = window::root_window(element.owner_handle);
@@ -463,8 +536,19 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                 watches.push(OpenedWindows::since_now(owner));
             }
         }
-        let closure_before = ClosureWatch::before(owner, element);
-        match invoke_one(element, action, fallback_to_click) {
+        let closure_before = ClosureWatch::before(owner, &element);
+        let mut outcome = invoke_reported(&element, action, fallback_to_click);
+        if quick
+            && let Err(error) = &outcome
+            && Delivery::of_error(error) == Delivery::No
+        {
+            quick = false;
+            elements = resolve(&[named()?])?;
+            element = elements[0].clone();
+            outcome = invoke_reported(&element, action, fallback_to_click);
+        }
+        let element = &element;
+        match outcome {
             Ok((message, mut step)) => {
                 closure = closure_before.filter(|_| step.sent == Delivery::Yes);
                 if matches!(closure, Some(ClosureWatch::Dialog)) && !step.confirmed {
@@ -597,6 +681,12 @@ impl Acted {
                 self.messages.push(report.text);
                 self.controls.extend(report.controls);
             }
+            // The window acted on going away is the application's answer.
+            if !window::is_shown(owner)
+                && let Some(last) = self.steps.last_mut()
+            {
+                last.confirmed |= last.sent == Delivery::Yes;
+            }
             // A menu closes before the dialog its item opens is up.
             if matches!(self.closure, Some(ClosureWatch::Menu))
                 && !window::is_shown(owner)
@@ -674,8 +764,29 @@ impl Acted {
 
     fn finish(mut self, outcome: &str, opened: &[String]) -> Outcome {
         if !opened.is_empty() && self.controls.is_empty() {
-            self.messages
-                .push(semantic::SNAPSHOT_OPENED.trim_start().to_string());
+            // A dialog's text and buttons are what the caller acts on next,
+            // and window messages read them even while its application
+            // answers nothing else.
+            let dialogs = crate::win32_tree::dialogs(DIALOG_READ_BUDGET);
+            let described: Vec<String> = opened
+                .iter()
+                .filter_map(|title| {
+                    let dialog = dialogs.iter().find(|dialog| &dialog.title == title)?;
+                    (!dialog.buttons.is_empty()).then(|| describe_dialog(dialog))
+                })
+                .collect();
+            if described.len() == opened.len() {
+                self.messages.extend(described);
+                self.messages.push(
+                    "Press a button with InvokeElement(window=<dialog title>, find=<button>, \
+                     role=button), or Snapshot it with window=<title> for its other controls."
+                        .to_string(),
+                );
+            } else {
+                self.messages.extend(described);
+                self.messages
+                    .push(semantic::SNAPSHOT_OPENED.trim_start().to_string());
+            }
         }
         // The data lists the new controls as `new_elements`. The text, which
         // a client may show instead of the data, lists them as lines.
@@ -792,6 +903,33 @@ fn window_text<'a>(
     text
 }
 
+/// How long reading the dialogs an action opened may take.
+const DIALOG_READ_BUDGET: Duration = Duration::from_millis(400);
+
+/// Most characters of a dialog's text to quote.
+const MAX_DIALOG_TEXT: usize = 300;
+
+/// A dialog's title, text and buttons on one line.
+fn describe_dialog(dialog: &crate::win32_tree::Dialog) -> String {
+    let mut line = format!("Dialog {:?}", dialog.title);
+    if !dialog.text.is_empty() {
+        let text: String = dialog.text.chars().take(MAX_DIALOG_TEXT).collect();
+        let cut = if text.len() < dialog.text.len() {
+            "..."
+        } else {
+            ""
+        };
+        line += &format!(" says {:?}", format!("{text}{cut}"));
+    }
+    let buttons: Vec<String> = dialog
+        .buttons
+        .iter()
+        .map(|button| format!("{button:?}"))
+        .collect();
+    line += &format!(", with buttons {}.", buttons.join(", "));
+    line
+}
+
 /// The longer observation window, when deliberately requested by the caller.
 const TEXT_CHANGE_TIMEOUT: Duration = Duration::from_millis(400);
 /// The default observation window, also used after explicit confirmation.
@@ -855,8 +993,8 @@ fn text_change_report(
         .map(|state| window_text(state_nodes(state), &state.value_text, owner))
         .unwrap_or_default();
     let blocked = || !window::is_enabled(owner);
-    const BLOCKED: &str =
-        "The window is not taking input until a dialog is answered or its work ends.";
+    const BLOCKED: &str = "The window acted on is not taking input until a dialog is answered \
+                           or its work ends.";
     // Read again what the caller's Snapshot read: started from a menu, the
     // capture would leave out the window behind it, and with it the ids the
     // caller holds for that window.
@@ -977,8 +1115,26 @@ fn new_controls<'a>(
         if node.name.trim().is_empty() && node.automation_id.trim().is_empty() {
             continue;
         }
+        // A window read only in part before may have had it all along.
+        let unknown = before.is_some_and(|before| {
+            before
+                .partly_read
+                .contains(&window::root_window(node.owner_handle))
+        });
+        // Read through window messages, a control has no automation id, and
+        // a field takes its name from the label beside it: one UI Automation
+        // read it before is found by its place.
+        let read_before = crate::win32_tree::read_here(&node.runtime_id)
+            && before.is_some_and(|before| {
+                before.nodes().any(|known| {
+                    window::root_window(known.owner_handle)
+                        == window::root_window(node.owner_handle)
+                        && known.control_type == node.control_type
+                        && (known.name == node.name || known.bounding_box == node.bounding_box)
+                })
+            });
         let listed = controls.iter().any(|control| listed_twice(control, node));
-        if !listed && !known.contains(&identity(node)) {
+        if !listed && !unknown && !read_before && !known.contains(&identity(node)) {
             controls.push(node.clone());
         }
     }
@@ -1019,6 +1175,32 @@ fn describe_new_text(new_text: &[String]) -> String {
         report += &format!(" (and {more} more; call Snapshot for the rest)");
     }
     report
+}
+
+/// [`invoke_one`], noting what it sent for an answer given without it, and
+/// sending nothing once the call was answered so.
+fn invoke_reported(
+    element: &ElementNode,
+    action: ElementAction,
+    fallback_to_click: bool,
+) -> Result<(String, Step), String> {
+    if !crate::deadline::may_send() {
+        return Err(format!(
+            "The call was answered before element {} was acted on. {NOT_SENT}",
+            element.element_id
+        ));
+    }
+    let outcome = invoke_one(element, action, fallback_to_click);
+    let sent = match &outcome {
+        Ok((_, step)) => step.sent,
+        Err(error) => Delivery::of_error(error),
+    };
+    crate::deadline::sent(match sent {
+        Delivery::Yes => Some(true),
+        Delivery::No => Some(false),
+        Delivery::Unknown => None,
+    });
+    outcome
 }
 
 /// Acts on one element.
@@ -1083,6 +1265,40 @@ fn invoke_one(
 mod tests {
     use super::*;
     use crate::state::{ElementNode, SupportedAction};
+
+    #[test]
+    fn candidates_of_one_name_are_told_apart_by_id_and_place() {
+        let node = ElementNode {
+            element_id: 7,
+            control_type: "button".to_string(),
+            name: "Close".to_string(),
+            automation_id: "_buttonClose".to_string(),
+            center: (10, 20),
+            ..Default::default()
+        };
+        assert_eq!(
+            candidate_line(&node),
+            "id=7 button \"Close\" #_buttonClose at (10,20)"
+        );
+    }
+
+    #[test]
+    fn a_dialog_is_described_by_its_text_and_buttons() {
+        let dialog = crate::win32_tree::Dialog {
+            handle: 1,
+            pid: 2,
+            title: "App".to_string(),
+            text: "x".repeat(MAX_DIALOG_TEXT + 5),
+            buttons: vec!["OK".to_string(), "Cancel".to_string()],
+        };
+        let line = describe_dialog(&dialog);
+        assert!(line.starts_with("Dialog \"App\" says \"xxx"), "{line}");
+        assert!(line.contains("x...\""), "{line}");
+        assert!(
+            line.ends_with(", with buttons \"OK\", \"Cancel\"."),
+            "{line}"
+        );
+    }
 
     #[test]
     fn an_owned_popup_menu_item_does_not_override_a_dialog() {
@@ -1280,6 +1496,62 @@ mod tests {
                 (2, "".into())
             ]
         );
+    }
+
+    #[test]
+    fn controls_of_a_window_read_in_part_before_are_not_new() {
+        let control = |owner: isize, name: &str| ElementNode {
+            owner_handle: owner,
+            control_type: "button".into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let before = state::DesktopState {
+            windows: vec![1],
+            partly_read: vec![1],
+            interactive_nodes: vec![control(1, "OK")],
+            ..Default::default()
+        };
+        let now = [control(1, "OK"), control(1, "Insert"), control(2, "Close")];
+        let names: Vec<_> = new_controls(now.iter(), Some(&before))
+            .into_iter()
+            .map(|control| control.name)
+            .collect();
+        assert_eq!(names, ["Close"]);
+    }
+
+    #[test]
+    fn a_control_read_through_window_messages_is_found_by_its_place() {
+        let read_by_uia = ElementNode {
+            owner_handle: 1,
+            control_type: "combobox".into(),
+            automation_id: "filter".into(),
+            bounding_box: (10, 10, 50, 20),
+            ..Default::default()
+        };
+        let before = state::DesktopState {
+            interactive_nodes: vec![read_by_uia],
+            ..Default::default()
+        };
+        // Read through window messages: no automation id, and the label
+        // beside it as its name.
+        let message_read = |bounding_box| ElementNode {
+            owner_handle: 1,
+            control_type: "combobox".into(),
+            name: "Filter".into(),
+            runtime_id: vec![0x5732_3332, 7],
+            bounding_box,
+            ..Default::default()
+        };
+        let now = [
+            message_read((10, 10, 50, 20)),
+            message_read((10, 40, 50, 20)),
+        ];
+        let places: Vec<_> = new_controls(now.iter(), Some(&before))
+            .into_iter()
+            .map(|control| control.bounding_box)
+            .collect();
+        assert_eq!(places, [(10, 40, 50, 20)]);
     }
 
     #[test]

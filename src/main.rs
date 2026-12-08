@@ -16,6 +16,7 @@ async fn main() -> Result<()> {
     // The person at this desktop keeps the mouse, keyboard and focus unless a
     // call passes headed=true.
     background::set_default(true);
+    desktop_operation::uia::prefetch_ui_automation();
     // The Start Menu lookup also parks a PowerShell process for the next call.
     if !tool_policy::tool_is_disabled("App") {
         apps::prefetch_start_apps();
