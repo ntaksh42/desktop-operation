@@ -125,6 +125,19 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
             posted_enter(point).map_err(|error| {
                 format!("The text was set ({value}), but Enter was not: {error}")
             })?;
+            // An editor that closes on Enter either hands its text to the
+            // application or drops it; the window still showing the text
+            // tells which.
+            let owner = crate::window::root_window(node.owner_handle);
+            if !params.text.trim().is_empty() && window_shows(owner, &params.text) == Some(false) {
+                return Ok(format!(
+                    "Typed into {} and posted Enter (background mode), but the window no \
+                     longer shows {:?}: the application dropped the text. It takes it only \
+                     from a real Enter; ask the user before passing headed=true.",
+                    describe_node(&node),
+                    params.text
+                ));
+            }
             return Ok(format!(
                 "Typed into {} and posted Enter (background mode). {value} What Enter did was not \
                  read back: an application can ignore a posted Enter, so look before relying on it.",
@@ -199,6 +212,24 @@ fn posted_keys((x, y): (i32, i32), text: &str, enter: bool) -> Result<(), String
     std::thread::sleep(input_sim::input_settle_delay());
     crate::delivery::observed(false);
     Ok(())
+}
+
+/// Whether the window `owner` shows `text` as the name or value of any of
+/// its elements, or `None` when it could not be read.
+fn window_shows(owner: isize, text: &str) -> Option<bool> {
+    let read = crate::tools::snapshot::capture_window_with_ids(owner).ok()?;
+    let text = text.trim();
+    let shows = read
+        .interactive_nodes
+        .iter()
+        .chain(&read.informative_nodes)
+        .chain(&read.scrollable_nodes)
+        .any(|node| node.name.contains(text) || node.value.contains(text))
+        || read
+            .value_text
+            .iter()
+            .any(|(_, value)| value.contains(text));
+    Some(shows)
 }
 
 /// Posts Enter to the control at the screen point, after its text was set.

@@ -16,6 +16,20 @@ pub struct ShortcutParams {
 /// Presses the `+`-separated keys in `shortcut` together and returns the
 /// confirmation message.
 pub fn shortcut(params: ShortcutParams) -> Result<String, String> {
+    // Escape alone closes a menu or drop-down, or cancels, and is posted to
+    // the window of the latest Snapshot without taking the keyboard.
+    if crate::background::reason().is_some()
+        && keys::resolve_chord(&params.shortcut)
+            .is_ok_and(|vks| vks == [windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0])
+    {
+        let target = crate::state::latest_target().ok_or_else(|| {
+            format!(
+                "Escape goes to the window of the latest Snapshot; Snapshot it first. {}",
+                crate::semantic::NOT_SENT
+            )
+        })?;
+        return crate::native::post_escape(target);
+    }
     crate::background::ensure_input_allowed("Shortcut")?;
     // Tell the human the desktop is being driven; concurrent manual input
     // steals focus and breaks the capture path.

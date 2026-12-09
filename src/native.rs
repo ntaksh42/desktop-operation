@@ -772,6 +772,89 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Posts Escape to what of `window`'s application takes it: its open popup (a
+/// menu or a drop-down) when one is up, else the window holding its mouse,
+/// else the control with its keyboard focus, else the window. Nothing comes to
+/// the front. Says what took it and whether a popup closed.
+pub(crate) fn post_escape(window: isize) -> Result<String, String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, WM_KEYDOWN, WM_KEYUP,
+    };
+    let root = crate::window::root_window(window);
+    if !crate::window::is_shown(root) {
+        return Err(format!(
+            "The window of the latest Snapshot is closed. {NOT_SENT}"
+        ));
+    }
+    let pid = crate::window::process_id(root);
+    // Top-level windows come front to back, so the first is the one on top.
+    let popup = crate::window::all_top_level().into_iter().find(|&other| {
+        other != root
+            && crate::window::process_id(other) == pid
+            && crate::window::is_shown(other)
+            && crate::window::is_captionless_popup(other)
+            && crate::window::owned_by(other, root)
+    });
+    let thread = unsafe { GetWindowThreadProcessId(HWND(root as *mut _), None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let gui = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+    let inside =
+        |hwnd: HWND| !hwnd.0.is_null() && crate::window::root_window(hwnd.0 as isize) == root;
+    let receiver = popup.map(|popup| HWND(popup as *mut _)).unwrap_or_else(|| {
+        if gui && inside(info.hwndCapture) {
+            info.hwndCapture
+        } else if gui && inside(info.hwndFocus) {
+            info.hwndFocus
+        } else {
+            HWND(root as *mut _)
+        }
+    });
+    let escape = WPARAM(VK_ESCAPE.0 as usize);
+    crate::delivery::attempt();
+    unsafe { PostMessageW(Some(receiver), WM_KEYDOWN, escape, LPARAM(1)) }
+        .map_err(|error| format!("Escape could not be posted: {error}. {NOT_SENT}"))?;
+    let _ = unsafe { PostMessageW(Some(receiver), WM_KEYUP, escape, LPARAM(0xC000_0001)) };
+    let title = crate::window::window_title(HWND(root as *mut _));
+    match popup {
+        Some(popup) => {
+            let closed = crate::semantic::poll_until(std::time::Duration::from_millis(500), || {
+                !crate::window::is_shown(popup)
+            });
+            crate::delivery::observed(closed);
+            Ok(if closed {
+                format!(
+                    "Escape posted to the popup open over {title:?} (background mode); it closed."
+                )
+            } else {
+                format!(
+                    "Escape posted to the popup open over {title:?} (background mode), but it is \
+                     still open. Look before repeating it."
+                )
+            })
+        }
+        None => {
+            // Escape cancels a dialog.
+            let closed = crate::semantic::poll_until(std::time::Duration::from_millis(300), || {
+                !crate::window::is_shown(root)
+            });
+            crate::delivery::observed(closed);
+            if closed {
+                return Ok(format!(
+                    "Escape posted to {title:?} (background mode); it closed."
+                ));
+            }
+            Ok(format!(
+                "Escape posted to {title:?} (background mode), to the control with its focus. \
+                 Look before repeating it."
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

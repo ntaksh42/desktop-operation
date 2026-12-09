@@ -482,8 +482,23 @@ fn find_in_windows_by_name<'a>(
 /// Used by `App` `resize` mode when no `name` is given.
 pub fn foreground_window() -> Option<WindowInfo> {
     unsafe {
-        let hwnd = GetForegroundWindow();
+        let mut hwnd = GetForegroundWindow();
         if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        // An application can give the foreground to a hidden window of its
+        // own. Nothing can be read or found by title there; the window in
+        // front on the screen is the visible one that owns it.
+        for _ in 0..16 {
+            if IsWindowVisible(hwnd).as_bool() {
+                break;
+            }
+            match GetWindow(hwnd, GW_OWNER) {
+                Ok(owner) if !owner.0.is_null() => hwnd = owner,
+                _ => return None,
+            }
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
         let title = window_title(hwnd);
@@ -498,6 +513,14 @@ pub fn foreground_window() -> Option<WindowInfo> {
             pid,
         })
     }
+}
+
+/// The window that owns `handle`, as a dialog's or a menu's owner does.
+pub fn owner_of(handle: isize) -> Option<isize> {
+    unsafe { GetWindow(HWND(handle as *mut _), GW_OWNER) }
+        .ok()
+        .filter(|owner| !owner.0.is_null())
+        .map(|owner| owner.0 as isize)
 }
 
 /// Whether another window owns `handle`, as a dialog's does.
@@ -535,6 +558,16 @@ pub fn owned_dialog_of(root: isize) -> Option<WindowInfo> {
 
 pub fn is_minimized(handle: isize) -> bool {
     unsafe { IsIconic(HWND(handle as *mut _)).as_bool() }
+}
+
+/// Restores a minimized window to its last size and place without making it
+/// the active window, and says whether it is restored. A minimized window
+/// shows UI Automation little more than its title bar.
+pub fn restore_without_activating(handle: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+    let hwnd = HWND(handle as *mut _);
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    crate::semantic::poll_until(Duration::from_millis(500), || !is_minimized(handle))
 }
 
 /// Whether a window can currently receive input.

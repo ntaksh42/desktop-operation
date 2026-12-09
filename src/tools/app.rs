@@ -224,10 +224,29 @@ fn resize(name: Option<&str>, loc: Option<(i32, i32)>, size: Option<(i32, i32)>)
         },
     };
 
-    for (refused, state) in [
-        (window::is_minimized(target.handle), "minimized"),
-        (window::is_maximized(target.handle), "maximized"),
-    ] {
+    // Restored first, behind the user's window, so that it can be read and
+    // resized; nothing comes to the front.
+    let restored = window::is_minimized(target.handle);
+    if restored {
+        crate::delivery::attempt();
+        if !window::restore_without_activating(target.handle) {
+            return Err(format!(
+                "{} is minimized and did not restore, so it was not resized.",
+                target.title
+            ));
+        }
+        if loc.is_none() && size.is_none() {
+            crate::delivery::observed(true);
+            return Ok((
+                format!(
+                    "{} restored from minimized, without coming to the front.",
+                    target.title
+                ),
+                Some(target.handle),
+            ));
+        }
+    }
+    for (refused, state) in [(window::is_maximized(target.handle), "maximized")] {
         if refused {
             return Err(format!(
                 "{} is {state}, so it was not resized.",

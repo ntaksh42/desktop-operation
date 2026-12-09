@@ -188,12 +188,14 @@ fn visible_label(owner: isize, text: &str, budget: Duration) -> windows::core::R
 }
 
 /// Waits for an application to show `text`, or with `gone` to stop showing it,
-/// after a tool acted on its window `owner`.
+/// after a tool acted on its window `owner`. `owner_showed` says that `owner`
+/// itself showed the text when it was acted on.
 pub(crate) fn application_text(
     owner: isize,
     pid: u32,
     text: &str,
     gone: bool,
+    owner_showed: bool,
     deadline: Instant,
     read_for_report: bool,
 ) -> Result<Met, String> {
@@ -224,7 +226,27 @@ pub(crate) fn application_text(
     loop {
         crate::foreground::FrontGuard::keep_watching(pid);
         // The window acted on may have closed and left the result in another.
-        let target = if crate::window::exists(owner) {
+        let owner_open = crate::window::exists(owner);
+        // What a closed window showed is gone with it; another window of the
+        // application may show the same words (a menu item naming the
+        // dialog), which says nothing about this one. A closed dialog is
+        // often hidden rather than destroyed, and a hidden window still reads
+        // back its text.
+        if gone && owner_showed && !crate::window::is_shown(owner) {
+            let titled_elsewhere = crate::window::titled_windows_of(pid)
+                .iter()
+                .any(|window| window.handle != owner && casefold_contains(&window.title, text));
+            if !titled_elsewhere {
+                return Ok(Met {
+                    message: format!(
+                        "{text:?} was gone after {:.2}s (its window closed).",
+                        started.elapsed().as_secs_f64()
+                    ),
+                    read: None,
+                });
+            }
+        }
+        let target = if owner_open {
             Some(owner)
         } else {
             crate::window::titled_windows_of(pid)

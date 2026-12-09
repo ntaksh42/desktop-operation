@@ -538,6 +538,42 @@ pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<Snaps
     )
 }
 
+/// A rectangle as `(left, top, right, bottom)`.
+type Bounds = (i32, i32, i32, i32);
+
+/// What [`disabled_window_note`] says of such a window.
+pub(crate) const TAKES_NO_INPUT: &str = "takes no input now";
+
+/// Why a window's controls are listed without ids: it takes no input while
+/// another window of its application (a dialog) is open. Names the windows
+/// of the application that do take input.
+pub(crate) fn disabled_window_note(label: &str, pid: u32) -> String {
+    let open: Vec<String> = window::titled_windows_of(pid)
+        .into_iter()
+        .filter(|other| {
+            window::is_enabled(other.handle)
+                && window::is_shown(other.handle)
+                && !other.title.trim().is_empty()
+                && other.title != label
+        })
+        .map(|other| format!("{:?}", other.title))
+        .collect();
+    let mut note = format!(
+        "\nWindow {label:?} {TAKES_NO_INPUT}, so its controls have no ids and clicks on it \
+         are dropped"
+    );
+    if open.is_empty() {
+        note += ": the application has disabled it (a dialog of it is open, or it is busy).";
+    } else {
+        note += &format!(
+            ": the application has another window open in front of it ({}); answer or close \
+             that first.",
+            open.join(", ")
+        );
+    }
+    note
+}
+
 /// Keeps a capture's element ids, as a Snapshot of its windows does.
 pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
     // Controls of kinds window messages cannot read have no id in any read,
@@ -817,8 +853,15 @@ fn walk_window_with_retry(
     // program's, so a dialog, and a window one blocks, is asked first.
     let handle = hwnd.0 as isize;
     let modal = !window::is_enabled(handle) || crate::win32_tree::is_dialog(hwnd);
-    if crate::semantic::has_unfinished_call(window::process_id(handle))
-        || modal
+    // While a dialog of the application is up, its other windows (a
+    // drop-down's list, a shadow) wait on the same request.
+    let pid = window::process_id(handle);
+    let in_dialog = modal
+        || window::titled_windows_of(pid)
+            .iter()
+            .any(|other| !window::is_enabled(other.handle));
+    if crate::semantic::has_unfinished_call(pid)
+        || in_dialog
             && deadline
                 .checked_duration_since(Instant::now())
                 .is_some_and(|remaining| {
@@ -1008,7 +1051,7 @@ fn has_readable_text(name: &str) -> bool {
 
 /// A name on one line: a multi-line name ("Ln 1,\n Col 5") would otherwise
 /// break the tree it is printed in.
-fn display_name(name: &str) -> String {
+pub(crate) fn display_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1181,7 +1224,9 @@ struct Narrowing {
 impl Narrowing {
     fn from_params(params: &SnapshotParams) -> Result<Option<Self>, String> {
         let summary = opt_bool(&params.summary, false)?;
-        let lowered = |value: &Option<String>| value.as_ref().map(|v| v.to_lowercase());
+        // Spaces run together as names are printed, so a printed name fits.
+        let lowered =
+            |value: &Option<String>| value.as_ref().map(|v| display_name(v).to_lowercase());
         let (find, role) = (lowered(&params.find), lowered(&params.role));
         Ok(
             (summary || find.is_some() || role.is_some()).then_some(Self {
@@ -1197,7 +1242,7 @@ impl Narrowing {
             .as_ref()
             .is_none_or(|role| node.control_type.to_lowercase() == *role)
             && self.find.as_ref().is_none_or(|text| {
-                node.name.to_lowercase().contains(text)
+                display_name(&node.name).to_lowercase().contains(text)
                     || node.automation_id.to_lowercase().contains(text)
             })
     }
@@ -1514,6 +1559,193 @@ fn window_table_row(window: &window::WindowInfo, depth: usize) -> Vec<String> {
         height.to_string(),
         window.handle.to_string(),
     ]
+}
+
+/// Most areas without exposed content to list.
+const MAX_UNREAD_AREAS: usize = 4;
+/// Side of the cells a window is divided into to find such areas, in pixels.
+const UNREAD_CELL: i32 = 24;
+/// Smallest such area worth listing, in cells on each side.
+const MIN_UNREAD_CELLS: (usize, usize) = (5, 4);
+/// Smallest share of the window such an area must cover.
+const MIN_UNREAD_SHARE: f64 = 0.03;
+
+/// The largest rectangles of a window that UI Automation exposes no control
+/// or text in, largest first, as `(area, line)`. A grid, canvas or tree the
+/// application draws itself shows up here, and so does an empty panel; either
+/// way only a picture of the window tells what is there.
+fn unread_areas_of(
+    window_label: &str,
+    handle: isize,
+    elements: &[uia::RawElement],
+) -> Vec<(i64, String)> {
+    let Some((left, top, width, height)) = window::get_window_rect(handle) else {
+        return Vec::new();
+    };
+    let columns = (width / UNREAD_CELL).max(0) as usize;
+    let rows = (height / UNREAD_CELL).max(0) as usize;
+    if columns < MIN_UNREAD_CELLS.0 || rows < MIN_UNREAD_CELLS.1 {
+        return Vec::new();
+    }
+    let mut taken = vec![false; columns * rows];
+    let inside = |outer: &windows::Win32::Foundation::RECT,
+                  inner: &windows::Win32::Foundation::RECT| {
+        let (x, y) = (
+            inner.left + (inner.right - inner.left) / 2,
+            inner.top + (inner.bottom - inner.top) / 2,
+        );
+        (outer.left..outer.right).contains(&x) && (outer.top..outer.bottom).contains(&y)
+    };
+    // Scroll bars, their buttons along the edge, and column headings frame
+    // what a container shows rather than show it.
+    let frame_part = |container: &uia::RawElement, part: &uia::RawElement| {
+        use windows::Win32::UI::Accessibility::{
+            UIA_ButtonControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+            UIA_ScrollBarControlTypeId, UIA_ThumbControlTypeId,
+        };
+        const EDGE: i32 = 24;
+        let (outer, inner) = (container.rect, part.rect);
+        let at_edge = inner.left - outer.left < EDGE
+            || outer.right - inner.right < EDGE
+            || inner.top - outer.top < EDGE
+            || outer.bottom - inner.bottom < EDGE;
+        [
+            UIA_ScrollBarControlTypeId,
+            UIA_ThumbControlTypeId,
+            UIA_HeaderControlTypeId,
+            UIA_HeaderItemControlTypeId,
+        ]
+        .iter()
+        .any(|kind| kind.0 == part.control_type)
+            || part.control_type == UIA_ButtonControlTypeId.0 && at_edge
+    };
+    // A container (a pane, a grid, a list) that shows UI Automation nothing
+    // inside it is where an application draws what it shows itself.
+    let empty_container = |element: &uia::RawElement| {
+        use windows::Win32::UI::Accessibility::{
+            UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_GroupControlTypeId,
+            UIA_ListControlTypeId, UIA_PaneControlTypeId, UIA_TableControlTypeId,
+            UIA_TreeControlTypeId,
+        };
+        [
+            UIA_PaneControlTypeId,
+            UIA_TableControlTypeId,
+            UIA_DataGridControlTypeId,
+            UIA_ListControlTypeId,
+            UIA_TreeControlTypeId,
+            UIA_GroupControlTypeId,
+            UIA_CustomControlTypeId,
+        ]
+        .iter()
+        .any(|kind| kind.0 == element.control_type)
+            && !elements.iter().any(|other| {
+                !std::ptr::eq(other, element)
+                    && !other.is_offscreen
+                    && !frame_part(element, other)
+                    && other.control_type != uia::WINDOW_CONTROL_TYPE
+                    && (other.rect.right - other.rect.left) * (other.rect.bottom - other.rect.top)
+                        < (element.rect.right - element.rect.left)
+                            * (element.rect.bottom - element.rect.top)
+                    && inside(&element.rect, &other.rect)
+            })
+    };
+    for element in elements {
+        let rect = element.rect;
+        if element.is_offscreen
+            || empty_container(element)
+            || element.control_type == uia::WINDOW_CONTROL_TYPE
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+            || rect.right <= left
+            || rect.bottom <= top
+            || rect.left >= left + width
+            || rect.top >= top + height
+        {
+            continue;
+        }
+        let cell = |value: i32, origin: i32, count: usize| {
+            (((value - origin) / UNREAD_CELL).max(0) as usize).min(count)
+        };
+        let (first_column, last_column) = (
+            cell(rect.left, left, columns),
+            cell(rect.right - 1, left, columns - 1),
+        );
+        let (first_row, last_row) = (
+            cell(rect.top, top, rows),
+            cell(rect.bottom - 1, top, rows - 1),
+        );
+        for row in first_row..=last_row.min(rows - 1) {
+            for column in first_column..=last_column.min(columns - 1) {
+                taken[row * columns + column] = true;
+            }
+        }
+    }
+    let window_cells = (columns * rows) as f64;
+    let mut areas = Vec::new();
+    while areas.len() < MAX_UNREAD_AREAS {
+        let Some((column, row, wide, high)) = largest_free_rectangle(&taken, columns, rows) else {
+            break;
+        };
+        if wide < MIN_UNREAD_CELLS.0
+            || high < MIN_UNREAD_CELLS.1
+            || (wide * high) as f64 / window_cells < MIN_UNREAD_SHARE
+        {
+            break;
+        }
+        for r in row..row + high {
+            for c in column..column + wide {
+                taken[r * columns + c] = true;
+            }
+        }
+        let (x, y) = (
+            left + column as i32 * UNREAD_CELL,
+            top + row as i32 * UNREAD_CELL,
+        );
+        let (w, h) = (wide as i32 * UNREAD_CELL, high as i32 * UNREAD_CELL);
+        areas.push((
+            i64::from(w) * i64::from(h),
+            format!("({x},{y}) size {w}x{h} in {window_label:?}"),
+        ));
+    }
+    areas
+}
+
+/// The largest all-free rectangle of a grid, as `(column, row, width,
+/// height)` in cells, found row by row from the heights of free columns.
+fn largest_free_rectangle(
+    taken: &[bool],
+    columns: usize,
+    rows: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut heights = vec![0usize; columns];
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    for row in 0..rows {
+        for column in 0..columns {
+            heights[column] = if taken[row * columns + column] {
+                0
+            } else {
+                heights[column] + 1
+            };
+        }
+        // Largest rectangle under the histogram of `heights`.
+        let mut stack: Vec<usize> = Vec::new();
+        for column in 0..=columns {
+            let height = if column < columns { heights[column] } else { 0 };
+            while let Some(&top) = stack.last() {
+                if heights[top] <= height {
+                    break;
+                }
+                stack.pop();
+                let start = stack.last().map_or(0, |&below| below + 1);
+                let (wide, high) = (column - start, heights[top]);
+                if best.is_none_or(|(_, _, w, h)| wide * high > w * h) {
+                    best = Some((start, row + 1 - high, wide, high));
+                }
+            }
+            stack.push(column);
+        }
+    }
+    best.filter(|(_, _, wide, high)| wide * high > 0)
 }
 
 fn focused_window_text(foreground: &Option<window::WindowInfo>) -> String {
@@ -1871,8 +2103,12 @@ fn capture_inner(
     // A browser that stopped drawing its page because nothing of it is visible.
     let mut hidden_page: Option<String> = None;
     let mut unresponsive_windows: Vec<String> = Vec::new();
+    // Windows that take no input now, each with its process.
+    let mut disabled_windows: Vec<(String, u32)> = Vec::new();
     let mut unreadable_windows: Vec<String> = Vec::new();
     let mut win32_windows: Vec<String> = Vec::new();
+    // Areas UI Automation shows nothing inside, largest first.
+    let mut unread_areas: Vec<(i64, String)> = Vec::new();
     // Windows read through messages that show controls this cannot read.
     let mut win32_partial = false;
 
@@ -1910,6 +2146,34 @@ fn capture_inner(
             max_retries,
             mode,
         )?;
+        // Each named element with the windows it is listed in. A popup (an
+        // open menu) is often listed both as a window of its own and in the
+        // window it belongs to, at the same place.
+        let mut listed_in: std::collections::HashMap<(&str, Bounds), Vec<isize>> =
+            std::collections::HashMap::new();
+        for (win, (walk, _)) in ordered.iter().zip(&walks) {
+            if let WalkWindowResult::Success((_, elements))
+            | WalkWindowResult::Partial((_, elements)) = walk
+            {
+                for element in elements.iter().filter(|el| !el.name.trim().is_empty()) {
+                    let rect = element.rect;
+                    let windows = listed_in
+                        .entry((
+                            element.name.as_str(),
+                            (rect.left, rect.top, rect.right, rect.bottom),
+                        ))
+                        .or_default();
+                    if !windows.contains(&win.handle) {
+                        windows.push(win.handle);
+                    }
+                }
+            }
+        }
+        let listed_in: std::collections::HashMap<(String, Bounds), Vec<isize>> = listed_in
+            .into_iter()
+            .filter(|(_, windows)| windows.len() > 1)
+            .map(|((name, rect), windows)| ((name.to_string(), rect), windows))
+            .collect();
         for (window_index, (win, (walk, finished_late))) in
             ordered.into_iter().zip(walks).enumerate()
         {
@@ -1966,6 +2230,9 @@ fn capture_inner(
             if window_label.trim().contains("Overlay") {
                 continue;
             }
+            if render_tree_text || narrowing.is_some() {
+                unread_areas.extend(unread_areas_of(&window_label, win.handle, &elements));
+            }
             // An elevated window looks much like an empty one through UI
             // Automation: the provider answers, and reports its title bar and
             // nothing else. Saying which it was is the difference between a
@@ -1998,6 +2265,9 @@ fn capture_inner(
             // that do nothing. Its text is still worth reading, so this only
             // moves the controls out of the actionable list.
             let window_accepts_input = window::is_enabled(win.handle);
+            if !window_accepts_input {
+                disabled_windows.push((window_label.clone(), win.pid));
+            }
 
             let mut local_interactive: Vec<state::ElementNode> = Vec::new();
             let mut local_scrollable: Vec<state::ElementNode> = Vec::new();
@@ -2224,6 +2494,15 @@ fn capture_inner(
             let owner_root = window::root_window(win.handle);
             let covered =
                 |node: &state::ElementNode| is_covered(node, win, owner_root, &walk_windows);
+            // Covered here and listed by the window in front: listed once.
+            let twin_in_front = |node: &state::ElementNode| {
+                listed_in
+                    .get(&(node.name.clone(), node.bounding_box))
+                    .is_some_and(|windows| windows.iter().any(|other| *other != win.handle))
+                    && covered(node)
+            };
+            local_interactive.retain(|node| !twin_in_front(node));
+            local_informative.retain(|node| !twin_in_front(node));
             let nodes = || {
                 local_interactive
                     .iter()
@@ -2357,6 +2636,18 @@ fn capture_inner(
                 ""
             }
         );
+    }
+    if !unread_areas.is_empty() {
+        unread_areas.sort_by_key(|area| std::cmp::Reverse(area.0));
+        scan_notes += "\nNo text or controls exposed inside (empty, or drawn by the application; \
+                       Screenshot the window to read them):";
+        for (_, line) in unread_areas.iter().take(MAX_UNREAD_AREAS) {
+            scan_notes += "\n  ";
+            scan_notes += line;
+        }
+    }
+    for (label, pid) in &disabled_windows {
+        scan_notes += &disabled_window_note(label, *pid);
     }
     if !blocked_windows.is_empty() {
         scan_notes += &format!(
@@ -2699,6 +2990,20 @@ fn capture_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_free_rectangle_is_found_around_taken_cells() {
+        // 6 x 4, with the left column and the top row taken.
+        let (columns, rows) = (6, 4);
+        let taken: Vec<bool> = (0..columns * rows)
+            .map(|index| index % columns == 0 || index / columns == 0)
+            .collect();
+        assert_eq!(
+            largest_free_rectangle(&taken, columns, rows),
+            Some((1, 1, 5, 3))
+        );
+        assert_eq!(largest_free_rectangle(&[true; 4], 2, 2), None);
+    }
 
     fn snapshot_window(handle: isize, title: &str) -> window::SnapshotWindow {
         window::SnapshotWindow::new(
