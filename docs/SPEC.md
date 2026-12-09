@@ -514,10 +514,10 @@ Windows トースト通知を送信する。WinRT の `ToastNotificationManager`
 
 ## Snapshot 性能設計
 
-- UIA の `IUIAutomation` を COM から直接呼び出す。`CacheRequest` に必要プロパティ（`Name`, `ControlType`, `BoundingRectangle`, `IsEnabled`, `IsOffscreen`, `IsKeyboardFocusable`, `HasKeyboardFocus`, `AutomationId`, `ClassName` 等）とパターン（`Invoke`/`Value`/`Toggle`/`Scroll`/`SelectionItem`/`ExpandCollapse`）を登録し、`FindAllBuildCache` で一括取得して要素ごとのクロスプロセス往復を排除する。
+- UIA の `IUIAutomation` を COM から直接呼び出す。`CacheRequest` に必要なプロパティとパターンを登録する。通常のウィンドウは子要素を階層ごとに読み取り、制限時間に達したら取得済みの要素を返す。ブラウザーの DOM は `ElementFromHandleBuildCache` で一括取得し、キャッシュから子要素を読み取れない場合は `FindAllBuildCache` で読み直す。
 - 通常操作は `foreground` または明示 `window` のみ走査し、全ウィンドウ走査は `scope=all` の発見用途に限定する。全ウィンドウ走査の背景要素はリトライせず、すべての走査は共有期限を超えない。
 - `WINDOWS_MCP_PROFILE_SNAPSHOT=1` で window enumeration、UIA、image、total の各時間を stderr へ出力する。4K 画像処理は release プロファイルで測定・運用する。
-- UI 操作後の同期には固定秒数の `Wait` より `WaitFor` や `InvokeElement` の `wait_for` を優先する。
+- UI 操作後の同期には固定秒数の `Wait` より `WaitFor` や `InvokeElement` の `wait_for` を優先する。`InvokeElement` は待機で報告対象のウィンドウを読み取れた場合、その結果を操作後の報告に再利用する。
 - 走査対象ウィンドウは最大 8 スレッドで並列に走査する（各スレッドが自前の MTA と UIA オブジェクトを持つ）。結果は走査対象の順に後処理する。
 - `CacheRequest` は `AutomationElementMode_None` とし、キャッシュ値のみを読む。`Value` もキャッシュして 200 文字に切り詰めて保持する。`ClickablePoint` もキャッシュから読み、要素ごとの `GetClickablePoint` 往復はしない。
 - COM の一時失敗には指数バックオフ（0.5s, 1s, 2s、最大 3 回）でリトライする。

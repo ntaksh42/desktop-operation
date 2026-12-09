@@ -437,6 +437,7 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
         Some(handle),
         None,
         Duration::ZERO,
+        true,
     ))
 }
 
@@ -470,6 +471,7 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
         Some(handle),
         None,
         Duration::ZERO,
+        true,
     )
 }
 
@@ -535,6 +537,7 @@ pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<Snaps
         handle,
         None,
         Duration::ZERO,
+        true,
     )
 }
 
@@ -714,10 +717,16 @@ struct Walker {
 }
 
 impl Walker {
-    fn new(use_dom: bool, collect_text: bool, mode: uia::ReadMode) -> Self {
+    fn new(
+        use_dom: bool,
+        collect_text: bool,
+        (mode, allow_native_fallback): (uia::ReadMode, bool),
+    ) -> Self {
         Self {
             mode,
-            allow_native_fallback: collect_text && mode == uia::ReadMode::Snapshot,
+            allow_native_fallback: allow_native_fallback
+                && collect_text
+                && mode == uia::ReadMode::Snapshot,
             collect_text,
             use_dom,
         }
@@ -763,7 +772,7 @@ fn walk_scan_targets(
     deadline: Instant,
     grace: Duration,
     max_retries: u32,
-    mode: uia::ReadMode,
+    read: (uia::ReadMode, bool),
 ) -> Result<Vec<(WalkWindowResult, bool)>, String> {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -778,7 +787,7 @@ fn walk_scan_targets(
             (win.handle, win.is_browser())
         })
         .collect();
-    let walker = Walker::new(use_dom, collect_text, mode);
+    let walker = Walker::new(use_dom, collect_text, read);
     if threads <= 1 {
         return Ok(targets
             .into_iter()
@@ -939,9 +948,8 @@ fn walk_window_with_retry(
                 }
                 // A page's DOM is many small nodes a browser answers quickly
                 // in one piece, and slowly one request at a time.
-                let condition = uia::build_dom_condition(automation)?;
-                let cache_request = uia::build_cache_request(automation, &condition, mode)?;
-                uia::walk_window(automation, &cache_request, &condition, window, mode)
+                let cache_request = uia::build_cache_request(automation, mode)?;
+                uia::walk_window(automation, &cache_request, window, mode)
                     .map(|read| Some((read, true)))
             },
         );
@@ -1945,7 +1953,7 @@ pub fn capture(params: &SnapshotParams) -> Result<SnapshotResult, String> {
     } else {
         Duration::ZERO
     };
-    capture_inner(params, uia::ReadMode::Snapshot, None, None, grace)
+    capture_inner(params, uia::ReadMode::Snapshot, None, None, grace, true)
 }
 
 /// Validate caller input separately from failures reading a live desktop.
@@ -1976,7 +1984,14 @@ pub fn validate_params(params: &SnapshotParams) -> Result<(), String> {
 /// rendered response — `WaitFor`, polling several times a second. Skips the
 /// table, tree and desktop-listing formatting, which that caller discards.
 pub fn capture_for_polling(params: &SnapshotParams) -> Result<SnapshotResult, String> {
-    capture_inner(params, uia::ReadMode::TextPoll, None, None, Duration::ZERO)
+    capture_inner(
+        params,
+        uia::ReadMode::TextPoll,
+        None,
+        None,
+        Duration::ZERO,
+        false,
+    )
 }
 
 /// Element waits need names and actionability, but do not read values or focus.
@@ -1990,13 +2005,18 @@ pub(crate) fn capture_for_element_polling(
         None,
         Some(watch_roots),
         Duration::ZERO,
+        false,
     )
 }
 
 /// A polling capture of the application owning the top-level window `handle`,
 /// for a tool reading back the effect of acting on it. Reads the page or the
-/// whole browser like the last Snapshot of that window did.
-pub(crate) fn capture_window_for_polling(handle: isize) -> Result<SnapshotResult, String> {
+/// whole browser like the last Snapshot of that window did. When the report
+/// can reuse it, include action identities without rendering a response.
+pub(crate) fn capture_window_for_polling(
+    handle: isize,
+    for_report: bool,
+) -> Result<SnapshotResult, String> {
     let use_dom = state::last_used_dom(handle);
     let params = SnapshotParams {
         use_dom: Some(BoolOrString::Bool(use_dom)),
@@ -2004,10 +2024,15 @@ pub(crate) fn capture_window_for_polling(handle: isize) -> Result<SnapshotResult
     };
     capture_inner(
         &params,
-        uia::ReadMode::TextPoll,
+        if for_report {
+            uia::ReadMode::Snapshot
+        } else {
+            uia::ReadMode::TextPoll
+        },
         Some(handle),
         None,
         Duration::ZERO,
+        false,
     )
 }
 
@@ -2017,8 +2042,9 @@ fn capture_inner(
     handle: Option<isize>,
     watch_roots: Option<&mut Vec<isize>>,
     grace: Duration,
+    needs_text: bool,
 ) -> Result<SnapshotResult, String> {
-    let needs_text = mode == uia::ReadMode::Snapshot;
+    let action_identities = mode == uia::ReadMode::Snapshot;
     let generation = state::next_generation();
     let mut scan_options =
         ScanOptions::resolve(params.scope, params.window.clone(), params.timeout_ms)?;
@@ -2117,9 +2143,8 @@ fn capture_inner(
     let mut win32_partial = false;
 
     if use_ui_tree && !walk_windows.is_empty() {
-        // A whole-desktop sweep is a "which window do I want" question, and
-        // collecting every window's text for it nearly doubles the scan. The
-        // foreground capture that follows picks the text up.
+        // A whole-desktop sweep locates windows. Skip text-only nodes here;
+        // a targeted capture can read them once a window is selected.
         let collect_text = scan_options.scope != SnapshotScope::All;
         let ordered = select_scan_targets(&scan_options, foreground.as_ref(), &walk_windows)?;
         scanned_windows = ordered
@@ -2141,6 +2166,8 @@ fn capture_inner(
         } else {
             3
         };
+        // Keep waits on their existing providers. A native fallback can read
+        // different text from UIA and change when a wait is satisfied.
         let walks = walk_scan_targets(
             &ordered,
             use_dom,
@@ -2148,7 +2175,7 @@ fn capture_inner(
             deadline,
             grace,
             max_retries,
-            mode,
+            (mode, needs_text),
         )?;
         // Each named element with the windows it is listed in. A popup (an
         // open menu) is often listed both as a window of its own and in the
@@ -2293,16 +2320,15 @@ fn capture_inner(
                 && !elements
                     .iter()
                     .any(|el| el.control_type == uia::DOCUMENT_CONTROL_TYPE);
-            // Polling reads visibility, focus and text. It never publishes
-            // an identity for a later action to resolve.
-            let unique = needs_text.then(|| unique_identities(&elements));
+            let unique = action_identities.then(|| unique_identities(&elements));
             // Every Chromium-family renderer (Chrome, Edge, and the Electron
             // shells built on them) and Firefox expose the page as a Document
             // element. An earlier `automation_id == "RootWebArea"` probe never
             // matched: Chromium does not surface that name through UI
             // Automation, so the DOM branch found no root and dropped the
             // window's elements entirely.
-            let owner_process = needs_text.then(|| window::ProcessIdentity::of_window(win.handle));
+            let owner_process =
+                action_identities.then(|| window::ProcessIdentity::of_window(win.handle));
             let dom_root = if use_dom && win.is_browser() {
                 elements
                     .iter()
@@ -2420,7 +2446,8 @@ fn capture_inner(
             if use_dom
                 && win.is_firefox()
                 && dom_root.is_none()
-                && let Ok(ia2_result) = ia2::walk_firefox_with_deadline(hwnd, deadline, needs_text)
+                && let Ok(ia2_result) =
+                    ia2::walk_firefox_with_deadline(hwnd, deadline, action_identities)
             {
                 ia2_truncated |= ia2_result.truncated;
                 if ia2_result.dom_bounds.as_ref().is_some_and(|bounds| {
@@ -2471,7 +2498,7 @@ fn capture_inner(
                         if element.interactive
                             && element.enabled
                             && window_accepts_input
-                            && (!needs_text || node.ia2_target.is_some())
+                            && (!action_identities || node.ia2_target.is_some())
                         {
                             local_interactive.push(node);
                         } else {
@@ -3309,7 +3336,7 @@ window \"Calc\"
                 Instant::now(),
                 Duration::ZERO,
                 0,
-                uia::ReadMode::Snapshot,
+                (uia::ReadMode::Snapshot, true),
             );
             let call = crate::deadline::current().unwrap();
             assert!(call.involves(first.pid));

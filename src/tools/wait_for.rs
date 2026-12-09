@@ -111,8 +111,7 @@ fn shown_text(result: &snapshot::SnapshotResult, needle: &str) -> Option<String>
 /// A wait that ended well.
 pub(crate) struct Met {
     pub message: String,
-    /// The capture that showed it, when it is a complete one of the window
-    /// acted on.
+    /// A complete capture with action identities for the requested report.
     pub read: Option<snapshot::SnapshotResult>,
 }
 
@@ -197,12 +196,12 @@ pub(crate) fn application_text(
     gone: bool,
     owner_showed: bool,
     deadline: Instant,
-    read_for_report: bool,
+    report_target: Option<isize>,
 ) -> Result<Met, String> {
     let started = Instant::now();
     let probe_budget = Duration::from_millis(150);
     if !gone
-        && !read_for_report
+        && report_target.is_none()
         && deadline.saturating_duration_since(started) >= probe_budget
         && !crate::state::last_used_dom(owner)
         && text
@@ -253,7 +252,10 @@ pub(crate) fn application_text(
                 .first()
                 .map(|window| window.handle)
         };
-        let capture = target.map(snapshot::capture_window_for_polling);
+        let for_report = report_target == Some(owner)
+            && target == Some(owner)
+            && crate::window::process_id(owner) == pid;
+        let capture = target.map(|target| snapshot::capture_window_for_polling(target, for_report));
         let (satisfied, read) = match capture {
             None => (gone, None),
             Some(Err(_)) => (false, None),
@@ -278,7 +280,9 @@ pub(crate) fn application_text(
                 } else {
                     format!("{text:?} appeared after {elapsed:.2}s.")
                 },
-                read: read.filter(|read| read.complete && target == Some(owner)),
+                read: read.filter(|read| {
+                    for_report && read.complete && crate::window::process_id(owner) == pid
+                }),
             });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());

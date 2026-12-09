@@ -705,6 +705,7 @@ impl Acted {
         }
         let deadline = Instant::now() + self.wait_timeout;
         let (owner, pid) = self.owners.last().copied().unwrap_or_default();
+        let report_target = self.text_poll_budget.map(|_| report_target(owner));
         // What the last wait read, when that is all there is to read.
         let mut read = None;
         for index in 0..self.waits.len() {
@@ -719,7 +720,7 @@ impl Acted {
                 gone,
                 owner_showed,
                 deadline,
-                self.text_poll_budget.is_some(),
+                report_target,
             ) {
                 Ok(met) => {
                     read = met.read;
@@ -749,6 +750,14 @@ impl Acted {
             }
         }
 
+        // A closure check can outlast the wait capture. If the window stays
+        // open, report what it shows after that check.
+        if matches!(
+            self.closure,
+            Some(ClosureWatch::CloseButton | ClosureWatch::Dialog)
+        ) {
+            read = None;
+        }
         let closed = match self.closure {
             Some(ClosureWatch::CloseButton) => {
                 poll_until(CLOSE_PATIENCE, || !window::is_shown(owner))
@@ -776,7 +785,7 @@ impl Acted {
                     self.messages.push("The window closed.".to_string());
                     continue;
                 }
-                let read = read.take_if(|_| *window == owner);
+                let read = read.take_if(|_| *window == owner && window::process_id(owner) == pid);
                 let report = text_change_report(*window, self.before.as_ref(), patience, read);
                 self.messages.push(report.text);
                 // Controls that were not there before (a menu's items, a
@@ -1197,9 +1206,17 @@ impl WindowReport {
     }
 }
 
+fn report_target(owner: isize) -> isize {
+    // Use the same starting window as the caller's Snapshot. Starting from
+    // a menu can leave out the window behind it and invalidate its IDs.
+    state::snapshot_target(owner)
+        .filter(|target| window::exists(*target))
+        .unwrap_or(owner)
+}
+
 /// Describes the text `owner` shows now that it did not show `before`, and the
-/// controls it shows that it did not. `read` is a capture of it from after the
-/// action, which saves the first one here.
+/// controls it shows that it did not. `read` is an actionable capture from the
+/// last successful wait. If it still matches the report scope, use it directly.
 ///
 /// The last capture is kept as the window's Snapshot, so the ids of the new
 /// controls work at once.
@@ -1207,7 +1224,7 @@ fn text_change_report(
     owner: isize,
     before: Option<&state::DesktopState>,
     patience: Duration,
-    mut read: Option<snapshot::SnapshotResult>,
+    read: Option<snapshot::SnapshotResult>,
 ) -> WindowReport {
     let deadline = Instant::now() + patience;
     let seen = before
@@ -1216,16 +1233,14 @@ fn text_change_report(
     let blocked = || !window::is_enabled(owner);
     const BLOCKED: &str = "The window acted on is not taking input until a dialog is answered \
                            or its work ends.";
-    // Read again what the caller's Snapshot read: started from a menu, the
-    // capture would leave out the window behind it, and with it the ids the
-    // caller holds for that window.
-    let target = state::snapshot_target(owner)
-        .filter(|target| window::exists(*target))
-        .unwrap_or(owner);
+    let target = report_target(owner);
+    let mut read = read.filter(|capture| {
+        capture.scanned_windows.first() == Some(&target)
+            && capture.use_dom == state::last_used_dom(target)
+    });
+    let mut observed_controls = None;
     let capture_with_ids = || snapshot::capture_window_with_ids(target);
     let mut first = true;
-    // The last capture that gave the controls ids. A capture `read` hands
-    // over was made for its text only.
     let mut with_ids = None;
     // `None` while a dialog blocks the window: its text is not the answer.
     let new_text = loop {
@@ -1239,10 +1254,8 @@ fn text_change_report(
             break Some(Vec::new());
         }
         first = false;
-        let (capture, gives_ids) = match read.take() {
-            Some(read) => (Ok(read), false),
-            None => (capture_with_ids(), true),
-        };
+        let from_wait = read.is_some();
+        let capture = read.take().map_or_else(capture_with_ids, Ok);
         let result = match capture {
             Ok(result) => result,
             Err(_) if !window::is_shown(owner) => return WindowReport::text("The window closed."),
@@ -1254,9 +1267,7 @@ fn text_change_report(
         };
         // The dialog can have opened during the capture.
         if window::exists(owner) && blocked() {
-            if gives_ids {
-                with_ids = Some(result);
-            }
+            with_ids = Some(result);
             break None;
         }
         let now = window_text(
@@ -1272,10 +1283,18 @@ fn text_change_report(
             .into_iter()
             .filter(|text| !seen.contains(text))
             .collect();
-        if gives_ids {
-            with_ids = Some(result);
+        if from_wait && new_text.is_empty() {
+            let nodes = result
+                .interactive_nodes
+                .iter()
+                .chain(&result.scrollable_nodes);
+            let controls = new_controls(nodes, before);
+            if !controls.is_empty() {
+                observed_controls = Some(controls);
+            }
         }
-        if !new_text.is_empty() {
+        with_ids = Some(result);
+        if !new_text.is_empty() || observed_controls.is_some() {
             break Some(new_text);
         }
         if deadline.saturating_duration_since(Instant::now()) <= TEXT_CHANGE_INTERVAL {
@@ -1298,7 +1317,7 @@ fn text_change_report(
                 .interactive_nodes
                 .iter()
                 .chain(&capture.scrollable_nodes);
-            let controls = new_controls(nodes, before);
+            let controls = observed_controls.unwrap_or_else(|| new_controls(nodes, before));
             snapshot::retain_observation(capture);
             controls
         }

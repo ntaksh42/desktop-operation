@@ -1,10 +1,8 @@
 //! UIA (UI Automation) COM wrapper used by the `Snapshot`/`WaitFor` tools.
 //!
-//! Performance-critical: every window's subtree is fetched with a single
-//! `FindAllBuildCache` call driven by an `IUIAutomationCacheRequest` that
-//! pre-registers the properties/patterns we need. Callers only ever read
-//! `Cached*` members — never `Current*` — so there are no per-element
-//! cross-process COM round trips (docs/SPEC.md "Snapshot 性能設計").
+//! Snapshot caches browser DOM subtrees in bulk and walks other windows
+//! level by level so slow providers can return partial results. Both paths
+//! cache the properties and patterns used to read each element.
 //!
 //! COM must be initialized MTA (`COINIT_MULTITHREADED`) on the calling
 //! thread before any function here is used; see [`ensure_com_initialized`].
@@ -373,7 +371,6 @@ pub(crate) enum ReadMode {
 /// layout and modal/scroll patterns to recognize the same controls as Snapshot.
 pub(crate) fn build_cache_request(
     automation: &IUIAutomation,
-    tree_filter: &IUIAutomationCondition,
     mode: ReadMode,
 ) -> WinResult<IUIAutomationCacheRequest> {
     let cache = unsafe { automation.CreateCacheRequest()? };
@@ -383,7 +380,7 @@ pub(crate) fn build_cache_request(
         // whole-desktop sweep.
         cache.SetAutomationElementMode(AutomationElementMode_None)?;
         cache.SetTreeScope(TreeScope_Subtree)?;
-        cache.SetTreeFilter(tree_filter)?;
+        cache.SetTreeFilter(&automation.RawViewCondition()?)?;
         for property in [
             UIA_NamePropertyId,
             UIA_ControlTypePropertyId,
@@ -432,10 +429,9 @@ pub(crate) fn build_cache_request(
             ] {
                 cache.AddPattern(pattern)?;
             }
-        } else {
-            for (property, _) in ACTION_AVAILABILITY {
-                cache.AddProperty(property)?;
-            }
+        }
+        for (property, _) in ACTION_AVAILABILITY {
+            cache.AddProperty(property)?;
         }
     }
     Ok(cache)
@@ -453,75 +449,29 @@ pub const INFORMATIVE_CONTROL_TYPES: &[i32] = &[
     UIA_ProgressBarControlTypeId.0,
 ];
 
-/// Builds the `FindAllBuildCache` filter condition: any of the interactive
-/// control types, any element exposing `ScrollPattern`, or a `Window` element
-/// (needed to detect nested modal dialogs), plus — when `include_text` — the
-/// informative text types. Filtering server-side keeps the marshaled element
-/// count down instead of fetching the whole subtree and discarding most of it
-/// client-side.
-///
-/// `include_text` is a real cost, not a preference. Measured across a busy
-/// desktop: a foreground capture goes from 106ms to 111ms, but a whole-desktop
-/// `scope=all` sweep goes from 2.6s to 4.5s, because text nodes outnumber
-/// controls several times over. A caller scanning every window is looking for
-/// *which* window to work in; the text inside them is what the follow-up
-/// foreground capture is for.
-pub fn build_condition(
-    automation: &IUIAutomation,
-    include_text: bool,
-) -> WinResult<IUIAutomationCondition> {
-    unsafe {
-        let informative: &[i32] = if include_text {
-            INFORMATIVE_CONTROL_TYPES
-        } else {
-            &[]
-        };
-        let mut conditions: Vec<Option<IUIAutomationCondition>> =
-            Vec::with_capacity(INTERACTIVE_CONTROL_TYPES.len() + informative.len() + 3);
-        for &control_type in INTERACTIVE_CONTROL_TYPES.iter().chain(informative) {
-            conditions.push(Some(automation.CreatePropertyCondition(
-                UIA_ControlTypePropertyId,
-                &variant_i4(control_type),
-            )?));
+/// Whether a cached node belongs in the normal (non-DOM) window report.
+fn is_listed(element: &IUIAutomationElement, role: i32, text: bool) -> bool {
+    INTERACTIVE_CONTROL_TYPES.contains(&role)
+        || role == WINDOW_CONTROL_TYPE
+        || text && INFORMATIVE_CONTROL_TYPES.contains(&role)
+        || unsafe {
+            element
+                .GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .is_ok()
         }
-        conditions.push(Some(automation.CreatePropertyCondition(
-            UIA_IsScrollPatternAvailablePropertyId,
-            &variant_bool(true),
-        )?));
-        conditions.push(Some(automation.CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &variant_i4(WINDOW_CONTROL_TYPE),
-        )?));
-        // A provider can attach actions to a custom control or pane. Match the
-        // action as well as the role to avoid bringing in every layout pane.
-        let custom_roles = [UIA_CustomControlTypeId, UIA_PaneControlTypeId]
-            .into_iter()
-            .map(|role| {
-                automation
-                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &variant_i4(role.0))
-                    .map(Some)
-            })
-            .collect::<WinResult<Vec<_>>>()?;
-        let actions = ACTION_AVAILABILITY
-            .into_iter()
-            .map(|(property, _)| {
-                automation
-                    .CreatePropertyCondition(property, &variant_bool(true))
-                    .map(Some)
-            })
-            .collect::<WinResult<Vec<_>>>()?;
-        conditions.push(Some(automation.CreateAndCondition(
-            &automation.CreateOrConditionFromNativeArray(&custom_roles)?,
-            &automation.CreateOrConditionFromNativeArray(&actions)?,
-        )?));
-        automation.CreateOrConditionFromNativeArray(&conditions)
-    }
+        || [UIA_CustomControlTypeId.0, UIA_PaneControlTypeId.0].contains(&role)
+            && ACTION_AVAILABILITY
+                .iter()
+                .any(|(property, _)| cached_flag(element, *property))
 }
 
-/// DOM capture needs informative text nodes as well as actionable controls,
-/// so it fetches the complete cached subtree in one cross-process call.
-pub fn build_dom_condition(automation: &IUIAutomation) -> WinResult<IUIAutomationCondition> {
-    unsafe { automation.CreateTrueCondition() }
+fn cached_flag(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> bool {
+    unsafe {
+        element
+            .GetCachedPropertyValue(property)
+            .and_then(|value| VariantToBoolean(&value))
+            .is_ok_and(|value| value.as_bool())
+    }
 }
 
 /// Reads every `Cached*` member of `element` into a [`RawElement`]. Each
@@ -599,12 +549,7 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
         } else if !INTERACTIVE_CONTROL_TYPES.contains(&control_type) {
             let actions = ACTION_AVAILABILITY
                 .into_iter()
-                .filter(|(property, _)| {
-                    element
-                        .GetCachedPropertyValue(*property)
-                        .and_then(|value| VariantToBoolean(&value))
-                        .is_ok_and(|value| value.as_bool())
-                })
+                .filter(|(property, _)| cached_flag(element, *property))
                 .map(|(_, action)| action)
                 .collect();
             (Vec::new(), actions, Vec::new())
@@ -831,17 +776,11 @@ pub(crate) unsafe fn runtime_id_from_safe_array(
     }
 }
 
-/// Walks one top-level window's subtree in a single `FindAllBuildCache`
-/// call, returning the window's own (root) element plus every matching
-/// descendant, in document order.
-///
-/// This is the hot path the CacheRequest design exists for: one subtree
-/// cache build per window, followed only by `Cached*` reads. A filtered
-/// `FindAllBuildCache` call is retained as a compatibility fallback.
+/// Fetches the whole browser subtree in one cache build, then returns the
+/// root and descendants in document order.
 pub(crate) fn walk_window(
     automation: &IUIAutomation,
     cache_request: &IUIAutomationCacheRequest,
-    condition: &IUIAutomationCondition,
     hwnd: HWND,
     mode: ReadMode,
 ) -> WinResult<(RawElement, Vec<RawElement>)> {
@@ -849,32 +788,20 @@ pub(crate) fn walk_window(
         let root = automation.ElementFromHandleBuildCache(hwnd, cache_request)?;
         let root_raw = read_element(&root, mode);
         let mut elements = Vec::new();
-        let walked = collect_cached_children(&root, None, &mut elements, mode);
-
-        // The cached walk descends through `GetCachedChildren`, which only
-        // returns children matching the cache request's TreeFilter. A window
-        // whose root's immediate children are all filtered out — Task Manager
-        // puts its controls under panes the filter rejects — yields an empty
-        // *successful* walk, and the tree is reported as having no controls
-        // at all. Fall back whenever the walk produced nothing, not only when
-        // it errored: `FindAllBuildCache` searches the whole subtree rather
-        // than stopping at the first non-matching level.
-        if walked.is_err() || elements.is_empty() {
+        if collect_cached_children(&root, None, &mut elements, mode).is_err() {
+            // Some providers cannot supply cached children. A successful
+            // empty walk is valid and needs no second scan.
             elements.clear();
-            // The cached root holds no live reference (`AutomationElementMode_None`),
-            // so searching from it needs one fetched fresh.
+            let condition = automation.RawViewCondition()?;
             let live_root = automation.ElementFromHandle(hwnd)?;
-            // FindAll returns a flat list. Caching each match's descendants
-            // again makes the provider repeat work for every matching ancestor.
             let element_cache = cache_request.Clone()?;
             element_cache.SetTreeScope(TreeScope_Element)?;
-            let array =
-                live_root.FindAllBuildCache(TreeScope_Subtree, condition, &element_cache)?;
-            let len = array.Length()?.max(0) as usize;
-            elements.reserve(len);
-            for i in 0..len as i32 {
-                let element = array.GetElement(i)?;
-                elements.push(read_element(&element, mode));
+            let matches =
+                live_root.FindAllBuildCache(TreeScope_Subtree, &condition, &element_cache)?;
+            let len = matches.Length()?.max(0);
+            elements.reserve(len as usize);
+            for index in 0..len {
+                elements.push(read_element(&matches.GetElement(index)?, mode));
             }
         }
         // An element poll reads no automation ids, which name a row.
@@ -958,7 +885,7 @@ pub(crate) fn walk_window_by_level(
         let everything = automation.CreateTrueCondition()?;
         let shown =
             automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &variant_bool(false))?;
-        let cache = build_cache_request(automation, &everything, mode)?;
+        let cache = build_cache_request(automation, mode)?;
         cache.SetTreeScope(TreeScope_Element)?;
         // Each element is asked for its children, so it needs a live reference.
         cache.SetAutomationElementMode(AutomationElementMode_Full)?;
@@ -994,18 +921,6 @@ const ITEM_CONTAINER_TYPES: &[i32] = &[
     UIA_DataGridControlTypeId.0,
     UIA_TableControlTypeId.0,
 ];
-
-/// Whether [`build_condition`] would take `element`.
-unsafe fn is_listed(element: &IUIAutomationElement, raw: &RawElement, include_text: bool) -> bool {
-    INTERACTIVE_CONTROL_TYPES.contains(&raw.control_type)
-        || include_text && INFORMATIVE_CONTROL_TYPES.contains(&raw.control_type)
-        || raw.control_type == WINDOW_CONTROL_TYPE
-        || unsafe {
-            element
-                .GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-                .is_ok()
-        }
-}
 
 /// One walk of [`walk_window_by_level`].
 struct Level<'a> {
@@ -1073,7 +988,7 @@ impl Level<'_> {
                 // `list_view::name_rows`).
                 let list_view_row = raw.control_type == UIA_ListItemControlTypeId.0
                     && crate::list_view::row_of(&raw.automation_id).is_some();
-                let child_parent = if is_listed(&child, &raw, self.include_text) {
+                let child_parent = if is_listed(&child, raw.control_type, self.include_text) {
                     raw.parent_index = parent_index;
                     let mut elements = lock(&self.progress.elements);
                     elements.push(raw);
@@ -1601,9 +1516,7 @@ unsafe fn collect_cached_children(
 ) -> WinResult<()> {
     unsafe {
         // A leaf answers with S_OK and a null array, which windows-rs surfaces
-        // as an error carrying no HRESULT. Treating that as a failure aborted
-        // the walk at the first leaf, so every window paid for a second,
-        // uncached `FindAllBuildCache` pass on top of this one.
+        // as an error carrying no HRESULT.
         let array = match element.GetCachedChildren() {
             Ok(array) => array,
             Err(error) if error.code().is_ok() => return Ok(()),
