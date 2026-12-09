@@ -389,7 +389,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Type",
-        description = "Enters text into the field at coordinates [x, y] or with a Snapshot id (label). Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; press_enter then posts a click and Enter to that point. Where UI Automation cannot write the field and loc is given, a click and the characters are posted to the window at that point instead (no clear). With headed=true the field is clicked and typed into, and caret_position 'idle' (where the click lands) and 'end' then tell apart. Provide either loc or label."
+        description = "Enters text into a field by loc ([x, y]), Snapshot id (label), or find/role with an optional window. Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; press_enter then posts a click and Enter to that point. Where UI Automation cannot write the field and loc is given, a click and the characters are posted to the window at that point instead (no clear). With headed=true the field is clicked and typed into, and caret_position 'idle' (where the click lands) and 'end' then tell apart. Provide one target."
     )]
     async fn type_tool(
         &self,
@@ -403,7 +403,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Scroll",
-        description = "Scrolls the view around coordinates [x, y] or a Snapshot id (label). Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 is about 3 lines). Without headed=true it goes through UI Automation and reports the position reached; with it, the mouse wheel is turned, at the current mouse position when neither loc nor label is given, optionally with modifier (shift/ctrl/alt/win) held."
+        description = "Scrolls a target by loc ([x, y]), Snapshot id (label), or find/role with an optional window. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 is about 3 lines). Without headed=true it goes through UI Automation and reports the position reached; with it, the mouse wheel is turned, at the current mouse position when no target is given, optionally with modifier (shift/ctrl/alt/win) held."
     )]
     async fn scroll(
         &self,

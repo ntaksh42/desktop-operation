@@ -14,6 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::input_sim::{self, MouseButton};
 use crate::params::{BoolOrString, ListOrString, opt_bool};
 use crate::semantic::{self, PointTarget, WrittenValue};
+use crate::tools::invoke_element::NamedTarget;
 use crate::tools::support::{
     bring_forward, brought_note, describe_node, resolve_node_required, resolve_point_required,
 };
@@ -62,11 +63,12 @@ pub enum CaretPosition {
 pub struct TypeParams {
     /// The text to type.
     pub text: String,
-    /// Target coordinates `[x, y]`. Provide either `loc` or `label`.
+    /// Target coordinates `[x, y]`.
     pub loc: Option<ListOrString<i32>>,
-    /// UI element id from a retained Snapshot. Provide either
-    /// `loc` or `label`.
+    /// UI element id from a retained Snapshot.
     pub label: Option<i64>,
+    #[serde(flatten)]
+    pub named_target: NamedTarget,
     /// Clear existing text (Ctrl+A, Backspace) before typing. Defaults to
     /// false.
     pub clear: Option<BoolOrString>,
@@ -79,7 +81,10 @@ pub struct TypeParams {
 
 /// Types `text` at the resolved location and returns the confirmation
 /// message.
-pub fn type_text(params: TypeParams) -> Result<String, String> {
+pub fn type_text(mut params: TypeParams) -> Result<String, String> {
+    params.label = params
+        .named_target
+        .resolve_label(params.loc.is_some(), params.label)?;
     if crate::background::reason().is_some() {
         return type_in_background(params);
     }

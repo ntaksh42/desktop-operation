@@ -247,6 +247,7 @@ fn a_field_with_its_middle_covered_is_typed_into_by_id() {
         .element_id;
 
     type_text(TypeParams {
+        named_target: Default::default(),
         text: "typed beside it".to_string(),
         loc: None,
         label: Some(field as i64),

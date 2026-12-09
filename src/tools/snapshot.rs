@@ -433,7 +433,7 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
 fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, String> {
     let result =
         result.map_err(|e| format!("Error capturing desktop state: {e}. Please try again."))?;
-    Ok(retain(result))
+    Ok(retain(result, state::set_state))
 }
 
 /// A capture of the application owning `handle` that gives its controls ids,
@@ -488,9 +488,13 @@ pub(crate) fn capture_named_window_with_ids(query: Option<&str>) -> Result<Snaps
     )
 }
 
-/// Keeps a capture's element ids, as a Snapshot of its windows does.
-pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
-    state::set_state(state::DesktopState {
+/// Updates the current capture and keeps its IDs in the observation history.
+pub(crate) fn retain_observation(result: SnapshotResult) {
+    retain(result, state::set_observed_state);
+}
+
+fn retain(result: SnapshotResult, publish_state: fn(state::DesktopState)) -> SnapshotOutput {
+    publish_state(state::DesktopState {
         generation: result.generation,
         windows: result.scanned_windows,
         whole_desktop: result.whole_desktop,

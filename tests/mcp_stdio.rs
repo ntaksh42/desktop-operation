@@ -84,6 +84,51 @@ fn mcp_contract_reports_failures_and_rejects_invalid_requests() {
 }
 
 #[test]
+fn type_and_scroll_advertise_and_validate_named_targets() {
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let tools = server.request(2, "tools/list", json!({}));
+    let listed = tools["result"]["tools"].as_array().expect("tools array");
+
+    let mut request_id = 3;
+    for name in ["Type", "Scroll"] {
+        let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
+        for field in ["find", "role", "window", "loc", "label", "headed"] {
+            assert!(
+                tool["inputSchema"]["properties"][field].is_object(),
+                "{tool}"
+            );
+        }
+
+        for (mut arguments, expected_text) in [
+            (json!({"window": "Editor"}), "pass find or role with it"),
+            (
+                json!({"find": "Editor", "loc": [1, 2]}),
+                "Pass loc/label or find/role",
+            ),
+            (
+                json!({"role": "edit", "label": 1, "headed": true}),
+                "Pass loc/label or find/role",
+            ),
+            (json!({"find": "  "}), "find is empty"),
+            (json!({"role": "  "}), "role is empty"),
+        ] {
+            if name == "Type" {
+                arguments["text"] = json!("text");
+            }
+            let response = server.call_tool(request_id, name, arguments);
+            assert_tool_error(&response, expected_text);
+            assert_eq!(
+                response["result"]["structuredContent"]["disposition"],
+                json!("not_delivered"),
+                "{response}"
+            );
+            request_id += 1;
+        }
+    }
+}
+
+#[test]
 fn an_app_call_that_did_nothing_is_an_error() {
     let mut server = McpServer::spawn("");
     server.initialize();

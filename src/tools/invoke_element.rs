@@ -61,6 +61,61 @@ pub struct InvokeElementParams {
     pub window: Option<String>,
 }
 
+/// Direct target for Type and Scroll.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct NamedTarget {
+    /// Control name or automation id. Exact matches take precedence over
+    /// partial matches. Can be combined with role and window.
+    pub find: Option<String>,
+    /// Control type, such as edit or list. Can be used with or without find.
+    pub role: Option<String>,
+    /// Fuzzy window title for find or role. Defaults to the window of the
+    /// latest Snapshot.
+    pub window: Option<String>,
+}
+
+impl NamedTarget {
+    pub(crate) fn resolve_label(
+        &self,
+        has_location: bool,
+        label: Option<i64>,
+    ) -> Result<Option<i64>, String> {
+        let by_name = has_named_target(self.find.as_deref(), self.role.as_deref())?;
+        if by_name && (has_location || label.is_some()) {
+            return Err("Pass loc/label or find/role, not both".to_string());
+        }
+        validate_named_window(self.window.as_deref(), by_name)?;
+        if !by_name {
+            return Ok(label);
+        }
+        let id = find_by_name(
+            self.window.as_deref(),
+            self.find.as_deref(),
+            self.role.as_deref(),
+            "label",
+        )?;
+        i64::try_from(id)
+            .map(Some)
+            .map_err(|_| format!("The selected element id is out of range. {NOT_SENT}"))
+    }
+}
+
+fn has_named_target(find: Option<&str>, role: Option<&str>) -> Result<bool, String> {
+    for (name, value) in [("find", find), ("role", role)] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(format!("{name} is empty"));
+        }
+    }
+    Ok(find.is_some() || role.is_some())
+}
+
+fn validate_named_window(window: Option<&str>, by_name: bool) -> Result<(), String> {
+    if window.is_some() && !by_name {
+        return Err("window picks where find and role look; pass find or role with it".to_string());
+    }
+    Ok(())
+}
+
 /// Most candidates listed when find and role fit more than one control.
 const MAX_LISTED_CANDIDATES: usize = 10;
 
@@ -70,6 +125,7 @@ fn find_by_name(
     window: Option<&str>,
     find: Option<&str>,
     role: Option<&str>,
+    id_parameter: &str,
 ) -> Result<u64, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let capture = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
@@ -87,12 +143,13 @@ fn find_by_name(
             find,
             role,
         );
-        refuse_disabled(&disabled).and_then(|()| choose(&fit, capture.actionable_complete))
+        refuse_disabled(&disabled)
+            .and_then(|()| choose(&fit, capture.actionable_complete, id_parameter))
     } else {
-        choose(&fit, capture.actionable_complete)
+        choose(&fit, capture.actionable_complete, id_parameter)
     };
     // Kept either way, so that the listed ids, or the one chosen, work.
-    snapshot::retain(capture);
+    snapshot::retain_observation(capture);
     chosen
 }
 
@@ -127,7 +184,7 @@ fn refuse_disabled(disabled: &[&ElementNode]) -> Result<(), String> {
 /// The id of the one control in `fit`, or why none is chosen. A window not
 /// read to the end (`complete` false) can hold another control that fits, or
 /// the one whose whole name is `find`, so then none is.
-fn choose(fit: &[&ElementNode], complete: bool) -> Result<u64, String> {
+fn choose(fit: &[&ElementNode], complete: bool, id_parameter: &str) -> Result<u64, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     match fit {
         // A window not read to the end can hold another control that fits,
@@ -142,13 +199,13 @@ fn choose(fit: &[&ElementNode], complete: bool) -> Result<u64, String> {
         candidates => {
             let mut message = refuse(if complete {
                 format!(
-                    "{} controls fit find and role; pass the element_id of the one meant",
+                    "{} controls fit find and role; pass the {id_parameter} of the one meant",
                     candidates.len()
                 )
             } else {
                 format!(
                     "The scan of the window ran out of time, so more controls may fit; {} \
-                     did. Pass the element_id of the one meant",
+                     did. Pass the {id_parameter} of the one meant",
                     candidates.len()
                 )
             });
@@ -380,18 +437,11 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     if let Some(more) = params.element_ids {
         ids.extend(more.into_list()?);
     }
-    for (name, value) in [("find", &params.find), ("role", &params.role)] {
-        if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
-            return Err(format!("{name} is empty"));
-        }
-    }
-    let by_name = params.find.is_some() || params.role.is_some();
+    let by_name = has_named_target(params.find.as_deref(), params.role.as_deref())?;
     if by_name && !ids.is_empty() {
         return Err("Pass element ids or find/role, not both".to_string());
     }
-    if params.window.is_some() && !by_name {
-        return Err("window picks where find and role look; pass find or role with it".to_string());
-    }
+    validate_named_window(params.window.as_deref(), by_name)?;
     if ids.is_empty() && !by_name {
         return Err("Provide element_id, element_ids, or find/role".to_string());
     }
@@ -419,6 +469,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             params.window.as_deref(),
             params.find.as_deref(),
             params.role.as_deref(),
+            "element_id",
         )?);
     }
     // Read before acting: measure changes against the retained Snapshot of
@@ -940,7 +991,7 @@ fn text_change_report(
                 .iter()
                 .chain(&capture.scrollable_nodes);
             let controls = new_controls(nodes, before);
-            snapshot::retain(capture);
+            snapshot::retain_observation(capture);
             controls
         }
         _ => Vec::new(),
@@ -1321,19 +1372,30 @@ mod tests {
             ..Default::default()
         };
         let save_as = node(7, "Save As");
-        assert_eq!(choose(&[&save_as], true), Ok(7));
-        let error = choose(&[&save_as], false).unwrap_err();
+        assert_eq!(choose(&[&save_as], true, "element_id"), Ok(7));
+        let error = choose(&[&save_as], false, "label").unwrap_err();
         assert!(error.contains("ran out of time"), "{error}");
+        assert!(error.contains("Pass the label of the one meant"), "{error}");
         assert!(error.contains("id=7 button \"Save As\""), "{error}");
-        assert!(choose(&[], false).unwrap_err().contains("timeout_ms"));
+        assert!(
+            choose(&[], false, "element_id")
+                .unwrap_err()
+                .contains("timeout_ms")
+        );
         let many: Vec<ElementNode> = (0..12).map(|id| node(id, "Item")).collect();
         let refs: Vec<&ElementNode> = many.iter().collect();
-        let error = choose(&refs, true).unwrap_err();
+        let error = choose(&refs, true, "element_id").unwrap_err();
         assert!(error.starts_with("12 controls fit"), "{error}");
+        assert!(
+            error.contains("pass the element_id of the one meant"),
+            "{error}"
+        );
         assert!(
             error.ends_with("(and 2 more; narrow find or role)"),
             "{error}"
         );
+        let error = choose(&refs, true, "label").unwrap_err();
+        assert!(error.contains("pass the label of the one meant"), "{error}");
     }
 
     #[test]

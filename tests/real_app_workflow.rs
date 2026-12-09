@@ -137,6 +137,7 @@ fn text_typed_into_notepad_registers_as_an_edit() {
         .unwrap_or_else(|| panic!("no editing surface in the capture: {nodes:#?}"));
 
     type_text(TypeParams {
+        named_target: Default::default(),
         text: "workflow against a real editor".to_string(),
         loc: None,
         label: Some(surface.element_id as i64),
@@ -190,6 +191,7 @@ fn long_text_arrives_whole_in_a_real_editor() {
     assert_eq!(text.len(), 608);
 
     type_text(TypeParams {
+        named_target: Default::default(),
         text: text.clone(),
         loc: None,
         label: Some(surface.element_id as i64),
