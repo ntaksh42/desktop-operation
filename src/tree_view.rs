@@ -159,8 +159,11 @@ impl Remote {
         let mut chars = vec![0u8; TEXT_CHARS * 2];
         self.0.read(ITEM_BYTES, &mut chars)?;
         let wide: Vec<u16> = chars
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .take_while(|&unit| unit != 0)
             .collect();
         Some(ReadItem {

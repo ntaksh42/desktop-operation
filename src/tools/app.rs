@@ -246,13 +246,11 @@ fn resize(name: Option<&str>, loc: Option<(i32, i32)>, size: Option<(i32, i32)>)
             ));
         }
     }
-    for (refused, state) in [(window::is_maximized(target.handle), "maximized")] {
-        if refused {
-            return Err(format!(
-                "{} is {state}, so it was not resized.",
-                target.title
-            ));
-        }
+    if window::is_maximized(target.handle) {
+        return Err(format!(
+            "{} is maximized, so it was not resized.",
+            target.title
+        ));
     }
 
     crate::delivery::attempt();
