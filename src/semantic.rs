@@ -404,10 +404,17 @@ impl OpenedWindows {
     }
 
     pub(crate) fn titles(&self) -> Vec<String> {
+        self.windows()
+            .into_iter()
+            .map(|window| window.title)
+            .collect()
+    }
+
+    /// The titled windows of the application that were not there before.
+    pub(crate) fn windows(&self) -> Vec<window::WindowInfo> {
         window::titled_windows_of(self.pid)
             .into_iter()
             .filter(|now| !self.before.contains(&now.handle))
-            .map(|window| window.title)
             .collect()
     }
 }

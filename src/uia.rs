@@ -1086,6 +1086,18 @@ pub(crate) fn find_matching_element(
         if candidates.len() == 1 && identity.unique {
             return Ok(candidates.remove(0));
         }
+        // One control can be exposed twice: a popup menu's item is listed
+        // under the popup and again, with no size, under the window that owns
+        // it. A look-alike that has no size is not one that could be meant;
+        // the ones left that sit where the Snapshot saw the control are it.
+        candidates.retain(|candidate| has_size(candidate));
+        if !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|candidate| at_place(candidate, identity.bounding_box))
+        {
+            return Ok(candidates.remove(0));
+        }
         Err(format!(
             "Element {} ({:?}) is no longer there{}. Call Snapshot again",
             identity.element_id,
@@ -1096,6 +1108,30 @@ pub(crate) fn find_matching_element(
             }
         ))
     }
+}
+
+/// Whether `element` takes up any room on the screen.
+unsafe fn has_size(element: &IUIAutomationElement) -> bool {
+    unsafe { element.CurrentBoundingRectangle() }
+        .is_ok_and(|rect| rect.right > rect.left && rect.bottom > rect.top)
+}
+
+/// Whether `element` covers the rectangle `(left, top, right, bottom)`, give
+/// or take a pixel or two of rounding.
+unsafe fn at_place(
+    element: &IUIAutomationElement,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> bool {
+    const SLACK: i32 = 2;
+    if right <= left || bottom <= top {
+        return false;
+    }
+    unsafe { element.CurrentBoundingRectangle() }.is_ok_and(|rect| {
+        (rect.left - left).abs() <= SLACK
+            && (rect.top - top).abs() <= SLACK
+            && (rect.right - right).abs() <= SLACK
+            && (rect.bottom - bottom).abs() <= SLACK
+    })
 }
 
 /// What `element` is called now, the way the Snapshot that recorded
