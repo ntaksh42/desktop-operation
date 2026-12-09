@@ -22,10 +22,12 @@ use windows::Win32::System::Ole::{
     SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8,
+    VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VariantToBoolean,
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{Interface, Result as WinResult};
+
+use crate::state::SupportedAction;
 
 pub(crate) mod changes;
 
@@ -65,6 +67,12 @@ pub struct RawElement {
     /// The list view whose row this is, when UI Automation gave the row no
     /// name and it was named from the list view's own text (see `list_view`).
     pub list_view: Option<isize>,
+}
+
+impl RawElement {
+    pub(crate) fn is_interactive(&self) -> bool {
+        INTERACTIVE_CONTROL_TYPES.contains(&self.control_type) || !self.supported_actions.is_empty()
+    }
 }
 
 /// Longest value kept per element. Values are read to report what changed,
@@ -182,7 +190,7 @@ pub(crate) fn set_scan_timeouts(
 
 /// Control-type ids considered "interactive" (docs/SPEC.md §6 item 4):
 /// Button/CheckBox/ComboBox/Edit/Hyperlink/ListItem/MenuItem/RadioButton/
-/// TabItem/TreeItem/SplitButton, and Slider, whose value is set by `Type`.
+/// TabItem/TreeItem/SplitButton, table rows and headers, and numeric controls.
 pub const INTERACTIVE_CONTROL_TYPES: &[i32] = &[
     UIA_ButtonControlTypeId.0,
     UIA_CheckBoxControlTypeId.0,
@@ -196,6 +204,28 @@ pub const INTERACTIVE_CONTROL_TYPES: &[i32] = &[
     UIA_TreeItemControlTypeId.0,
     UIA_SplitButtonControlTypeId.0,
     UIA_SliderControlTypeId.0,
+    UIA_DataItemControlTypeId.0,
+    UIA_HeaderItemControlTypeId.0,
+    UIA_SpinnerControlTypeId.0,
+];
+
+const ACTION_AVAILABILITY: [(UIA_PROPERTY_ID, SupportedAction); 4] = [
+    (
+        UIA_IsInvokePatternAvailablePropertyId,
+        SupportedAction::Invoke,
+    ),
+    (
+        UIA_IsSelectionItemPatternAvailablePropertyId,
+        SupportedAction::SelectionItem,
+    ),
+    (
+        UIA_IsTogglePatternAvailablePropertyId,
+        SupportedAction::Toggle,
+    ),
+    (
+        UIA_IsExpandCollapsePatternAvailablePropertyId,
+        SupportedAction::ExpandCollapse,
+    ),
 ];
 
 pub const WINDOW_CONTROL_TYPE: i32 = UIA_WindowControlTypeId.0;
@@ -373,6 +403,10 @@ pub(crate) fn build_cache_request(
             ] {
                 cache.AddPattern(pattern)?;
             }
+        } else {
+            for (property, _) in ACTION_AVAILABILITY {
+                cache.AddProperty(property)?;
+            }
         }
     }
     Ok(cache)
@@ -414,7 +448,7 @@ pub fn build_condition(
             &[]
         };
         let mut conditions: Vec<Option<IUIAutomationCondition>> =
-            Vec::with_capacity(INTERACTIVE_CONTROL_TYPES.len() + informative.len() + 2);
+            Vec::with_capacity(INTERACTIVE_CONTROL_TYPES.len() + informative.len() + 3);
         for &control_type in INTERACTIVE_CONTROL_TYPES.iter().chain(informative) {
             conditions.push(Some(automation.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
@@ -428,6 +462,28 @@ pub fn build_condition(
         conditions.push(Some(automation.CreatePropertyCondition(
             UIA_ControlTypePropertyId,
             &variant_i4(WINDOW_CONTROL_TYPE),
+        )?));
+        // A provider can attach actions to a custom control or pane. Match the
+        // action as well as the role to avoid bringing in every layout pane.
+        let custom_roles = [UIA_CustomControlTypeId, UIA_PaneControlTypeId]
+            .into_iter()
+            .map(|role| {
+                automation
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &variant_i4(role.0))
+                    .map(Some)
+            })
+            .collect::<WinResult<Vec<_>>>()?;
+        let actions = ACTION_AVAILABILITY
+            .into_iter()
+            .map(|(property, _)| {
+                automation
+                    .CreatePropertyCondition(property, &variant_bool(true))
+                    .map(Some)
+            })
+            .collect::<WinResult<Vec<_>>>()?;
+        conditions.push(Some(automation.CreateAndCondition(
+            &automation.CreateOrConditionFromNativeArray(&custom_roles)?,
+            &automation.CreateOrConditionFromNativeArray(&actions)?,
         )?));
         automation.CreateOrConditionFromNativeArray(&conditions)
     }
@@ -511,6 +567,18 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
 
         let (runtime_id, supported_actions, states) = if mode == ReadMode::Snapshot {
             read_action_details(element)
+        } else if !INTERACTIVE_CONTROL_TYPES.contains(&control_type) {
+            let actions = ACTION_AVAILABILITY
+                .into_iter()
+                .filter(|(property, _)| {
+                    element
+                        .GetCachedPropertyValue(*property)
+                        .and_then(|value| VariantToBoolean(&value))
+                        .is_ok_and(|value| value.as_bool())
+                })
+                .map(|(_, action)| action)
+                .collect();
+            (Vec::new(), actions, Vec::new())
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
@@ -791,7 +859,14 @@ pub(crate) fn walk_window(
 /// Control types that stand for a piece of data. A list that recycles its rows
 /// hands a row's runtime id to the next item shown there, so for these the name
 /// has to match as well.
-const ITEM_CONTROL_TYPES: &[&str] = &["listitem", "treeitem", "dataitem", "menuitem", "tabitem"];
+const ITEM_CONTROL_TYPES: &[&str] = &[
+    "listitem",
+    "treeitem",
+    "dataitem",
+    "headeritem",
+    "menuitem",
+    "tabitem",
+];
 
 pub(crate) const OWNER_REPLACED: &str = "The element's window is closed, and its handle now belongs to another \
      application. Call Snapshot again";
