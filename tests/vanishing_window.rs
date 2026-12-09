@@ -167,6 +167,7 @@ fn typing_into_a_closed_window_is_refused() {
     assert!(wait_until_gone(handle), "the window did not close");
 
     let error = type_text(TypeParams {
+        named_target: Default::default(),
         text: "text with nowhere to go".to_string(),
         loc: None,
         label: Some(edit.element_id as i64),

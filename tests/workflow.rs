@@ -67,6 +67,7 @@ fn a_capture_then_act_loop_holds_together() {
         .find(|node| node.control_type == "edit")
         .expect("no edit control in the capture");
     type_text(TypeParams {
+        named_target: Default::default(),
         text: "workflow text".to_string(),
         loc: None,
         label: Some(edit.element_id as i64),
@@ -203,6 +204,7 @@ fn typing_into_two_fields_in_turn_keeps_them_separate() {
     ] {
         let (x, y) = app.center_of(rect);
         type_text(TypeParams {
+            named_target: Default::default(),
             text: text.to_string(),
             loc: Some(ListOrString::List(vec![x, y])),
             label: None,

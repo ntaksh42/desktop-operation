@@ -10,6 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use crate::input_sim;
 use crate::params::ListOrString;
 use crate::semantic::{self, PointTarget};
+use crate::tools::invoke_element::NamedTarget;
 use crate::tools::support::{
     bring_forward, brought_note, describe_node, resolve_node_required, resolve_point_optional,
     resolve_point_required,
@@ -56,11 +57,12 @@ impl ScrollDirection {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ScrollParams {
-    /// Target coordinates `[x, y]`. Optional — defaults to the current
-    /// cursor position.
+    /// Target coordinates `[x, y]`.
     pub loc: Option<ListOrString<i32>>,
     /// UI element id from a retained Snapshot.
     pub label: Option<i64>,
+    #[serde(flatten)]
+    pub named_target: NamedTarget,
     /// Scroll axis: `vertical` (default) or `horizontal`.
     #[serde(rename = "type")]
     pub scroll_type: Option<ScrollType>,
@@ -76,7 +78,7 @@ pub struct ScrollParams {
 /// Scrolls at the resolved location (or the current cursor position) and
 /// returns the confirmation message, or an error string for an invalid
 /// type/direction combination.
-pub fn scroll(params: ScrollParams) -> Result<String, String> {
+pub fn scroll(mut params: ScrollParams) -> Result<String, String> {
     let scroll_type = params.scroll_type.unwrap_or(ScrollType::Vertical);
     let direction = params.direction.unwrap_or(ScrollDirection::Down);
     let wheel_times = params.wheel_times.unwrap_or(1);
@@ -96,6 +98,9 @@ pub fn scroll(params: ScrollParams) -> Result<String, String> {
         return Ok(r#"Invalid direction. Use "left" or "right"."#.to_string());
     }
 
+    params.label = params
+        .named_target
+        .resolve_label(params.loc.is_some(), params.label)?;
     if crate::background::reason().is_some() {
         return scroll_in_background(params, scroll_type, direction, wheel_times as u32);
     }
@@ -248,6 +253,7 @@ mod tests {
 
     fn params(wheel_times: i64) -> ScrollParams {
         ScrollParams {
+            named_target: Default::default(),
             loc: None,
             label: None,
             scroll_type: None,

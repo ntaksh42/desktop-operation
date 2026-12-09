@@ -141,12 +141,28 @@ impl DesktopState {
 /// Snapshots kept at once, newest last. Each holds its own windows.
 const KEPT_SNAPSHOTS: usize = 16;
 
-static STATE: OnceLock<Mutex<Vec<DesktopState>>> = OnceLock::new();
-/// Snapshots replaced by a later one of the same windows, newest last. Their
-/// ids still name an element, which is looked up again in the Snapshot that
-/// replaced them: a caller narrowing one window with several `find` or `role`
-/// Snapshots keeps the ids each of them printed.
-static SUPERSEDED: OnceLock<Mutex<Vec<DesktopState>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+enum SnapshotOrigin {
+    Explicit,
+    Observation,
+}
+
+#[derive(Default)]
+struct RetainedSnapshots {
+    active: Vec<(DesktopState, SnapshotOrigin)>,
+    // Superseded IDs are resolved against the latest active capture. Keep
+    // automatic observations from consuming the caller's Snapshot budget.
+    explicit: Vec<DesktopState>,
+    observations: Vec<DesktopState>,
+}
+
+impl RetainedSnapshots {
+    fn active(&self) -> impl DoubleEndedIterator<Item = &DesktopState> {
+        self.active.iter().map(|(state, _)| state)
+    }
+}
+
+static STATE: OnceLock<Mutex<RetainedSnapshots>> = OnceLock::new();
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 pub fn next_generation() -> u32 {
@@ -157,16 +173,9 @@ pub fn element_id(generation: u32, index: usize) -> u64 {
     ((generation as u64) << 32) | index as u64
 }
 
-fn state_lock() -> MutexGuard<'static, Vec<DesktopState>> {
+fn state_lock() -> MutexGuard<'static, RetainedSnapshots> {
     STATE
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-fn superseded_lock() -> MutexGuard<'static, Vec<DesktopState>> {
-    SUPERSEDED
-        .get_or_init(|| Mutex::new(Vec::new()))
+        .get_or_init(|| Mutex::new(RetainedSnapshots::default()))
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -174,36 +183,49 @@ fn superseded_lock() -> MutexGuard<'static, Vec<DesktopState>> {
 /// Publishes a Snapshot (called by Snapshot after a capture). It replaces the
 /// kept Snapshots that read any of its windows; the others stay usable.
 pub fn set_state(state: DesktopState) {
+    publish_state(state, SnapshotOrigin::Explicit);
+}
+
+pub(crate) fn set_observed_state(state: DesktopState) {
+    publish_state(state, SnapshotOrigin::Observation);
+}
+
+fn publish_state(state: DesktopState, origin: SnapshotOrigin) {
     // A sweep of the whole desktop looks at no window in particular.
     crate::window::note_viewed(if state.whole_desktop {
         0
     } else {
         state.windows.first().copied().unwrap_or(0)
     });
-    let mut kept = state_lock();
-    let (replaced, still): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut *kept).into_iter().partition(|old| {
+    let mut retained = state_lock();
+    let (replaced, still): (Vec<_>, Vec<_>) = std::mem::take(&mut retained.active)
+        .into_iter()
+        .partition(|(old, _)| {
             old.generation == state.generation
                 || old
                     .windows
                     .iter()
                     .any(|window| state.windows.contains(window))
         });
-    *kept = still;
-    kept.push(state);
-    let mut superseded = superseded_lock();
-    superseded.extend(replaced);
-    let excess = superseded.len().saturating_sub(KEPT_SNAPSHOTS);
-    superseded.drain(..excess);
-    let excess = kept.len().saturating_sub(KEPT_SNAPSHOTS);
-    kept.drain(..excess);
+    retained.active = still;
+    retained.active.push((state, origin));
+    for (old, origin) in replaced {
+        let history = match origin {
+            SnapshotOrigin::Explicit => &mut retained.explicit,
+            SnapshotOrigin::Observation => &mut retained.observations,
+        };
+        history.push(old);
+        let excess = history.len().saturating_sub(KEPT_SNAPSHOTS);
+        history.drain(..excess);
+    }
+    let excess = retained.active.len().saturating_sub(KEPT_SNAPSHOTS);
+    retained.active.drain(..excess);
 }
 
 /// Forgets every Snapshot.
 #[allow(dead_code)] // symmetry with set_state; no production caller yet
 pub fn clear_state() {
-    state_lock().clear();
-    superseded_lock().clear();
+    *state_lock() = RetainedSnapshots::default();
 }
 
 /// The desktop state published by the most recent Snapshot, if any.
@@ -212,14 +234,14 @@ pub fn clear_state() {
 /// tests need the whole published set to assert on what a Snapshot actually
 /// discovered.
 pub fn current_state() -> Option<DesktopState> {
-    state_lock().last().cloned()
+    state_lock().active().next_back().cloned()
 }
 
 /// Every kept Snapshot as one, newest first: what the caller has seen of each
 /// window. Their windows do not overlap, so neither do their elements.
 pub(crate) fn combined_state() -> Option<DesktopState> {
     let kept = state_lock();
-    let mut states = kept.iter().rev();
+    let mut states = kept.active().rev();
     let mut combined = states.next()?.clone();
     for state in states {
         combined.windows.extend(&state.windows);
@@ -237,7 +259,7 @@ pub(crate) fn combined_state() -> Option<DesktopState> {
     }
     // A window some kept Snapshot read to the end is known in full.
     let read_in_full: Vec<isize> = kept
-        .iter()
+        .active()
         .flat_map(|state| {
             state
                 .windows
@@ -256,7 +278,7 @@ pub(crate) fn combined_state() -> Option<DesktopState> {
 /// not of the whole desktop.
 pub(crate) fn kept_state_of(window: isize) -> Option<DesktopState> {
     state_lock()
-        .iter()
+        .active()
         .rev()
         .find(|state| state.windows.contains(&window))
         .filter(|state| !state.whole_desktop)
@@ -268,7 +290,7 @@ pub(crate) fn kept_state_of(window: isize) -> Option<DesktopState> {
 /// own would leave out the window behind it.
 pub(crate) fn snapshot_target(window: isize) -> Option<isize> {
     state_lock()
-        .iter()
+        .active()
         .rev()
         .find(|state| state.windows.contains(&window))
         .filter(|state| !state.whole_desktop)
@@ -278,14 +300,15 @@ pub(crate) fn snapshot_target(window: isize) -> Option<isize> {
 /// The window the latest kept Snapshot was taken of.
 pub(crate) fn latest_target() -> Option<isize> {
     state_lock()
-        .last()
+        .active()
+        .next_back()
         .and_then(|state| state.windows.first().copied())
 }
 
 pub(crate) fn last_used_dom(handle: isize) -> bool {
     let root = crate::window::root_window(handle);
     state_lock()
-        .iter()
+        .active()
         .rev()
         .find(|state| state.windows.contains(&root))
         .is_some_and(|state| state.use_dom)
@@ -297,7 +320,7 @@ const EMPTY_STATE_ERROR: &str = "Desktop state is empty. Please call Snapshot fi
 /// printed it.
 pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
     let kept = state_lock();
-    if kept.is_empty() {
+    if kept.active.is_empty() {
         return Err(EMPTY_STATE_ERROR.to_string());
     }
     let stale = || {
@@ -306,12 +329,13 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
         )
     };
     let Some(state) = kept
-        .iter()
+        .active()
         .find(|state| id >> 32 == state.generation as u64)
     else {
-        let superseded = superseded_lock();
-        let old = superseded
+        let old = kept
+            .explicit
             .iter()
+            .chain(&kept.observations)
             .find(|state| id >> 32 == state.generation as u64)
             .and_then(|state| state.nodes().find(|node| node.element_id == id))
             .ok_or_else(stale)?;
@@ -319,7 +343,7 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
         // Remapping by name could target an identical control on a new page.
         if old.ia2_target.is_some()
             && kept
-                .iter()
+                .active()
                 .any(|state| state.windows.contains(&old.owner_handle))
         {
             return Ok(old.clone());
@@ -327,7 +351,7 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
         // Found again, it keeps the id it was asked for by, so that the answer
         // names the elements the way the caller did.
         return kept
-            .iter()
+            .active()
             .rev()
             .find_map(|state| same_element(state, old))
             .map(|node| ElementNode {
@@ -395,7 +419,10 @@ pub fn resolve_label(label: usize) -> Result<(i32, i32), String> {
 /// keeps this positional path only for a bare index.
 pub fn resolve_label_node(label: usize) -> Result<ElementNode, String> {
     let kept = state_lock();
-    let state = kept.last().ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
+    let state = kept
+        .active()
+        .next_back()
+        .ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
     if label < state.interactive_nodes.len() {
         Ok(state.interactive_nodes[label].clone())
     } else {
@@ -412,7 +439,10 @@ pub fn resolve_label_node(label: usize) -> Result<ElementNode, String> {
 #[cfg(test)]
 pub fn resolve_labels(labels: &[usize]) -> Result<Vec<(i32, i32)>, String> {
     let kept = state_lock();
-    let state = kept.last().ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
+    let state = kept
+        .active()
+        .next_back()
+        .ok_or_else(|| EMPTY_STATE_ERROR.to_string())?;
     let mut out = Vec::with_capacity(labels.len());
     for &label in labels {
         if label < state.interactive_nodes.len() {
@@ -529,6 +559,14 @@ mod tests {
     /// Publishes a Snapshot of `windows` holding `nodes`, numbered in order,
     /// and returns their ids.
     fn publish(windows: Vec<isize>, nodes: Vec<ElementNode>) -> Vec<u64> {
+        publish_with(set_state, windows, nodes)
+    }
+
+    fn publish_with(
+        set_state: fn(DesktopState),
+        windows: Vec<isize>,
+        nodes: Vec<ElementNode>,
+    ) -> Vec<u64> {
         let generation = next_generation();
         let nodes: Vec<ElementNode> = nodes
             .into_iter()
@@ -603,6 +641,47 @@ mod tests {
         );
         // What a bare position and a coordinate refer to is the newest only.
         assert_eq!(combined_state().unwrap().interactive_nodes.len(), 2);
+        clear_state();
+    }
+
+    #[test]
+    fn observations_keep_explicit_ids_and_have_their_own_expiry() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        let save = |x| control(1, "Save", vec![42, 1], x);
+        let explicit = publish(vec![1], vec![save(10), control(1, "Gone", vec![42, 3], 50)]);
+        let observed = (0..18)
+            .map(|step| publish_with(set_observed_state, vec![1], vec![save(20 + step)])[0])
+            .collect::<Vec<_>>();
+
+        let resolved = resolve_element(explicit[0]).unwrap();
+        assert_eq!(
+            (resolved.element_id, resolved.center),
+            (explicit[0], (37, 37))
+        );
+        assert!(
+            resolve_element(explicit[1])
+                .unwrap_err()
+                .contains("is stale")
+        );
+        assert!(
+            resolve_element(observed[0])
+                .unwrap_err()
+                .contains("is stale")
+        );
+        assert_eq!(resolve_element(observed[1]).unwrap().center, (37, 37));
+
+        for _ in 0..16 {
+            publish(vec![1], vec![save(100)]);
+        }
+        assert_eq!(resolve_element(explicit[0]).unwrap().center, (100, 100));
+        publish(vec![1], vec![save(100)]);
+        assert!(
+            resolve_element(explicit[0])
+                .unwrap_err()
+                .contains("is stale")
+        );
+        assert_eq!(resolve_element(observed[17]).unwrap().center, (100, 100));
         clear_state();
     }
 

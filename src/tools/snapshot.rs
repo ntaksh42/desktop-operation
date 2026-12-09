@@ -444,7 +444,7 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
 fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, String> {
     let result =
         result.map_err(|e| format!("Error capturing desktop state: {e}. Please try again."))?;
-    Ok(retain(result))
+    Ok(retain(result, state::set_state))
 }
 
 /// Begins the note naming the windows read through their window messages.
@@ -574,8 +574,12 @@ pub(crate) fn disabled_window_note(label: &str, pid: u32) -> String {
     note
 }
 
-/// Keeps a capture's element ids, as a Snapshot of its windows does.
-pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
+/// Updates the current capture and keeps its IDs in the observation history.
+pub(crate) fn retain_observation(result: SnapshotResult) {
+    retain(result, state::set_observed_state);
+}
+
+fn retain(result: SnapshotResult, publish_state: fn(state::DesktopState)) -> SnapshotOutput {
     // Controls of kinds window messages cannot read have no id in any read,
     // so they make no window partly read.
     let partly_read = if result.actionable_complete {
@@ -583,7 +587,7 @@ pub(crate) fn retain(result: SnapshotResult) -> SnapshotOutput {
     } else {
         result.scanned_windows.clone()
     };
-    state::set_state(state::DesktopState {
+    publish_state(state::DesktopState {
         generation: result.generation,
         partly_read,
         taken_at: Some(Instant::now()),
@@ -2246,10 +2250,7 @@ fn capture_inner(
             let nothing_usable = elements.iter().all(|el| {
                 let is_frame = el.control_type == uia::WINDOW_CONTROL_TYPE
                     || el.control_type == uia::TITLE_BAR_CONTROL_TYPE;
-                is_frame
-                    || (!uia::INTERACTIVE_CONTROL_TYPES.contains(&el.control_type)
-                        && !el.is_scrollable
-                        && el.name.trim().is_empty())
+                is_frame || (!el.is_interactive() && !el.is_scrollable && el.name.trim().is_empty())
             });
             if nothing_usable {
                 if !crate::win::is_elevated() && crate::win::runs_at_higher_integrity(win.pid) {
@@ -2372,8 +2373,8 @@ fn capture_inner(
                 if !el.is_offscreen && !el.value.trim().is_empty() {
                     local_values.push((win.handle, el.value.clone()));
                 }
-                let is_interactive_type = uia::INTERACTIVE_CONTROL_TYPES.contains(&el.control_type);
-                if !keep_informative && !is_interactive_type && !el.is_scrollable {
+                let interactive = el.is_interactive();
+                if !keep_informative && !interactive && !el.is_scrollable {
                     continue;
                 }
                 let Some(node) = raw_to_node(
@@ -2393,7 +2394,7 @@ fn capture_inner(
                     continue;
                 };
                 let actionable = el.is_enabled && window_accepts_input && !el.is_offscreen;
-                if is_interactive_type && actionable {
+                if interactive && actionable {
                     local_interactive.push(node);
                 } else if el.is_scrollable && actionable {
                     local_scrollable.push(node);
@@ -2404,7 +2405,7 @@ fn capture_inner(
                 {
                     let node = state::ElementNode {
                         informative: true,
-                        disabled: is_interactive_type && !el.is_enabled && window_accepts_input,
+                        disabled: interactive && !el.is_enabled && window_accepts_input,
                         ..node
                     };
                     // Text the window is showing: a calculator's result, a
@@ -3662,6 +3663,30 @@ window \"Calc\"
         let node = raw_to_node(&raw, 1, 0, 0, 0).unwrap();
         let line = format_tree_line(&node, "scroll");
         assert!(line.contains("scroll=42%, scroll_x=0%"), "{line}");
+    }
+
+    #[test]
+    fn controls_can_be_interactive_by_role_or_by_action() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_HeaderItemControlTypeId,
+            UIA_PaneControlTypeId, UIA_SpinnerControlTypeId,
+        };
+        let mut raw = raw_element((0, 0, 300, 200), None);
+        for role in [
+            UIA_DataItemControlTypeId,
+            UIA_HeaderItemControlTypeId,
+            UIA_SpinnerControlTypeId,
+        ] {
+            raw.control_type = role.0;
+            assert!(raw.is_interactive());
+        }
+        for role in [UIA_CustomControlTypeId, UIA_PaneControlTypeId] {
+            raw.control_type = role.0;
+            assert!(!raw.is_interactive());
+            raw.supported_actions.push(state::SupportedAction::Invoke);
+            assert!(raw.is_interactive());
+            raw.supported_actions.clear();
+        }
     }
 
     #[test]

@@ -200,6 +200,7 @@ fn press(id: u64) -> Result<String, String> {
 
 fn type_text(id: u64, text: &str, clear: bool) -> Result<String, String> {
     typing::type_text(TypeParams {
+        named_target: Default::default(),
         text: text.to_string(),
         loc: None,
         label: Some(id as i64),
@@ -347,6 +348,7 @@ fn lists_and_combo_boxes_are_selected_and_scrolled() {
     app.wait("items 2");
 
     let message = scroll::scroll(ScrollParams {
+        named_target: Default::default(),
         loc: None,
         label: Some(items[0]),
         scroll_type: None,

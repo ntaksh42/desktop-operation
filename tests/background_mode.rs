@@ -54,6 +54,7 @@ fn edit_nodes(app: &TestApp, title: &str) -> Vec<ElementNode> {
 
 fn type_params(label: u64, text: &str, clear: bool, caret: CaretPosition) -> TypeParams {
     TypeParams {
+        named_target: Default::default(),
         text: text.to_string(),
         loc: None,
         label: Some(label as i64),
@@ -177,6 +178,7 @@ fn input_only_tools_refuse_instead_of_sending_input() {
     );
 
     let error = scroll::scroll(ScrollParams {
+        named_target: Default::default(),
         loc: None,
         label: None,
         scroll_type: None,

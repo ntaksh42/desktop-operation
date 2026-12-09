@@ -204,6 +204,7 @@ impl Drop for Probe {
 
 fn vertical(probe: &Probe, direction: ScrollDirection, wheel_times: i64) -> String {
     scroll(ScrollParams {
+        named_target: Default::default(),
         loc: Some(ListOrString::List(vec![probe.centre.0, probe.centre.1])),
         label: None,
         scroll_type: Some(ScrollType::Vertical),
@@ -275,6 +276,7 @@ fn horizontal_scrolling_sends_a_horizontal_wheel() {
     reset_counters();
 
     scroll(ScrollParams {
+        named_target: Default::default(),
         loc: Some(ListOrString::List(vec![probe.centre.0, probe.centre.1])),
         label: None,
         scroll_type: Some(ScrollType::Horizontal),
@@ -342,6 +344,7 @@ fn a_modifier_is_held_while_the_wheel_turns() {
     reset_counters();
 
     scroll(ScrollParams {
+        named_target: Default::default(),
         loc: Some(ListOrString::List(vec![probe.centre.0, probe.centre.1])),
         label: None,
         scroll_type: Some(ScrollType::Vertical),
@@ -372,6 +375,7 @@ fn a_modifier_is_released_after_scrolling() {
     let probe = Probe::open();
 
     scroll(ScrollParams {
+        named_target: Default::default(),
         loc: Some(ListOrString::List(vec![probe.centre.0, probe.centre.1])),
         label: None,
         scroll_type: Some(ScrollType::Vertical),
@@ -400,6 +404,7 @@ fn an_unknown_scroll_modifier_is_rejected() {
     reset_counters();
 
     let error = scroll(ScrollParams {
+        named_target: Default::default(),
         loc: Some(ListOrString::List(vec![probe.centre.0, probe.centre.1])),
         label: None,
         scroll_type: Some(ScrollType::Vertical),
@@ -424,6 +429,7 @@ fn an_unknown_scroll_modifier_is_rejected() {
 fn an_out_of_range_notch_count_is_rejected() {
     for wheel_times in [-1, 101] {
         let error = scroll(ScrollParams {
+            named_target: Default::default(),
             loc: Some(ListOrString::List(vec![100, 100])),
             label: None,
             scroll_type: Some(ScrollType::Vertical),

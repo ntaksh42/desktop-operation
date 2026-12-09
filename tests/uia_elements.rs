@@ -208,6 +208,7 @@ fn type_delivers_short_text_verbatim_character_by_character() {
 
     let (x, y) = app.center_of(layout::EDIT);
     typing::type_text(TypeParams {
+        named_target: Default::default(),
         text: text.to_string(),
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
@@ -235,6 +236,7 @@ fn type_delivers_long_text_verbatim_through_the_clipboard() {
 
     let (x, y) = app.center_of(layout::EDIT);
     typing::type_text(TypeParams {
+        named_target: Default::default(),
         text: text.to_string(),
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
@@ -267,6 +269,7 @@ fn type_with_clear_replaces_the_existing_content() {
     let (x, y) = app.center_of(layout::EDIT);
 
     typing::type_text(TypeParams {
+        named_target: Default::default(),
         text: "first".to_string(),
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
@@ -278,6 +281,7 @@ fn type_with_clear_replaces_the_existing_content() {
     assert!(app.wait_until(EVENT_TIMEOUT, || app.edit_text() == "first"));
 
     typing::type_text(TypeParams {
+        named_target: Default::default(),
         text: "second".to_string(),
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
