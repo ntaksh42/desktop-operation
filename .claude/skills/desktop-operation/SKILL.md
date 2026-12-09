@@ -93,6 +93,7 @@ Prefer non-UI tools whenever they accomplish the goal: editing files via `FileSy
 | Run commands, scripts, or system queries | `PowerShell` |
 | Read, write, uniquely edit, list, or grep files | `FileSystem` (relative paths resolve from Desktop; sensitive files like `.env*` / keys are blocked by default) |
 | Wait for UI state | `WaitFor` (not `Wait`) |
+| Several inputs in a row without looking between them | `Sequence` (Click, Type, Keys, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot, Pause steps) |
 | Keyboard shortcut | Prefer menu item / button via `InvokeElement`; else `Shortcut` with `headed=true` (use `plus`/`minus` for `+`/`-` keys) |
 | Fetch a web page as Markdown | `Scrape` |
 | Registry / processes / clipboard / toast | `Registry` / `Process` / `Clipboard` / `Notification` |
@@ -120,7 +121,8 @@ InvokeElement(window="Notepad", find="File", role="menuitem", action="expand")
 InvokeElement(element_id=8589934609)
 ```
 
-- **Batching & post-action observation**: Batch sequential presses in `InvokeElement(element_ids=[...])`, multi-field forms in `MultiEdit(labels=[[id, text], ...])`, multi-item selection in `MultiSelect`, and launch+scan in `App(..., snapshot=true)`. On `InvokeElement`, `report_text` checks briefly by default (`null`), polls up to 400 ms when `true`, and skips both text diff and `new_elements` when `false`.
+- **Batching & post-action observation**: Put a run of inputs whose result you can predict in one `Sequence` and look once at the end, with a final `Screenshot` or `Snapshot` step so the result comes in the same answer. Type into boxes the way a person does: `{"tool": "Keys", "text": "value
+", "opens_window": true}` types into whatever has focus and waits for the box or dialog it opens, so the next `Keys` lands in it without coordinates. The batch stops by itself at an unexpected dialog. Batch sequential presses in `InvokeElement(element_ids=[...])`, multi-field forms in `MultiEdit(labels=[[id, text], ...])`, multi-item selection in `MultiSelect`, and launch+scan in `App(..., snapshot=true)`. On `InvokeElement`, `report_text` checks briefly by default (`null`), polls up to 400 ms when `true`, and skips both text diff and `new_elements` when `false`.
 - **Cross-app concurrency**: Waiting on one application does not block calls to other applications; calls targeting the same application serialize in order.
 - **`Type` behavior by control kind**:
   - **Text fields**: `clear=true` replaces content; `clear=false` (default) appends, or prepends with `caret_position="start"`. Background `Type` reads the value back (`Input warning` if it differs).
@@ -131,4 +133,4 @@ InvokeElement(element_id=8589934609)
 
 ## Full parameter reference
 
-Exact parameters, defaults, constraints, and structured output schemas for all 25 tools: [references/tools.md](references/tools.md). Consult it whenever validation fails or you need mode-specific rules.
+Exact parameters, defaults, constraints, and structured output schemas for all 26 tools: [references/tools.md](references/tools.md). Consult it whenever validation fails or you need mode-specific rules.

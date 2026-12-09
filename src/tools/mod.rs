@@ -23,6 +23,7 @@ pub mod registry;
 pub mod scrape;
 pub mod screenshot;
 pub mod scroll;
+pub mod sequence;
 pub mod shell;
 pub mod shortcut;
 pub mod snapshot;
