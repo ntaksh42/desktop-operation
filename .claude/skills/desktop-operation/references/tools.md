@@ -2,7 +2,7 @@
 
 Distilled from `src/server.rs` and `docs/SPEC.md`. Parameters marked `?` are optional.
 
-`headed: bool` (default false) is a parameter of InvokeElement, Click, Type, Scroll, Move, Shortcut, MultiSelect, MultiEdit and App. It lets that one call use the mouse and keyboard and bring windows to the front. `WINDOWS_MCP_BACKGROUND=1` (`true`/`on`) and a locked session refuse it; `WINDOWS_MCP_BACKGROUND=0` (`false`/`off`) disables background enforcement unless the session is locked.
+`headed: bool` (default false) is a parameter of InvokeElement, Click, Type, Scroll, Move, Shortcut, MultiSelect, MultiEdit, Sequence and App. It lets that one call use the mouse and keyboard and bring windows to the front. `WINDOWS_MCP_BACKGROUND=1` (`true`/`on`) and a locked session refuse it; `WINDOWS_MCP_BACKGROUND=0` (`false`/`off`) disables background enforcement unless the session is locked.
 
 `label` takes an element id printed by a retained Snapshot.
 
@@ -19,7 +19,7 @@ Those same tools say whether their input reached the application. The text start
 ## Contents
 
 - [Observation: Screenshot, Record, Snapshot, DisplayInventory, CursorPosition, CaretInfo](#observation)
-- [Element actions: InvokeElement, Click, Type, Scroll, Move, MultiSelect, MultiEdit](#element-actions)
+- [Element actions: InvokeElement, Click, Type, Scroll, Move, MultiSelect, MultiEdit, Sequence](#element-actions)
 - [Keyboard: Shortcut](#keyboard)
 - [Synchronization: Wait, WaitFor](#synchronization)
 - [Apps and windows: App](#apps-and-windows)
@@ -216,6 +216,25 @@ Applies Type with clear=true to each field in order.
 Without `headed`, each field is written and read back as by Type.
 
 With `headed`, `labels` entries validate their Snapshot target (window, process, occlusion, and UIA hit test) before clicking; every entry verifies keyboard focus on the clicked window and tries UIA `ValuePattern` clear before falling back to Ctrl+A + Backspace. Raw `locs` skip element-identity validation, so drifted coordinates can write into another control inside the window — prefer `labels` over raw `locs`.
+
+### Sequence
+
+| param | type | default | notes |
+|---|---|---|---|
+| steps | [{tool, ...params, until?, opens_window?}] | | 1–100 steps run in order |
+| pause_ms | int? | 0 | wait after each step but the last, at most 10000; prefer `opens_window` / `until` |
+
+Each step names a tool in `tool` and puts that tool's parameters beside it: `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `InvokeElement`, `WaitFor`, `Snapshot`, `Screenshot`, `Keys` (`{"tool": "Keys", "text": "abc
+"}`: types into whatever has the keyboard focus; needs `headed`; a line break is Enter, a tab is Tab), or `Pause` (`{"tool": "Pause", "ms": 200}`). `headed` is given once for the whole call. Steps run under one input lock, so no other call's input lands between them.
+
+What a step can wait for before the next one runs:
+
+- `opens_window: true` waits up to 3 s for a window that was not shown before the step, titled or not (an input box, drop-down or dialog it opens), preferring one in front or of the application the step went to, and until the window in front has stayed the same for 120 ms.
+- `until: {...WaitFor parameters}` waits for a window or text, as WaitFor does.
+
+The batch stops at the first step that fails or whose wait does not hold, before a mouse or keyboard step whose window waits on a dialog (nothing is sent), and after a step that brings up a dialog nobody waited for. A window the batch waited for, or one with the same title, does not count as such a dialog.
+
+The text lists `n. <tool> (<ms> ms): <that step's report>` per step; at a stop it says which steps were not run and ends with the reason. `Screenshot` steps attach their pictures to the answer, with their coordinate lines in the text. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with `Screenshot` or `Snapshot` to see the result in the same answer.
 
 ## Keyboard
 
