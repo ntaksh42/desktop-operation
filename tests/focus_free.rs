@@ -426,6 +426,21 @@ fn a_row_is_double_clicked_without_the_mouse() {
     app.wait("pressed 1");
 }
 
+/// Selecting the row is part of a double-click, and repaints the row; that
+/// alone must not be reported as the double-click taking effect.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_double_click_that_does_nothing_is_not_reported_as_taking_effect() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Inert");
+    app.snapshot();
+    let message = act(app.id("listitem", "inert two"), ElementAction::DoubleClick).unwrap();
+    assert!(
+        !message.contains("picture changed"),
+        "the selection was taken for the double-click: {message}"
+    );
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn a_dialog_neither_blocks_the_call_nor_keeps_the_foreground() {

@@ -442,6 +442,8 @@ pub struct Acted {
     owners: Vec<(isize, u32)>,
     /// The title of each window acted on, as it was when acted on.
     owner_titles: Vec<(isize, String)>,
+    /// Windows a menu item was chosen in: their closing is the menu closing.
+    menu_owners: Vec<isize>,
     watches: Vec<OpenedWindows>,
     before: Option<state::DesktopState>,
     titles_before: Vec<String>,
@@ -454,7 +456,9 @@ pub struct Acted {
     /// Controls of the windows the action opened.
     opened_controls: Vec<ElementNode>,
     /// The window acted on as it looked before the action.
-    picture_before: Option<(isize, Picture)>,
+    /// The window acted on, its picture before, and the area of the element
+    /// whose own repainting does not count as the action taking effect.
+    picture_before: Option<(isize, Picture, Option<ScreenRect>)>,
     _observation: Observation,
 }
 
@@ -590,6 +594,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut steps: Vec<Step> = Vec::with_capacity(elements.len());
     let mut owners: Vec<(isize, u32)> = Vec::new();
     let mut owner_titles: Vec<(isize, String)> = Vec::new();
+    let mut menu_owners: Vec<isize> = Vec::new();
     let mut watches: Vec<OpenedWindows> = Vec::new();
     let mut titles_before = Vec::new();
     let mut stopped = None;
@@ -620,6 +625,9 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                 watches.push(OpenedWindows::since_now(owner));
             }
         }
+        if element.control_type == "menuitem" && !menu_owners.contains(&owner) {
+            menu_owners.push(owner);
+        }
         let closure_before = ClosureWatch::before(owner, &element);
         // Taken once, of the first window acted on, when no menu, dialog or
         // wait will say whether the action did anything.
@@ -629,7 +637,15 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             && closure_before.is_none()
             && reads_back_nothing(action, &element)
         {
-            picture_before = Picture::of(owner).map(|picture| (owner, picture));
+            // A double-click first selects the row, which changes the picture
+            // whether or not the double-click does anything: select it before
+            // the picture is taken, so only the double-click is measured. When
+            // selecting fails, the double-click refuses the same way below.
+            if action == ElementAction::DoubleClick {
+                let _ = semantic::select_before_double_click(&element);
+            }
+            let own_area = (action == ElementAction::DoubleClick).then_some(element.bounding_box);
+            picture_before = Picture::of(owner).map(|picture| (owner, picture, own_area));
         }
         let mut outcome = invoke_reported(&element, action, fallback_to_click);
         if quick
@@ -683,6 +699,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         owners,
         watches,
         owner_titles,
+        menu_owners,
         before,
         titles_before,
         waits,
@@ -770,7 +787,8 @@ impl Acted {
         if closed && let Some(last) = self.steps.last_mut() {
             last.confirmed = true;
             if self.text_poll_budget.is_none() {
-                self.messages.push("The window closed.".to_string());
+                let message = self.closed_message(owner);
+                self.messages.push(message);
             }
         }
         if let Some(budget) = self.text_poll_budget {
@@ -782,7 +800,8 @@ impl Acted {
             };
             for (window, _) in self.owners.clone().iter() {
                 if !window::is_shown(*window) {
-                    self.messages.push("The window closed.".to_string());
+                    let message = self.closed_message(*window);
+                    self.messages.push(message);
                     continue;
                 }
                 let read = read.take_if(|_| *window == owner && window::process_id(owner) == pid);
@@ -854,11 +873,32 @@ impl Acted {
         self.finish("completed", &opened)
     }
 
+    /// Says which window acted on closed. A menu's popup has no title and
+    /// closes whenever one of its items is chosen: calling that "the window"
+    /// reads as if the application's window went away.
+    fn closed_message(&self, window: isize) -> String {
+        let title = self
+            .owner_titles
+            .iter()
+            .find(|(handle, _)| *handle == window)
+            .map(|(_, title)| title.trim())
+            .unwrap_or_default();
+        if !title.is_empty() {
+            format!("The window {title:?} closed.")
+        } else if matches!(self.closure, Some(ClosureWatch::Menu))
+            || self.menu_owners.contains(&window)
+        {
+            "The menu closed.".to_string()
+        } else {
+            "The window closed.".to_string()
+        }
+    }
+
     /// When nothing yet confirms the action, says whether the picture of the
     /// window acted on changed: many controls draw what they show themselves,
     /// and new text alone can come from elsewhere.
     fn compare_picture(&mut self, owner: isize) {
-        let Some((window, before)) = self.picture_before.take() else {
+        let Some((window, before, own_area)) = self.picture_before.take() else {
             return;
         };
         let unconfirmed = self
@@ -872,7 +912,15 @@ impl Acted {
             return;
         };
         let changed = after.changed_since(&before);
-        if changed >= PICTURE_CHANGE_SHARE {
+        // A row repaints itself when double-clicked (its focus frame, its
+        // highlight) whether or not the application does anything with it.
+        let elsewhere = own_area.map_or(changed, |area| after.changed_outside(&before, area));
+        if changed >= PICTURE_CHANGE_SHARE && elsewhere < PICTURE_CHANGE_SHARE {
+            self.messages.push(
+                "Only the element itself was repainted, which does not show the action took                  effect; Screenshot the window to see whether it did."
+                    .to_string(),
+            );
+        } else if changed >= PICTURE_CHANGE_SHARE {
             if let Some(last) = self.steps.last_mut() {
                 last.confirmed = true;
             }
@@ -1395,6 +1443,9 @@ fn reads_back_nothing(action: ElementAction, element: &ElementNode) -> bool {
     }
 }
 
+/// A screen rectangle, `(left, top, right, bottom)`.
+type ScreenRect = (i32, i32, i32, i32);
+
 /// Side of the square cells a window's picture is compared in, in pixels.
 const PICTURE_CELL: u32 = 16;
 /// Share of cells that must change for the picture to count as changed: a
@@ -1409,12 +1460,17 @@ const PICTURE_TOLERANCE: u32 = 6;
 struct Picture {
     size: (u32, u32),
     cells: Vec<[u32; 3]>,
+    /// Where the picture sits on the screen, `(left, top, right, bottom)`.
+    screen: (i32, i32, i32, i32),
 }
 
 impl Picture {
     fn of(handle: isize) -> Option<Self> {
-        let (image, _, _) = crate::capture::capture_window_bounded(handle).ok()?;
-        Some(Self::from_image(&image))
+        let (image, rect, _) = crate::capture::capture_window_bounded(handle).ok()?;
+        Some(Self {
+            screen: (rect.left, rect.top, rect.right, rect.bottom),
+            ..Self::from_image(&image)
+        })
     }
 
     fn from_image(image: &image::RgbaImage) -> Self {
@@ -1439,6 +1495,7 @@ impl Picture {
         Self {
             size: (width, height),
             cells,
+            screen: (0, 0, width as i32, height as i32),
         }
     }
 
@@ -1453,6 +1510,46 @@ impl Picture {
             .iter()
             .zip(&before.cells)
             .filter(|(now, then)| {
+                (0..3).any(|channel| now[channel].abs_diff(then[channel]) > PICTURE_TOLERANCE)
+            })
+            .count();
+        changed as f64 / self.cells.len() as f64
+    }
+
+    /// The share of cells that differ from `before`, leaving out the cells
+    /// that touch `area` (screen coordinates, `(left, top, right, bottom)`).
+    fn changed_outside(&self, before: &Self, area: (i32, i32, i32, i32)) -> f64 {
+        if self.size != before.size || self.cells.is_empty() {
+            return 1.0;
+        }
+        let (width, height) = self.size;
+        let (left, top, right, bottom) = self.screen;
+        // Screen to picture: the picture can be scaled from the screen.
+        let scale_x = f64::from(width) / f64::from((right - left).max(1));
+        let scale_y = f64::from(height) / f64::from((bottom - top).max(1));
+        let to_cell = |value: i32, origin: i32, scale: f64| {
+            (f64::from(value - origin) * scale / f64::from(PICTURE_CELL)).floor() as i64
+        };
+        let (first_column, last_column) = (
+            to_cell(area.0, left, scale_x),
+            to_cell(area.2 - 1, left, scale_x),
+        );
+        let (first_row, last_row) = (
+            to_cell(area.1, top, scale_y),
+            to_cell(area.3 - 1, top, scale_y),
+        );
+        let columns = width.div_ceil(PICTURE_CELL) as usize;
+        let changed = self
+            .cells
+            .iter()
+            .zip(&before.cells)
+            .enumerate()
+            .filter(|(index, _)| {
+                let (column, row) = ((index % columns) as i64, (index / columns) as i64);
+                !((first_column..=last_column).contains(&column)
+                    && (first_row..=last_row).contains(&row))
+            })
+            .filter(|(_, (now, then))| {
                 (0..3).any(|channel| now[channel].abs_diff(then[channel]) > PICTURE_TOLERANCE)
             })
             .count();

@@ -851,6 +851,59 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
     Ok(sent.done(ACTION, state))
 }
 
+/// Selects the row or item a double-click is aimed at, as the first press of
+/// a person's double-click does: the application then acts on the selected
+/// one, and that press is not posted (see `post_double_click`). Done before
+/// anything else so that what the selection alone changes on screen can be
+/// told apart from what the double-click does. Selecting what is already
+/// selected does nothing.
+pub fn select_before_double_click(identity: &ElementNode) -> Result<(), String> {
+    let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
+    match identity.native_window {
+        Some(_) if let Some((tree, item)) = tree_item(identity) => {
+            if crate::tree_view::selected_item(tree) != Some(item) {
+                crate::tree_view::select_item(tree, item).map_err(refuse)?;
+                std::thread::sleep(SELECTION_SETTLE);
+            }
+            Ok(())
+        }
+        Some(_) if let Some((list, row)) = list_row(identity) => {
+            if crate::list_view::is_row_selected(list, row) != Some(true) {
+                crate::list_view::select_row(list, row).map_err(refuse)?;
+                std::thread::sleep(SELECTION_SETTLE);
+            }
+            Ok(())
+        }
+        Some(_) => Ok(()),
+        None => {
+            let automation = client().map_err(refuse)?;
+            let element = ready_element(&automation, identity)?;
+            select_item_before_double_click(&element, identity)
+        }
+    }
+}
+
+fn select_item_before_double_click(
+    element: &IUIAutomationElement,
+    identity: &ElementNode,
+) -> Result<(), String> {
+    if let Some(item) =
+        pattern::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId)
+        && !unsafe { item.CurrentIsSelected() }.is_ok_and(|value| value.as_bool())
+    {
+        unsafe { item.Select() }.map_err(|error| {
+            format!(
+                "Element {} ({:?}) could not be selected: {error}. {NOT_SENT}",
+                identity.element_id, identity.name
+            )
+        })?;
+        // Some applications take in a new selection a moment later and,
+        // doing so, drop a double-click that came in between.
+        std::thread::sleep(SELECTION_SETTLE);
+    }
+    Ok(())
+}
+
 /// Double-clicks an element by posting mouse messages to the window under its
 /// center. UI Automation has no pattern for it, and some applications act
 /// only on a double-click, such as adding a part to a layout from a list.
@@ -863,11 +916,7 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name:?}) is gone")));
             }
-            // The first press of a double-click selects the item.
-            if crate::tree_view::selected_item(tree) != Some(item) {
-                crate::tree_view::select_item(tree, item).map_err(refuse)?;
-                std::thread::sleep(SELECTION_SETTLE);
-            }
+            select_before_double_click(identity)?;
             let rect = crate::tree_view::item_rect(tree, item).ok_or_else(|| {
                 refuse(format!(
                     "Element {id} ({name:?}) is not in the tree any more"
@@ -887,11 +936,7 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
                     "Element {id} ({name:?}) is not in the list any more"
                 ))
             })?;
-            // The first press of a double-click selects the row.
-            if crate::list_view::is_row_selected(list, row) != Some(true) {
-                crate::list_view::select_row(list, row).map_err(refuse)?;
-                std::thread::sleep(SELECTION_SETTLE);
-            }
+            select_before_double_click(identity)?;
             (
                 window,
                 ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
@@ -918,22 +963,7 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
             }
             let host = hosting_window(&automation, &element)
                 .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is in no window")))?;
-            // The first press of a person's double-click selects the row, and
-            // the application then acts on the selected one. That press is not
-            // posted (see `post_double_click`), so the row is selected here.
-            if let Some(item) =
-                pattern::<IUIAutomationSelectionItemPattern>(&element, UIA_SelectionItemPatternId)
-                && !unsafe { item.CurrentIsSelected() }.is_ok_and(|value| value.as_bool())
-            {
-                unsafe { item.Select() }.map_err(|error| {
-                    refuse(format!(
-                        "Element {id} ({name:?}) could not be selected: {error}"
-                    ))
-                })?;
-                // Some applications take in a new selection a moment later and,
-                // doing so, drop a double-click that came in between.
-                std::thread::sleep(SELECTION_SETTLE);
-            }
+            select_item_before_double_click(&element, identity)?;
             // A row reaches as far as its columns do, past what its window
             // shows: its middle is taken in the part that shows.
             let (left, top, right, bottom) = window::get_window_rect(host)

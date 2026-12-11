@@ -222,6 +222,11 @@ pub(crate) fn application_text(
             });
         }
     }
+    // For `gone`: whether any read found the text, and which window could
+    // not be read whole when none did. A window busy with the work the action
+    // started often cannot be read through; that is not the text being shown.
+    let mut seen = false;
+    let mut unreadable: Option<isize> = None;
     loop {
         crate::foreground::FrontGuard::keep_watching(pid);
         // The window acted on may have closed and left the result in another.
@@ -256,6 +261,17 @@ pub(crate) fn application_text(
             && target == Some(owner)
             && crate::window::process_id(owner) == pid;
         let capture = target.map(|target| snapshot::capture_window_for_polling(target, for_report));
+        if gone {
+            match &capture {
+                Some(Ok(result)) if shown_text(result, text).is_some() => {
+                    seen = true;
+                    unreadable = None;
+                }
+                Some(Ok(result)) if !result.complete => unreadable = target,
+                Some(Err(_)) => unreadable = target,
+                _ => {}
+            }
+        }
         let (satisfied, read) = match capture {
             None => (gone, None),
             Some(Err(_)) => (false, None),
@@ -287,11 +303,23 @@ pub(crate) fn application_text(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(if gone {
-                format!("{text:?} was still shown after {elapsed:.1}s.")
-            } else {
-                format!("{text:?} did not appear within {elapsed:.1}s.")
-            });
+            return Err(
+                if gone
+                    && !seen
+                    && let Some(window) = unreadable
+                {
+                    format!(
+                        "Whether {text:?} is gone is not known after {elapsed:.1}s: the window                      {:?} could not be read whole (it may be busy), and no read found the text.",
+                        crate::window::window_title(windows::Win32::Foundation::HWND(
+                            window as *mut _
+                        ))
+                    )
+                } else if gone {
+                    format!("{text:?} was still shown after {elapsed:.1}s.")
+                } else {
+                    format!("{text:?} did not appear within {elapsed:.1}s.")
+                },
+            );
         }
         std::thread::sleep(Duration::from_millis(50).min(remaining));
     }
