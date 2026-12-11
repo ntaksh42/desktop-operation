@@ -565,6 +565,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         display: None,
         find: None,
         role: None,
+        max_elements: None,
         summary: None,
     };
 

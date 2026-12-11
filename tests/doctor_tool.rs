@@ -124,6 +124,7 @@ fn the_monitor_count_matches_the_displays_a_capture_accepts() {
                 index as i32,
             ])),
             window: None,
+            format: Default::default(),
         })
         .unwrap_or_else(|error| {
             panic!("display {index} is within monitor_count but was refused: {error}")
@@ -138,6 +139,7 @@ fn the_monitor_count_matches_the_displays_a_capture_accepts() {
             count as i32,
         ])),
         window: None,
+        format: Default::default(),
     });
     assert!(
         past_the_end.is_err(),

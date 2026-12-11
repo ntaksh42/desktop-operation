@@ -518,7 +518,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Screenshot",
-        description = "Captures a fast screenshot-first desktop snapshot with cursor position, desktop/window summaries, and an image. This path skips UI tree extraction for speed. Pass window (fuzzy title) to capture just that window, even while other windows cover it. Use Snapshot when you need interactive element ids, scrollable regions, or browser DOM extraction. Note: the returned image may be downscaled for efficiency; when it is, multiply image coordinates by the ratio of original size to displayed size to get the actual screen coordinates for mouse actions (Click, Move, etc.).",
+        description = "Captures a fast screenshot-first desktop snapshot with cursor position, desktop/window summaries, and an image. Set format to png (default), jpeg, or webp (lossless). This path skips UI tree extraction for speed. Pass window (fuzzy title) to capture just that window, even while other windows cover it. Use Snapshot when you need interactive element ids, scrollable regions, or browser DOM extraction. Note: the returned image may be downscaled for efficiency; when it is, multiply image coordinates by the ratio of original size to displayed size to get the actual screen coordinates for mouse actions (Click, Move, etc.).",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn screenshot(
@@ -539,7 +539,7 @@ impl DesktopOperationServer {
         match result {
             Ok(output) => Ok(CallToolResult::success(vec![
                 ContentBlock::text(output.text),
-                ContentBlock::image(BASE64.encode(output.png_bytes), "image/png"),
+                ContentBlock::image(BASE64.encode(output.image_bytes), output.mime_type),
             ])),
             Err(e) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Error capturing screenshot: {e}. Please try again."

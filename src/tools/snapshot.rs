@@ -363,6 +363,10 @@ pub struct SnapshotParams {
     )]
     pub role: Option<String>,
     #[schemars(
+        description = "Maximum number of element lines in the UI tree, after find and role filters. Reports omitted elements. Summary counts still cover all matches."
+    )]
+    pub max_elements: Option<usize>,
+    #[schemars(
         description = "Return only element counts per window and control type, as a cheap first look before narrowing with find or role. Defaults to false."
     )]
     pub summary: Option<BoolOrString>,
@@ -1265,12 +1269,22 @@ impl Narrowing {
         &self,
         windows: &[(isize, String)],
         elements: &[(&state::ElementNode, bool)],
+        max_elements: Option<usize>,
     ) -> String {
-        let matched: Vec<_> = elements
+        let mut matched: Vec<_> = elements
             .iter()
             .filter(|(node, _)| self.matches(node))
             .collect();
+        matched.sort_unstable_by_key(|(node, _)| node.element_id);
         let mut lines = vec![format!("Matches: {}", matched.len())];
+        let omitted = if self.summary {
+            0
+        } else {
+            matched
+                .len()
+                .saturating_sub(max_elements.unwrap_or(usize::MAX))
+        };
+        matched.truncate(matched.len() - omitted);
         for (handle, name) in windows {
             let owned: Vec<_> = matched
                 .iter()
@@ -1318,7 +1332,9 @@ impl Narrowing {
                 )
             }));
         }
-        lines.join("\n")
+        let mut text = lines.join("\n");
+        append_element_limit_note(&mut text, omitted, max_elements);
+        text
     }
 }
 
@@ -1348,6 +1364,16 @@ fn format_informative_line(node: &state::ElementNode) -> String {
         display_name(&node.name),
         disabled_mark(node)
     )
+}
+
+fn append_element_limit_note(text: &mut String, omitted: usize, max_elements: Option<usize>) {
+    if let Some(max) = max_elements
+        && omitted > 0
+    {
+        text.push_str(&format!(
+            "\nUI Tree Output: omitted {omitted} element(s) at max_elements={max}."
+        ));
+    }
 }
 
 /// Why a control is listed without an id when it is one that is acted on: it
@@ -2044,6 +2070,43 @@ fn capture_inner(
     grace: Duration,
     needs_text: bool,
 ) -> Result<SnapshotResult, String> {
+    capture_inner_with_format(
+        params,
+        mode,
+        handle,
+        watch_roots,
+        grace,
+        needs_text,
+        screenshot::ScreenshotFormat::Png,
+    )
+}
+
+/// Capture for the `Screenshot` tool: text plus the image in `format`.
+pub(crate) fn capture_screenshot(
+    params: &SnapshotParams,
+    format: screenshot::ScreenshotFormat,
+) -> Result<(String, Option<Vec<u8>>), String> {
+    let result = capture_inner_with_format(
+        params,
+        uia::ReadMode::Snapshot,
+        None,
+        None,
+        Duration::ZERO,
+        true,
+        format,
+    )?;
+    Ok((result.text, result.png_bytes))
+}
+
+fn capture_inner_with_format(
+    params: &SnapshotParams,
+    mode: uia::ReadMode,
+    handle: Option<isize>,
+    watch_roots: Option<&mut Vec<isize>>,
+    grace: Duration,
+    needs_text: bool,
+    image_format: screenshot::ScreenshotFormat,
+) -> Result<SnapshotResult, String> {
     let action_identities = mode == uia::ReadMode::Snapshot;
     let generation = state::next_generation();
     let mut scan_options =
@@ -2054,6 +2117,8 @@ fn capture_inner(
     let use_annotation = opt_bool(&params.use_annotation, true)?;
     let use_ui_tree = opt_bool(&params.use_ui_tree, true)?;
     let narrowing = Narrowing::from_params(params)?;
+    let mut remaining_elements = params.max_elements.unwrap_or(usize::MAX);
+    let mut omitted_elements = 0;
     let render_tree_text = needs_text && narrowing.is_none();
     let annotate = use_vision && use_annotation;
     if use_dom && !use_ui_tree {
@@ -2570,27 +2635,39 @@ fn capture_inner(
             }
             if render_tree_text && nodes().next().is_some() {
                 let headed = crate::background::reason().is_none();
-                let mut children = Vec::with_capacity(
-                    local_interactive.len() + local_scrollable.len() + local_informative.len(),
-                );
-                children.extend(local_interactive.iter().map(|node| {
-                    format_tree_line(node, action_verb(headed && covered(node), "click", headed))
-                }));
-                children.extend(local_informative.iter().map(|node| {
-                    let line = format_informative_line(node);
-                    if headed && covered(node) {
-                        format!("{line}  [{COVERED_ACTION}]")
-                    } else {
-                        line
-                    }
-                }));
-                children.extend(local_scrollable.iter().map(|node| {
-                    format_tree_line(node, action_verb(headed && covered(node), "scroll", headed))
-                }));
-                window_trees.push(WindowTree {
-                    name: window_label,
-                    children,
-                });
+                let mut ordered: Vec<_> = local_interactive
+                    .iter()
+                    .map(|node| (node, Some("click")))
+                    .chain(local_scrollable.iter().map(|node| (node, Some("scroll"))))
+                    .chain(local_informative.iter().map(|node| (node, None)))
+                    .collect();
+                let reported = remaining_elements.min(ordered.len());
+                remaining_elements -= reported;
+                omitted_elements += ordered.len() - reported;
+                if reported > 0 {
+                    ordered.sort_unstable_by_key(|(node, _)| node.element_id);
+                    let children = ordered
+                        .into_iter()
+                        .take(reported)
+                        .map(|(node, action)| {
+                            let covered = headed && covered(node);
+                            if let Some(action) = action {
+                                format_tree_line(node, action_verb(covered, action, headed))
+                            } else {
+                                let line = format_informative_line(node);
+                                if covered {
+                                    format!("{line}  [{COVERED_ACTION}]")
+                                } else {
+                                    line
+                                }
+                            }
+                        })
+                        .collect();
+                    window_trees.push(WindowTree {
+                        name: window_label,
+                        children,
+                    });
+                }
             }
 
             interactive_nodes.extend(local_interactive);
@@ -2778,6 +2855,28 @@ fn capture_inner(
                         && window::root_window(node.owner_handle) != target;
                 }
             }
+            if let Some(max) = params.max_elements
+                && !narrowing
+                    .as_ref()
+                    .is_some_and(|narrowing| narrowing.summary)
+            {
+                let mut reported: Vec<_> = interactive_nodes
+                    .iter()
+                    .chain(&scrollable_nodes)
+                    .chain(&informative_nodes)
+                    .filter(|node| {
+                        narrowing
+                            .as_ref()
+                            .is_none_or(|narrowing| narrowing.matches(node))
+                    })
+                    .map(|node| node.element_id)
+                    .collect();
+                reported.sort_unstable();
+                reported.truncate(max);
+                for (node, skip) in interactive_nodes.iter().zip(&mut annotation_skips) {
+                    *skip |= reported.binary_search(&node.element_id).is_err();
+                }
+            }
             draw_annotations(
                 &mut image,
                 &interactive_nodes,
@@ -2793,7 +2892,7 @@ fn capture_inner(
         }
 
         let encode_start = Instant::now();
-        png_bytes = Some(screenshot::encode_png(&image)?);
+        png_bytes = Some(image_format.encode(&image)?);
         image_encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
 
         screenshot_size_line = Some(if scale < 1.0 {
@@ -2859,7 +2958,8 @@ fn capture_inner(
             .chain(&informative_nodes)
             .map(|node| (node, narrowed_covered.contains(&node.element_id)))
             .collect();
-        let mut text = narrowing.render(&narrowed_windows, &elements) + &scan_notes;
+        let mut text =
+            narrowing.render(&narrowed_windows, &elements, params.max_elements) + &scan_notes;
         if let Some(line) = &screenshot_size_line {
             text += &format!("\n{line}");
         }
@@ -2983,6 +3083,7 @@ fn capture_inner(
     if use_ui_tree {
         text += "\n\nUI Tree:\n";
         text += &render_tree(&window_trees);
+        append_element_limit_note(&mut text, omitted_elements, params.max_elements);
         text += &scan_notes;
     } else {
         text += "\n\nUI Tree: Skipped for fast screenshot-only capture. Call Snapshot when you need interactive or scrollable elements.\n";
@@ -3089,7 +3190,8 @@ mod tests {
         assert_eq!(
             narrowing.render(
                 &[(0, "Calc".to_string())],
-                &[(&equals, true), (&result, false)]
+                &[(&equals, true), (&result, false)],
+                None
             ),
             "Matches: 1
 window \"Calc\"
@@ -3108,11 +3210,38 @@ window \"Calc\"
         .unwrap()
         .unwrap();
         assert_eq!(
-            narrowing.render(&[(0, "Calc".to_string())], &[(&one, false), (&two, false)]),
+            narrowing.render(
+                &[(0, "Calc".to_string())],
+                &[(&one, false), (&two, false)],
+                None
+            ),
             "Matches: 2
 window \"Calc\"
   button: 2"
         );
+    }
+
+    #[test]
+    fn max_elements_truncates_matches_and_reports_the_omitted_count() {
+        let one = named_node("1", "button", (1, 1));
+        let two = named_node("2", "button", (2, 2));
+        let narrowing = Narrowing::from_params(&SnapshotParams {
+            find: Some("".into()),
+            role: Some("button".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let text = narrowing.render(
+            &[(0, "Calc".to_string())],
+            &[(&one, false), (&two, false)],
+            Some(1),
+        );
+        assert!(
+            text.contains("omitted 1 element(s) at max_elements=1"),
+            "{text}"
+        );
+        assert!(text.contains("\"1\"") && !text.contains("\"2\""), "{text}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! This is the vision-only, UI-tree-skipping counterpart to `Snapshot`: it
 //! captures the desktop (or a subset of
 //! displays), scales it to fit within 1920x1080, optionally overlays a
-//! reference grid, and returns a text summary plus a PNG image.
+//! reference grid, and returns a text summary plus an encoded image.
 
 use rmcp::schemars;
 use serde::Deserialize;
@@ -55,12 +55,62 @@ pub struct ScreenshotParams {
         description = "Fuzzy title query for capturing one window, even while other windows cover it. Incompatible with display."
     )]
     pub window: Option<String>,
+    #[schemars(description = "Image format: png (default), jpeg, or webp (lossless).")]
+    #[serde(default)]
+    pub format: ScreenshotFormat,
 }
 
-/// Text + PNG bytes making up a successful `Screenshot` response.
+#[derive(Clone, Copy, Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ScreenshotFormat {
+    pub(crate) fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    pub(crate) fn encode(self, image: &image::RgbaImage) -> Result<Vec<u8>, String> {
+        use image::codecs::{jpeg::JpegEncoder, webp::WebPEncoder};
+
+        let mut bytes = Vec::new();
+        let (width, height) = image.dimensions();
+        match self {
+            Self::Png => return encode_png(image),
+            Self::Jpeg => {
+                let rgb: Vec<u8> = image.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                JpegEncoder::new_with_quality(&mut bytes, 85).write_image(
+                    &rgb,
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgb8,
+                )
+            }
+            Self::Webp => WebPEncoder::new_lossless(&mut bytes).write_image(
+                image.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            ),
+        }
+        .map_err(|e| format!("{self:?} encoding failed: {e}"))?;
+        Ok(bytes)
+    }
+}
+
+/// Text and encoded image making up a successful `Screenshot` response.
 pub struct ScreenshotOutput {
     pub text: String,
-    pub png_bytes: Vec<u8>,
+    pub image_bytes: Vec<u8>,
+    pub mime_type: &'static str,
 }
 
 /// Resolves `WINDOWS_MCP_SCREENSHOT_SCALE`, clamped to `0.1..=1.0`. Falls
@@ -231,7 +281,7 @@ pub(crate) fn display_list_text(displays: &[display::Display]) -> String {
 
 /// Executes the `Screenshot` tool: captures the desktop (or the union of the
 /// selected displays), scales it to fit the size cap, optionally overlays a
-/// reference grid, and builds the text + PNG response.
+/// reference grid, and builds the text and image response.
 ///
 /// Any failure (invalid `display` selection, capture failure, encode
 /// failure) is returned as `Err` with a caller-facing message; the caller is
@@ -261,26 +311,23 @@ pub fn screenshot(params: &ScreenshotParams) -> Result<ScreenshotOutput, String>
     crate::background::ensure_desktop_visible("A desktop Screenshot")?;
     // Coordinates read from the whole desktop are meant for what is on top.
     window::note_viewed(0);
-    let result = snapshot::capture(&SnapshotParams {
-        scope: None,
-        window: None,
-        timeout_ms: None,
-        use_vision: Some(BoolOrString::Bool(true)),
-        use_dom: Some(BoolOrString::Bool(false)),
-        use_annotation: params.use_annotation.clone(),
-        use_ui_tree: Some(BoolOrString::Bool(false)),
-        width_reference_line: params.width_reference_line,
-        height_reference_line: params.height_reference_line,
-        display: params.display.clone(),
-        find: None,
-        role: None,
-        summary: None,
-    })?;
+    let (text, image_bytes) = snapshot::capture_screenshot(
+        &SnapshotParams {
+            use_vision: Some(BoolOrString::Bool(true)),
+            use_annotation: params.use_annotation.clone(),
+            use_ui_tree: Some(BoolOrString::Bool(false)),
+            width_reference_line: params.width_reference_line,
+            height_reference_line: params.height_reference_line,
+            display: params.display.clone(),
+            ..Default::default()
+        },
+        params.format,
+    )?;
     Ok(ScreenshotOutput {
-        text: result.text,
-        png_bytes: result
-            .png_bytes
+        text,
+        image_bytes: image_bytes
             .ok_or_else(|| "Screenshot capture returned no image".to_string())?,
+        mime_type: params.format.mime_type(),
     })
 }
 
@@ -304,7 +351,7 @@ fn screenshot_window(query: &str, params: &ScreenshotParams) -> Result<Screensho
     if let (Some(w), Some(h)) = (params.width_reference_line, params.height_reference_line) {
         draw_grid_lines(&mut image, w, h);
     }
-    let png_bytes = encode_png(&image)?;
+    let image_bytes = params.format.encode(&image)?;
 
     let (cx, cy) = cursor_position();
     let mut text = format!("Cursor Position: ({cx}, {cy})\n");
@@ -336,7 +383,11 @@ fn screenshot_window(query: &str, params: &ScreenshotParams) -> Result<Screensho
     if blank {
         text += BLANK_CAPTURE_WARNING;
     }
-    Ok(ScreenshotOutput { text, png_bytes })
+    Ok(ScreenshotOutput {
+        text,
+        image_bytes,
+        mime_type: params.format.mime_type(),
+    })
 }
 
 #[cfg(test)]

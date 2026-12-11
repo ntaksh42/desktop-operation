@@ -23,6 +23,7 @@ fn params() -> ScreenshotParams {
         height_reference_line: None,
         display: None,
         window: None,
+        format: Default::default(),
     }
 }
 
@@ -43,11 +44,11 @@ fn lit_fraction(png: &[u8]) -> f64 {
 fn a_screenshot_contains_the_desktop() {
     let output = screenshot(&params()).expect("screenshot failed");
     assert!(
-        !output.png_bytes.is_empty(),
+        !output.image_bytes.is_empty(),
         "the response carried no image"
     );
 
-    let lit = lit_fraction(&output.png_bytes);
+    let lit = lit_fraction(&output.image_bytes);
     assert!(
         lit > 0.5,
         "the screenshot is {:.1}% lit; a desktop is never this dark",
@@ -82,7 +83,7 @@ fn the_response_reports_the_image_size() {
 fn consecutive_screenshots_are_all_real() {
     for attempt in 0..3 {
         let output = screenshot(&params()).expect("screenshot failed");
-        let lit = lit_fraction(&output.png_bytes);
+        let lit = lit_fraction(&output.image_bytes);
         assert!(lit > 0.5, "capture {attempt} is {:.1}% lit", lit * 100.0);
     }
 }
@@ -98,7 +99,7 @@ fn repeated_screenshot_latency() {
         let start = Instant::now();
         let output = screenshot(&params()).expect("screenshot failed");
         times.push(start.elapsed().as_secs_f64() * 1000.0);
-        assert!(lit_fraction(&output.png_bytes) > 0.5);
+        assert!(lit_fraction(&output.image_bytes) > 0.5);
     }
     times.sort_by(f64::total_cmp);
     eprintln!(
@@ -123,7 +124,7 @@ fn a_single_display_capture_reports_its_region() {
         output.text
     );
     assert!(
-        lit_fraction(&output.png_bytes) > 0.5,
+        lit_fraction(&output.image_bytes) > 0.5,
         "the display capture came back blank"
     );
 }
@@ -241,7 +242,7 @@ fn a_covered_window_is_captured_as_itself() {
     // be that.
     let region = reported_region(&output.text);
     let (on_screen, _) = capture_rect_with_backend(region, Backend::Gdi).expect("GDI failed");
-    let captured = image::load_from_memory(&output.png_bytes)
+    let captured = image::load_from_memory(&output.image_bytes)
         .expect("the response was not a decodable image")
         .to_rgba8();
     assert_eq!(
@@ -257,7 +258,7 @@ fn a_covered_window_is_captured_as_itself() {
         "the window capture is identical to the window covering it"
     );
     assert!(
-        lit_fraction(&output.png_bytes) > 0.5,
+        lit_fraction(&output.image_bytes) > 0.5,
         "the window capture is blank"
     );
 }
