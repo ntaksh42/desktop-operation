@@ -20,6 +20,7 @@ use crate::semantic::WAS_SENT;
 use crate::tools::click::{self, ClickParams};
 use crate::tools::invoke_element::{self, InvokeElementParams};
 use crate::tools::move_mouse::{self, MoveParams};
+use crate::tools::opened;
 use crate::tools::screenshot::{self, ScreenshotParams};
 use crate::tools::scroll::{self, ScrollParams};
 use crate::tools::shortcut::{self, ShortcutParams};
@@ -40,6 +41,9 @@ const KEYS_INTERVAL: Duration = Duration::from_millis(5);
 pub const MAX_STEPS: usize = 100;
 /// Longest pause, in milliseconds, that a step or `pause_ms` may ask for.
 pub const MAX_PAUSE_MS: u64 = 10_000;
+
+/// A picture a Screenshot step took, and its media type.
+pub type Picture = (Vec<u8>, &'static str);
 
 /// One step: the name of a tool in `tool`, and that tool's parameters beside
 /// it (without `headed`, which the whole sequence shares).
@@ -112,6 +116,19 @@ impl Step {
         }
     }
 
+    /// The window the step names, for the tools that take one.
+    fn window(&self) -> Option<&str> {
+        match self {
+            Self::Type(params) => params.named_target.window.as_deref(),
+            Self::Scroll(params) => params.named_target.window.as_deref(),
+            Self::InvokeElement(params) => params.window.as_deref(),
+            Self::WaitFor(params) => params.window_name.as_deref(),
+            Self::Snapshot(params) => params.window.as_deref(),
+            Self::Screenshot(params) => params.window.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Seconds the step may be expected to take beyond an ordinary action:
     /// typing a long text, a pause, a wait it asks for, a scan.
     pub fn extra_seconds(&self) -> f64 {
@@ -133,7 +150,7 @@ impl Step {
     }
 
     /// Runs the step. A picture it takes goes to `pictures`.
-    fn run(self, pictures: &mut Vec<Vec<u8>>) -> Result<String, String> {
+    fn run(self, pictures: &mut Vec<Picture>) -> Result<String, String> {
         match self {
             Self::Click(params) => click::click(params),
             Self::Type(params) => typing::type_text(params),
@@ -149,7 +166,7 @@ impl Step {
             Self::Screenshot(params) => {
                 screenshot::validate_params(&params)?;
                 let output = screenshot::screenshot(&params)?;
-                pictures.push(output.png_bytes);
+                pictures.push((output.image_bytes, output.mime_type));
                 // The picture's coordinate lines are what a later click needs;
                 // the window tables are in the picture.
                 let coordinates: Vec<&str> = output
@@ -209,7 +226,9 @@ pub struct StepSpec {
     /// shown, titled or not: the input box, drop-down or dialog the step
     /// opens, so the next step does not type before it is there. Defaults to
     /// false. The batch stops when none comes within 3 s, and a dialog it
-    /// waited for does not stop the batch.
+    /// waited for does not stop the batch. Later steps pass `@opened` as
+    /// `window` to act on it without its title; their find and role wait up to
+    /// 3 s for a control that is not there yet.
     pub opens_window: Option<bool>,
 }
 
@@ -220,7 +239,13 @@ impl StepSpec {
         } else {
             0.0
         };
+        let control = if opened::is_reference(self.step.window()) {
+            opened::CONTROL_TIMEOUT.as_secs_f64()
+        } else {
+            0.0
+        };
         opens
+            + control
             + self.step.extra_seconds()
             + self
                 .until
@@ -229,14 +254,57 @@ impl StepSpec {
     }
 }
 
+/// Why the batch cannot run: a step names the opened window before any step
+/// opens one. Found before the first step, so that nothing is done.
+fn check_references(steps: &[StepSpec]) -> Result<(), String> {
+    let mut opens = false;
+    for (index, spec) in steps.iter().enumerate() {
+        let named = opened::is_reference(spec.step.window());
+        let here = opens;
+        opens |= spec.opens_window == Some(true);
+        // `until` is looked at after the window has opened.
+        let awaited = spec
+            .until
+            .as_ref()
+            .is_some_and(|until| opened::is_reference(until.window_name.as_deref()));
+        let waits = spec.until.iter().chain(match &spec.step {
+            Step::WaitFor(params) => Some(params),
+            _ => None,
+        });
+        for wait in waits {
+            if opened::is_reference(wait.window_name.as_deref()) && waits_for_window(wait) {
+                return Err(format!(
+                    "Step {} waits for {} by title; opens_window has waited for it already. {}",
+                    index + 1,
+                    opened::REFERENCE,
+                    crate::semantic::NOT_SENT
+                ));
+            }
+        }
+        if named && !here || awaited && !opens {
+            return Err(format!(
+                "Step {} names window {}, but no step before it has opens_window=true. {}",
+                index + 1,
+                opened::REFERENCE,
+                crate::semantic::NOT_SENT
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `wait` is for a window with a title, rather than for what one shows.
+fn waits_for_window(wait: &WaitForParams) -> bool {
+    matches!(
+        wait.condition.trim().to_lowercase().as_str(),
+        "window_open" | "open" | "active_window" | "window"
+    )
+}
+
 /// The title, lowercased, of the window `until` waits for, if it waits for one.
 fn awaited_window(until: Option<&WaitForParams>) -> Option<String> {
     let until = until?;
-    let waits_for_window = matches!(
-        until.condition.trim().to_lowercase().as_str(),
-        "window_open" | "open" | "active_window" | "window"
-    );
-    waits_for_window
+    waits_for_window(until)
         .then(|| until.text.as_ref().map(|text| text.trim().to_lowercase()))
         .flatten()
 }
@@ -295,11 +363,24 @@ fn shown_windows() -> Vec<isize> {
         .collect()
 }
 
+/// A window that came up, and whether it is the step's doing: in front, or of
+/// the application the step went to.
+struct NewWindow {
+    handle: isize,
+    expected: bool,
+}
+
 /// Waits for a shown window that is not in `before`: one in front, or one of
-/// `process` or of the application now in front (the one the step went to). A window of another
-/// application, such as a notification that happened to come up, is taken
-/// only when none of those came in time.
-fn wait_for_new_window(before: &HashSet<isize>, process: u32) -> Option<isize> {
+/// the application the step went to. That is the one of `acted`, the window
+/// the step acted on, when it named one; otherwise `process`, or the
+/// application now in front. A window of another application, such as a
+/// notification that happened to come up, is taken only when none of those
+/// came in time.
+fn wait_for_new_window(before: &HashSet<isize>, acted: u32, process: u32) -> Option<NewWindow> {
+    let expected = |handle| NewWindow {
+        handle,
+        expected: true,
+    };
     let deadline = Instant::now() + OPENS_WINDOW_TIMEOUT;
     loop {
         let new: Vec<isize> = shown_windows()
@@ -308,19 +389,27 @@ fn wait_for_new_window(before: &HashSet<isize>, process: u32) -> Option<isize> {
             .collect();
         let front = window::foreground_handle();
         if new.contains(&front) {
-            return Some(settle(front, deadline));
+            return Some(expected(settle(front, before, deadline)));
         }
         // A click brings its window in front, so the application in front
         // now is the one the step went to as well.
         let in_front = window::process_id(front);
         if let Some(&own) = new.iter().find(|&&handle| {
             let owner = window::process_id(handle);
-            owner != 0 && (owner == process || owner == in_front)
+            owner != 0
+                && if acted != 0 {
+                    owner == acted
+                } else {
+                    owner == process || owner == in_front
+                }
         }) {
-            return Some(own);
+            return Some(expected(own));
         }
         if Instant::now() >= deadline {
-            return new.first().copied();
+            return new.first().map(|&handle| NewWindow {
+                handle,
+                expected: false,
+            });
         }
         std::thread::sleep(OPENS_WINDOW_POLL);
     }
@@ -332,8 +421,10 @@ fn wait_for_new_window(before: &HashSet<isize>, process: u32) -> Option<isize> {
 const SETTLE: Duration = Duration::from_millis(120);
 
 /// Waits until the window in front has stayed the same for [`SETTLE`], from
-/// `front`, and gives that window.
-fn settle(mut front: isize, deadline: Instant) -> isize {
+/// `front`, and gives the last one that is not in `before`: in background mode
+/// the window the person was using comes back to the front.
+fn settle(mut front: isize, before: &HashSet<isize>, deadline: Instant) -> isize {
+    let mut opened = front;
     let mut since = Instant::now();
     while since.elapsed() < SETTLE && Instant::now() < deadline {
         std::thread::sleep(OPENS_WINDOW_POLL);
@@ -341,9 +432,12 @@ fn settle(mut front: isize, deadline: Instant) -> isize {
         if now != front {
             front = now;
             since = Instant::now();
+            if !before.contains(&now) && window::is_shown(now) {
+                opened = now;
+            }
         }
     }
-    front
+    opened
 }
 
 /// A window as the report names it: its title, or that it has none, and
@@ -373,7 +467,7 @@ pub fn sequence(params: SequenceParams) -> Result<String, String> {
 /// [`sequence`], giving the pictures that Screenshot steps took.
 pub fn sequence_with_pictures(
     params: SequenceParams,
-    pictures: &mut Vec<Vec<u8>>,
+    pictures: &mut Vec<Picture>,
 ) -> Result<String, String> {
     let total = params.steps.len();
     if total == 0 {
@@ -388,6 +482,8 @@ pub fn sequence_with_pictures(
             "pause_ms must be at most {MAX_PAUSE_MS}, got {pause}."
         ));
     }
+    check_references(&params.steps)?;
+    let _batch = opened::Batch::begin();
     let mut lines = Vec::with_capacity(total + 1);
     // Windows a step waited for. An application can hide and show the same
     // input box again for each entry, and one the caller expected is no
@@ -412,7 +508,9 @@ pub fn sequence_with_pictures(
         let before: HashSet<isize> = dialogs().into_iter().map(|shown| shown.handle).collect();
         let started = Instant::now();
         let shown_before: HashSet<isize> = shown_windows().into_iter().collect();
-        // The application the step goes to: the one in front, for input.
+        // The application the step goes to, unless it names a window: the one
+        // in front, for input.
+        crate::badge::take_target();
         let process = window::process_id(window::foreground_handle());
         let StepSpec {
             step,
@@ -461,8 +559,22 @@ pub fn sequence_with_pictures(
             }
         };
         if opens_window == Some(true) {
-            match wait_for_new_window(&shown_before, process) {
-                Some(new) => {
+            // Until found: a step after this one must not act on an earlier
+            // window in its place.
+            opened::forget();
+            let acted = match crate::badge::take_target() {
+                0 => 0,
+                target => window::process_id(target),
+            };
+            match wait_for_new_window(&shown_before, acted, process) {
+                Some(NewWindow {
+                    handle: new,
+                    expected,
+                }) => {
+                    if expected {
+                        opened::set(new, shown_before);
+                    }
+                    crate::deadline::expect_dialog(new);
                     report.push_str(&format!(
                         "
 opened window {}.",
@@ -611,6 +723,37 @@ mod tests {
         }))
         .expect("parses");
         assert_eq!(awaited_window(Some(&until)), None);
+    }
+
+    #[test]
+    fn the_opened_window_is_named_only_after_a_step_that_opens_one() {
+        let check = |steps| check_references(&parse(serde_json::json!({"steps": steps})).steps);
+        let find = serde_json::json!({"tool": "InvokeElement", "find": "OK", "window": "@opened"});
+        let open =
+            serde_json::json!({"tool": "InvokeElement", "find": "Open", "opens_window": true});
+        assert!(check(serde_json::json!([open, find])).is_ok());
+        let error = check(serde_json::json!([{"tool": "Pause", "ms": 0}, find, open])).unwrap_err();
+        assert!(error.starts_with("Step 2 names window @opened"), "{error}");
+        assert!(error.ends_with(crate::semantic::NOT_SENT), "{error}");
+        // A step that opens one names the window opened before it.
+        let mut itself = find.clone();
+        itself["opens_window"] = true.into();
+        assert!(check(serde_json::json!([itself])).is_err());
+        // Its `until` is looked at after the window has opened.
+        let mut waits = open.clone();
+        waits["until"] =
+            serde_json::json!({"condition": "text", "text": "x", "window_name": "@opened"});
+        assert!(check(serde_json::json!([waits])).is_ok());
+        waits["until"]["condition"] = "window_open".into();
+        assert!(check(serde_json::json!([waits])).is_err());
+    }
+
+    #[test]
+    fn looking_for_a_control_of_the_opened_window_takes_its_own_time() {
+        let params = parse(serde_json::json!({
+            "steps": [{"tool": "Scroll", "role": "list", "window": "@opened"}]
+        }));
+        assert!((params.extra_seconds() - 3.0).abs() < 1e-9);
     }
 
     #[test]

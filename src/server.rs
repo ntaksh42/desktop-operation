@@ -448,7 +448,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Sequence",
-        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens, titled or not; until={...WaitFor parameters} waits for a window or text. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
+        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens, titled or not, and later steps name that window with window=\"@opened\", whose controls find and role wait up to 3 s for; until={...WaitFor parameters} waits for a window or text. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
     )]
     async fn sequence(
         &self,
@@ -491,10 +491,10 @@ impl DesktopOperationServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for png in pictures {
+        for (bytes, mime_type) in pictures {
             answer
                 .content
-                .push(ContentBlock::image(BASE64.encode(png), "image/png"));
+                .push(ContentBlock::image(BASE64.encode(bytes), mime_type));
         }
         answer.structured_content = Some(data);
         Ok(answer)

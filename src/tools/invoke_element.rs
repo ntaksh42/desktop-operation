@@ -14,6 +14,7 @@ use crate::semantic::{self, Delivery, ElementAction, NOT_SENT, OpenedWindows, po
 use crate::state::{self, ElementNode, SupportedAction};
 use crate::tool_policy::Observation;
 use crate::tools::click::{self, ClickButton, ClickParams};
+use crate::tools::opened;
 use crate::tools::snapshot;
 use crate::tools::support;
 use crate::tools::wait_for;
@@ -149,8 +150,12 @@ fn find_in_recent_read(
     role: Option<&str>,
 ) -> Option<u64> {
     let kept = snapshot::recent_read_of(window)?;
+    let in_opened = opened::is_reference(window);
     match fitting(
-        kept.interactive_nodes.iter().chain(&kept.scrollable_nodes),
+        kept.interactive_nodes
+            .iter()
+            .chain(&kept.scrollable_nodes)
+            .filter(|node| !in_opened || opened::includes(node.owner_handle)),
         find,
         role,
     )
@@ -161,6 +166,10 @@ fn find_in_recent_read(
     }
 }
 
+/// How often a control missing from a window that has just opened is looked
+/// for.
+const OPENED_POLL: Duration = Duration::from_millis(50);
+
 fn find_by_name(
     window: Option<&str>,
     find: Option<&str>,
@@ -168,11 +177,32 @@ fn find_by_name(
     id_parameter: &str,
 ) -> Result<u64, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
-    let capture = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
+    let in_opened = opened::is_reference(window);
+    let meant = |node: &&ElementNode| !in_opened || opened::includes(node.owner_handle);
+    let deadline = Instant::now() + opened::CONTROL_TIMEOUT;
+    // A window that has just opened is shown before its controls are, so one
+    // missing there is looked for again.
+    let capture = loop {
+        let read = snapshot::capture_named_window_with_ids(window);
+        let shown = read.as_ref().is_ok_and(|capture| {
+            let nodes = capture
+                .interactive_nodes
+                .iter()
+                .chain(&capture.scrollable_nodes)
+                .chain(&capture.informative_nodes)
+                .filter(meant);
+            !fitting(nodes, find, role).is_empty()
+        });
+        if !in_opened || shown || opened::resolve().is_err() || Instant::now() >= deadline {
+            break read.map_err(refuse)?;
+        }
+        std::thread::sleep(OPENED_POLL);
+    };
     let nodes = capture
         .interactive_nodes
         .iter()
-        .chain(&capture.scrollable_nodes);
+        .chain(&capture.scrollable_nodes)
+        .filter(meant);
     let fit = fitting(nodes, find, role);
     // Controls of a window that takes no input are listed without ids.
     let blocked = capture
@@ -186,6 +216,7 @@ fn find_by_name(
             capture
                 .informative_nodes
                 .iter()
+                .filter(meant)
                 .filter(|node| !node.disabled),
             find,
             role,
@@ -201,6 +232,7 @@ fn find_by_name(
             capture
                 .informative_nodes
                 .iter()
+                .filter(meant)
                 .filter(|node| node.disabled),
             find,
             role,

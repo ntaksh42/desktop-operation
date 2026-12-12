@@ -181,7 +181,11 @@ pub(crate) fn resolve_node_required(
     }
     match as_loc_vec(loc)?.as_deref() {
         None => Err("Either loc or label must be provided.".to_string()),
-        Some([x, y]) => semantic::node_at_point(*x, *y, target),
+        Some([x, y]) => {
+            let node = semantic::node_at_point(*x, *y, target)?;
+            crate::badge::set_target(node.owner_handle);
+            Ok(node)
+        }
         Some(_) => Err("Location must be a list of exactly 2 integers [x, y]".to_string()),
     }
 }

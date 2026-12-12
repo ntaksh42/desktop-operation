@@ -19,6 +19,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::UIA_E_TIMEOUT;
 
 use crate::params::{BoolOrString, ListOrString, opt_bool};
+use crate::tools::opened;
 use crate::tools::screenshot;
 use crate::{capture, display, ia2, state, uia, vdm, window};
 
@@ -131,11 +132,21 @@ fn related(named: &window::SnapshotWindow, candidate: &window::SnapshotWindow) -
 const MAX_SUGGESTED_TITLES: usize = 5;
 
 /// Finds the one window whose title best matches `query`, or else the menu
-/// popup Snapshot showed under that name.
+/// popup Snapshot showed under that name. Within a Sequence, `@opened` is the
+/// window an earlier step opened.
 pub(crate) fn find_window<'a>(
     query: &str,
     windows: &'a [window::SnapshotWindow],
 ) -> Result<&'a window::SnapshotWindow, String> {
+    if opened::is_reference(Some(query)) {
+        let handle = opened::resolve()?;
+        let found = windows
+            .iter()
+            .find(|candidate| candidate.handle == handle)
+            .ok_or_else(|| format!("The window that {} names is not listed", opened::REFERENCE))?;
+        crate::deadline::involve(found.pid);
+        return Ok(found);
+    }
     find_titled_window(query, windows).or_else(|error| {
         find_menu_popup(query, windows, |handle| {
             window::is_captionless_popup(handle)

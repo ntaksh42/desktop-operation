@@ -24,6 +24,8 @@ pub struct Call {
     abandoned: AtomicBool,
     /// Processes the call reads or acts on.
     involved: Mutex<Vec<u32>>,
+    /// Dialogs the caller said the call would open, which end no wait.
+    expected: Mutex<Vec<isize>>,
     /// Whether the caller let the call bring windows to the front.
     headed: AtomicBool,
     /// What a call that reports its actions ([`track_sending`]) has sent.
@@ -149,6 +151,40 @@ pub fn involve(pid: u32) {
     }
 }
 
+/// Notes that the caller said the call this thread runs would open the window
+/// `handle`, and goes on to act on it: a dialog, but no reason to stop.
+pub fn expect_dialog(handle: isize) {
+    if let Some(call) = current() {
+        call.expected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(handle);
+    }
+}
+
+/// Whether a process `call` involves shows a dialog that was not open before
+/// it and that it does not expect.
+async fn shows_dialog(call: &Arc<Call>, open_before: &[isize]) -> bool {
+    let involved = call
+        .involved
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if involved.is_empty() {
+        return false;
+    }
+    let mut except = open_before.to_vec();
+    except.extend(
+        call.expected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter(),
+    );
+    tokio::task::spawn_blocking(move || crate::win32_tree::has_dialog(&involved, &except))
+        .await
+        .unwrap_or(false)
+}
+
 /// Processes found showing a dialog when a call was abandoned, by call, and
 /// the calls that have ended. Guarded together so that a call ending as it is
 /// abandoned leaves no process behind.
@@ -237,6 +273,7 @@ pub async fn run_watched<R: Send + 'static>(
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         abandoned: AtomicBool::new(false),
         involved: Mutex::new(Vec::new()),
+        expected: Mutex::new(Vec::new()),
         headed: AtomicBool::new(false),
         progress: Mutex::new(None),
     });
@@ -277,19 +314,7 @@ pub async fn run_watched<R: Send + 'static>(
             Ok(Err(error)) => return Outcome::Panicked(error.to_string()),
             Err(_) if tokio::time::Instant::now() >= deadline => break Waited::Limit(limit),
             Err(_) => {
-                let involved = call
-                    .involved
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let open_before = open_before.clone();
-                let blocked = !involved.is_empty()
-                    && tokio::task::spawn_blocking(move || {
-                        crate::win32_tree::has_dialog(&involved, &open_before)
-                    })
-                    .await
-                    .unwrap_or(false);
-                if blocked {
+                if shows_dialog(&call, &open_before).await {
                     // The call may have done its part already and be reading
                     // the window after it, which the dialog does not hold up:
                     // its own answer says more than one read from outside.
@@ -297,7 +322,12 @@ pub async fn run_watched<R: Send + 'static>(
                     match tokio::time::timeout_at(finish, &mut task).await {
                         Ok(Ok(result)) => return Outcome::Done(result),
                         Ok(Err(error)) => return Outcome::Panicked(error.to_string()),
-                        Err(_) => break Waited::Dialog(started.elapsed()),
+                        // A step that waited for the dialog may have found it
+                        // meanwhile, and said so.
+                        Err(_) if shows_dialog(&call, &open_before).await => {
+                            break Waited::Dialog(started.elapsed());
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -683,6 +713,7 @@ mod tests {
             id: u64::MAX,
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
+            expected: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
             progress: Mutex::new(None),
         };
@@ -694,6 +725,7 @@ mod tests {
             id: u64::MAX - 1,
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
+            expected: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
             progress: Mutex::new(None),
         };

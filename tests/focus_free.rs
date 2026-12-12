@@ -599,6 +599,65 @@ fn vision_with_a_window_returns_its_image_and_actionable_ids() {
     assert_eq!(steps(&result), [(json!("yes"), json!(true))]);
 }
 
+/// The window a step opened is acted on without its title, in the same call,
+/// while the application stays behind.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_sequence_acts_on_the_window_a_step_opened() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Opened");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+
+    // Untitled, with its controls late and one named as in the main window.
+    let started = Instant::now();
+    let box_used = server.call_tool(
+        2,
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Open box", "opens_window": true},
+            {"tool": "Type", "window": "@opened", "role": "edit", "text": "typed"},
+            {"tool": "InvokeElement", "window": "@opened", "find": "Press"},
+        ]}),
+    );
+    println!("box: {:?} {}", started.elapsed(), result_text(&box_used));
+    assert_ne!(box_used["result"]["isError"], json!(true), "{box_used}");
+    app.wait("box typed");
+
+    // A standard dialog, which ends a call that did not expect it. The batch
+    // outlasts the grace such a call gets.
+    let started = Instant::now();
+    let answered = server.call_tool(
+        3,
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Message", "opens_window": true},
+            {"tool": "Pause", "ms": 2500},
+            {"tool": "InvokeElement", "window": "@opened", "find": "OK"},
+        ]}),
+    );
+    println!("dialog: {:?} {}", started.elapsed(), result_text(&answered));
+    assert_ne!(answered["result"]["isError"], json!(true), "{answered}");
+    app.wait("message OK");
+
+    // A control that never comes ends the batch, and so does a closed window.
+    let missing = server.call_tool(
+        4,
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Open box", "opens_window": true},
+            {"tool": "InvokeElement", "window": "@opened", "find": "Slow"},
+        ]}),
+    );
+    println!("missing: {}", result_text(&missing));
+    assert_eq!(missing["result"]["isError"], json!(true), "{missing}");
+    assert!(
+        result_text(&missing).contains("No control fits"),
+        "{missing}"
+    );
+    app.assert_stayed_behind(Duration::from_millis(400));
+}
+
 fn steps(response: &Value) -> Vec<(Value, Value)> {
     response["result"]["structuredContent"]["elements"]
         .as_array()
