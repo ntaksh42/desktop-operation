@@ -37,12 +37,30 @@ fn mcp_contract_reports_failures_and_rejects_invalid_requests() {
         .filter(|tool| tool["inputSchema"]["properties"]["headed"].is_object())
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    for name in ["Click", "Type", "Scroll", "Move", "Shortcut"] {
+    for name in ["Click", "Type", "Scroll", "Move", "Shortcut", "Sequence"] {
         assert!(headed.contains(&name), "{name} not in {headed:?}");
     }
     assert!(!headed.contains(&"Snapshot"), "{headed:?}");
     let shortcut = server.call_tool(30, "Shortcut", json!({"shortcut": "f24"}));
     assert_tool_error(&shortcut, "headed=true");
+    // A sequence stops at the step that needs input it was not given.
+    let sequence = server.call_tool(
+        31,
+        "Sequence",
+        json!({"steps": [{"tool": "Pause", "ms": 1}, {"tool": "Shortcut", "shortcut": "f24"}]}),
+    );
+    assert_tool_error(&sequence, "2. Shortcut failed");
+    let paused = server.call_tool(
+        32,
+        "Sequence",
+        json!({"steps": [{"tool": "Pause", "ms": 1}]}),
+    );
+    assert!(
+        paused["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("1. Pause (") && text.contains("Paused 1 ms.")),
+        "{paused}"
+    );
 
     let click = server.call_tool(3, "Click", json!({"loc": [10, 20]}));
     assert_tool_error(&click, "disabled");

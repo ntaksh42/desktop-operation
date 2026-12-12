@@ -272,7 +272,7 @@ fn pressing_the_close_button_reports_the_window_closed() {
     .observe();
     assert!(outcome.ok, "{}", outcome.message);
     assert!(
-        outcome.message.contains("The window closed."),
+        outcome.message.contains("The window ") && outcome.message.contains(" closed."),
         "{}",
         outcome.message
     );

@@ -97,6 +97,14 @@ public class FocusFreeForm : Form {
         };
         panel.Controls.Add(rows);
 
+        // Rows a double-click does nothing to. Selecting one still repaints
+        // its highlight, which is not the double-click taking effect.
+        ListView inert = new ListView { View = View.Details, Size = new Size(320, 60), FullRowSelect = true, HideSelection = false };
+        inert.Columns.Add("Inert", 300);
+        inert.Items.Add("inert one");
+        inert.Items.Add("inert two");
+        panel.Controls.Add(inert);
+
         // A WPF slider: WinForms' TrackBar only offers a value its accessibility
         // object cannot set, where WPF offers RangeValuePattern.
         System.Windows.Controls.Slider volume = new System.Windows.Controls.Slider { Minimum = 0, Maximum = 10 };

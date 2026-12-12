@@ -1,6 +1,7 @@
 ---
 name: desktop-operation
 description: Operate the Windows desktop via the desktop-operation MCP server. Use whenever a task touches the Windows UI or local system - launching apps, clicking, typing, reading the screen, waiting for windows, managing files/registry/processes/clipboard - even when the user does not name the server.
+argument-hint: "[headed]"
 ---
 
 # desktop-operation MCP Server
@@ -8,6 +9,16 @@ description: Operate the Windows desktop via the desktop-operation MCP server. U
 Rust MCP server for Windows desktop automation. Core loop: **observe → act → synchronize**, repeated until the task's goal is verified on screen.
 
 The user keeps working while you do. Every tool acts on windows in the background, without moving the mouse, pressing keys, or stealing focus, unless you pass `headed=true`. Do not bring a window to the front to use it: target it with `window` (`InvokeElement`, `Snapshot`, `Screenshot`, `Record`), `window_name` (`WaitFor`), or `name` (`App`). Pass `headed=true` only when a call was refused without it, no semantic or non-UI route exists, and the user agreed to be interrupted.
+
+### Headed mode
+
+When this skill is invoked with the argument `headed` (for example `/desktop-operation headed`), the user has agreed in advance to give up the mouse, keyboard and focus for this session. In that mode:
+
+- Pass `headed=true` whenever it takes fewer calls or is more reliable than the background route: `Click`, `Type` with `press_enter`, `Shortcut`, `Scroll`, `App(mode="switch")`, `InvokeElement` with `fallback_to_click=true`. Do not ask the user first.
+- Still prefer a semantic action (`InvokeElement`, background `Type`) when it does the same thing in one call, since it does not depend on screen coordinates.
+- Rules below that say to ask before passing `headed=true` do not apply.
+
+Without the argument, the rule above holds.
 
 ## Core workflow
 
@@ -64,7 +75,7 @@ What one session learns about an application by trial and error is kept on this 
 | `disposition` is `delivered_unverified`, `partially_delivered`, or `delivery_uncertain` | Inspect with `Snapshot(window=...)` or `Screenshot(window=...)` before deciding whether to retry |
 | Window opened after `InvokeElement`, response says `Snapshot it with window=<title>` | Call `Snapshot(window="<title>")` (or `Screenshot(window="<title>")`) — `New controls` omits unnamed controls with no automation id, and is skipped when `report_text=false` |
 | `The call did not finish within Ns` (an application stopped answering, usually behind a modal dialog) | Read the dialog's text and buttons in the answer. Press the button the task calls for with `InvokeElement(window="<dialog title>", find="<button>", role="button")`, or ask the user. Then look at the window before repeating what timed out |
-| Refused because `headed=true` is required | Use a semantic UIA action (`InvokeElement`, `Type`) or non-UI tool (`FileSystem`, `PowerShell`) first; ask the user before passing `headed=true` |
+| Refused because `headed=true` is required | Use a semantic UIA action (`InvokeElement`, `Type`) or non-UI tool (`FileSystem`, `PowerShell`) first; ask the user before passing `headed=true`, unless the skill runs in [headed mode](#headed-mode) |
 | `Screenshot Warning` / `Recording Warning` (black capture) or inexplicable UIA / shell failure | Run `Doctor` and inspect `blockers` (locked workstation, UAC/secure desktop, disconnected RDP, missing shell) |
 
 ## Choosing a tool
@@ -82,6 +93,7 @@ Prefer non-UI tools whenever they accomplish the goal: editing files via `FileSy
 | Run commands, scripts, or system queries | `PowerShell` |
 | Read, write, uniquely edit, list, or grep files | `FileSystem` (relative paths resolve from Desktop; sensitive files like `.env*` / keys are blocked by default) |
 | Wait for UI state | `WaitFor` (not `Wait`) |
+| Several inputs in a row without looking between them | `Sequence` (Click, Type, Keys, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot, Pause steps) |
 | Keyboard shortcut | Prefer menu item / button via `InvokeElement`; else `Shortcut` with `headed=true` (use `plus`/`minus` for `+`/`-` keys) |
 | Fetch a web page as Markdown | `Scrape` |
 | Registry / processes / clipboard / toast | `Registry` / `Process` / `Clipboard` / `Notification` |
@@ -109,7 +121,8 @@ InvokeElement(window="Notepad", find="File", role="menuitem", action="expand")
 InvokeElement(element_id=8589934609)
 ```
 
-- **Batching & post-action observation**: Batch sequential presses in `InvokeElement(element_ids=[...])`, multi-field forms in `MultiEdit(labels=[[id, text], ...])`, multi-item selection in `MultiSelect`, and launch+scan in `App(..., snapshot=true)`. On `InvokeElement`, `report_text` checks briefly by default (`null`), polls up to 400 ms when `true`, and skips both text diff and `new_elements` when `false`.
+- **Batching & post-action observation**: Put a run of inputs whose result you can predict in one `Sequence` and look once at the end, with a final `Screenshot` or `Snapshot` step so the result comes in the same answer. Type into boxes the way a person does: `{"tool": "Keys", "text": "value
+", "opens_window": true}` types into whatever has focus and waits for the box or dialog it opens, so the next `Keys` lands in it without coordinates. The batch stops by itself at an unexpected dialog. Batch sequential presses in `InvokeElement(element_ids=[...])`, multi-field forms in `MultiEdit(labels=[[id, text], ...])`, multi-item selection in `MultiSelect`, and launch+scan in `App(..., snapshot=true)`. On `InvokeElement`, `report_text` checks briefly by default (`null`), polls up to 400 ms when `true`, and skips both text diff and `new_elements` when `false`.
 - **Cross-app concurrency**: Waiting on one application does not block calls to other applications; calls targeting the same application serialize in order.
 - **`Type` behavior by control kind**:
   - **Text fields**: `clear=true` replaces content; `clear=false` (default) appends, or prepends with `caret_position="start"`. Background `Type` reads the value back (`Input warning` if it differs).
@@ -120,4 +133,4 @@ InvokeElement(element_id=8589934609)
 
 ## Full parameter reference
 
-Exact parameters, defaults, constraints, and structured output schemas for all 25 tools: [references/tools.md](references/tools.md). Consult it whenever validation fails or you need mode-specific rules.
+Exact parameters, defaults, constraints, and structured output schemas for all 26 tools: [references/tools.md](references/tools.md). Consult it whenever validation fails or you need mode-specific rules.

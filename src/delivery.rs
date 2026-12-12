@@ -121,6 +121,11 @@ pub fn attempt() {
     update(|record| record.attempts += 1);
 }
 
+/// How many actions the running call has started so far.
+pub fn attempts() -> u32 {
+    RECORD.with(|cell| cell.get().map_or(0, |record| record.attempts))
+}
+
 /// [`attempt`] for input that replaces an earlier way that sent nothing: the
 /// two are one attempt, so that a failure of both still reads as not sent.
 pub fn attempt_instead() {

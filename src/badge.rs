@@ -46,6 +46,7 @@ const UI_TOOLS: &[&str] = &[
     "MultiEdit",
     "MultiSelect",
     "Scroll",
+    "Sequence",
     "Shortcut",
     "Type",
 ];

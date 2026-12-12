@@ -46,6 +46,7 @@ use crate::tools::registry::{self, RegistryParams};
 use crate::tools::scrape::{self, ScrapeParams};
 use crate::tools::screenshot::{self, ScreenshotParams};
 use crate::tools::scroll::{self, ScrollParams};
+use crate::tools::sequence::{self, SequenceParams};
 use crate::tools::shell::{self, PowerShellParams};
 use crate::tools::shortcut::{self, ShortcutParams};
 use crate::tools::snapshot::{self, SnapshotParams};
@@ -443,6 +444,60 @@ impl DesktopOperationServer {
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Shortcut");
         run_action("Shortcut", audit, params, BASE_LIMIT, shortcut::shortcut).await
+    }
+
+    #[tool(
+        name = "Sequence",
+        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens, titled or not; until={...WaitFor parameters} waits for a window or text. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
+    )]
+    async fn sequence(
+        &self,
+        Parameters(params): Parameters<Headed<SequenceParams>>,
+    ) -> Result<CallToolResult, McpError> {
+        let audit = begin_tool!("Sequence");
+        let limit = limit_after(params.params.extra_seconds());
+        let pictures = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taken = pictures.clone();
+        let (result, disposition) =
+            match deadline::run_watched(limit, Some(DIALOG_GRACE), move || {
+                act_tracked(params, |params| {
+                    let mut pictures = Vec::new();
+                    let result = sequence::sequence_with_pictures(params, &mut pictures);
+                    *taken
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = pictures;
+                    result
+                })
+            })
+            .await
+            {
+                Outcome::Done(done) => done,
+                Outcome::Panicked(error) => (
+                    Err(format!("Sequence tool panicked: {error}")),
+                    Disposition::DeliveryUncertain,
+                ),
+                Outcome::TimedOut(stall) => {
+                    return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
+                }
+            };
+        let data = structured(&result, disposition);
+        let result = match result {
+            Ok(message) => Ok(with_disposition(message, disposition)),
+            Err(message) => Err(with_disposition(message, disposition)),
+        };
+        let mut answer = as_call_result(result, audit)?;
+        let pictures = std::mem::take(
+            &mut *pictures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for png in pictures {
+            answer
+                .content
+                .push(ContentBlock::image(BASE64.encode(png), "image/png"));
+        }
+        answer.structured_content = Some(data);
+        Ok(answer)
     }
 
     #[tool(

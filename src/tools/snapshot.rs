@@ -445,6 +445,14 @@ pub(crate) fn snapshot_window(handle: isize) -> Result<SnapshotOutput, String> {
     ))
 }
 
+/// A Snapshot's text from its `UI Tree:` section on, leaving out the cursor,
+/// displays, desktops and window tables before it: when a tool has just acted
+/// on one window and named it, those say nothing about that window and cost
+/// the caller more to read than the tree itself.
+pub(crate) fn tree_section(text: &str) -> &str {
+    text.find("UI Tree:").map_or(text, |start| &text[start..])
+}
+
 /// Publishes a capture's element ids as the current desktop state.
 fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, String> {
     let result =
@@ -3119,6 +3127,13 @@ fn capture_inner_with_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tree_section_leaves_out_the_desktop_tables() {
+        let text = "Cursor Position: (1, 2)\n\nOpened Windows:\nName\n----\nOther\n\nUI Tree:\ndesktop\n└── window \"A\"";
+        assert_eq!(tree_section(text), "UI Tree:\ndesktop\n└── window \"A\"");
+        assert_eq!(tree_section("no tree"), "no tree");
+    }
 
     #[test]
     fn the_largest_free_rectangle_is_found_around_taken_cells() {
