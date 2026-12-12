@@ -115,6 +115,27 @@ pub fn scroll(mut params: ScrollParams) -> Result<String, String> {
     if let Some((x, y)) = point {
         input_sim::set_cursor_pos(x, y)?;
         std::thread::sleep(input_sim::input_settle_delay());
+        // With this setting the wheel would turn whatever has the focus, such
+        // as the pane next to the one at the point.
+        if modifier.is_none()
+            && !input_sim::wheel_goes_to_the_pointer()
+            && let Some(host) = crate::window::root_window_at(x, y)
+        {
+            crate::native::post_wheel(
+                host,
+                (x, y),
+                scroll_type == ScrollType::Horizontal,
+                matches!(direction, ScrollDirection::Down | ScrollDirection::Right),
+                wheel_times as u32,
+            )?;
+            return Ok(format!(
+                "Scrolled {} {} by {wheel_times} wheel times at ({x},{y}), sent to the window \
+                 there because Windows is set to turn the wheel for the focused one.{}",
+                scroll_type.label(),
+                direction.label(),
+                brought_note(brought)
+            ));
+        }
     }
 
     match (scroll_type, direction) {

@@ -705,11 +705,37 @@ pub(crate) fn is_dialog(window: HWND) -> bool {
         && !unsafe { IsWindowEnabled(owner) }.as_bool()
 }
 
-/// Whether one of `pids` shows a dialog (see [`is_dialog`]).
-pub(crate) fn has_dialog(pids: &[u32], except: &[isize]) -> bool {
+/// Whether one of `pids` shows a dialog (see [`is_dialog`]), one that only
+/// shows progress not counted when `progress_is_fine`.
+pub(crate) fn has_dialog(pids: &[u32], except: &[isize], progress_is_fine: bool) -> bool {
     open_dialogs().into_iter().any(|handle| {
-        !except.contains(&handle) && pids.contains(&crate::window::process_id(handle))
+        !except.contains(&handle)
+            && pids.contains(&crate::window::process_id(handle))
+            && !(progress_is_fine
+                && is_progress_title(&crate::window::window_title(HWND(
+                    handle as *mut core::ffi::c_void,
+                ))))
     })
+}
+
+/// Whether a dialog with this title tells that work is under way, rather than
+/// asks something.
+pub(crate) fn is_progress_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    let lower = lower.trim_end_matches(['.', '…']).trim_end();
+    [
+        "処理中",
+        "適用中",
+        "保存中",
+        "読み込み中",
+        "書き込み中",
+        "processing",
+        "applying changes",
+        "saving",
+        "loading",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 /// The dialogs on the desktop (see [`is_dialog`]).
@@ -790,6 +816,16 @@ pub(crate) fn dialogs(budget: std::time::Duration) -> Vec<Dialog> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_progress_title_says_that_work_is_under_way() {
+        for title in ["変更の適用中", "ファイルを保存中...", "Loading…"] {
+            assert!(is_progress_title(title), "{title}");
+        }
+        for title in ["", "Editor", "Loading failed", "保存しますか"] {
+            assert!(!is_progress_title(title), "{title}");
+        }
+    }
 
     #[test]
     fn a_field_takes_the_label_on_its_row_over_the_one_before_it() {

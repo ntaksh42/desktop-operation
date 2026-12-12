@@ -108,6 +108,72 @@ pub fn type_text(mut params: TypeParams) -> Result<String, String> {
     ))
 }
 
+pub(super) const CELL_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// A grid may still be creating its temporary editor after the last key
+/// was queued. Never send Enter to a different window, or retry the text.
+pub(super) fn type_cell(mut params: TypeParams) -> Result<String, String> {
+    use crate::{native, win32_tree};
+
+    let (x, y) = resolve_point_required(params.loc.clone(), None)?;
+    let root = window::root_window_at(x, y).ok_or("No grid window at loc")?;
+    let grid = native::window_at(root, x, y)?;
+    let expected = params.text.clone();
+    params.press_enter = None;
+    let report = type_text(params)?;
+    let focused = || {
+        if window::foreground_handle() != root
+            || crate::deadline::current().is_some_and(|call| call.is_abandoned())
+        {
+            return Err(
+                "Cell input interrupted; check the row before continuing. Text was sent."
+                    .to_string(),
+            );
+        }
+        Ok(native::thread_focus(grid))
+    };
+    let start = std::time::Instant::now();
+    let (editor, readable) = loop {
+        if let Some(h) = focused()?
+            && h != grid
+            && native::is_within(h, grid)
+            && window::get_window_rect(h.0 as isize)
+                .is_some_and(|(l, t, w, h)| x >= l && x < l + w && y >= t && y < t + h)
+        {
+            let class = win32_tree::class_name(h);
+            let readable = class.eq_ignore_ascii_case("edit")
+                || class.starts_with("WindowsForms10.EDIT.")
+                || class.starts_with("WindowsForms10.Edit.");
+            if !readable || win32_tree::window_text(h).as_deref() == Some(expected.as_str()) {
+                break (h, readable);
+            }
+        }
+        if start.elapsed() >= CELL_TIMEOUT {
+            return Err("Cell editor or expected text not observed. Text was sent; Enter was withheld. Check the row.".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if focused()? != Some(editor) {
+        return Err("Cell editor lost focus after typing. Enter was withheld.".into());
+    }
+    input_sim::key_tap(VK_RETURN.0, KEY_WAIT)?;
+    let start = std::time::Instant::now();
+    while focused()? != Some(grid) {
+        if start.elapsed() >= CELL_TIMEOUT {
+            return Err("Enter was sent but focus did not return to the grid. Check the row before continuing.".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let check = if readable {
+        "Editor text matched."
+    } else {
+        "Custom editor text unavailable."
+    };
+    Ok(format!(
+        "{report} {check} Focus returned to the grid after Enter. Check the rendered row."
+    ))
+}
+
 /// Background-mode `Type`: sets the field's value through UI Automation
 /// instead of clicking and sending keys. A field UI Automation cannot write,
 /// such as a cell of a grid drawn by the application, gets a posted click and
@@ -355,6 +421,7 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(1);
 fn click_to_focus(x: i32, y: i32) -> Result<(), String> {
     let clicked = window::root_window_at(x, y);
     let before = window::foreground_handle();
+    input_sim::separate_from_last_click(x, y);
     input_sim::click_once(x, y, MouseButton::Left, input_sim::input_settle_delay())?;
     let Some(clicked) = clicked else {
         return Ok(());

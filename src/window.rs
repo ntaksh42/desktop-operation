@@ -473,7 +473,12 @@ pub(crate) fn pid_target<'a, T>(
         [] => Ok(None),
         [(item, _, _)] => Ok(Some(*item)),
         _ => Err(format!(
-            "Multiple windows match pid:{pid} {title}; specify a more precise title."
+            "Multiple windows match pid:{pid} {title}; specify a more precise title. They are {}.",
+            matches
+                .iter()
+                .map(|(_, _, name)| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
@@ -609,6 +614,36 @@ pub fn owned_dialog_of(root: isize) -> Option<WindowInfo> {
         .find(|window| {
             window.handle != root && is_enabled(window.handle) && owned_by(window.handle, root)
         })
+}
+
+/// A dialog that the process of the disabled `root` waits on through another
+/// window than `root`: a titled one that takes input while its owner does not.
+pub(crate) fn waiting_dialog_of(root: isize) -> Option<WindowInfo> {
+    titled_windows_of(process_id(root))
+        .into_iter()
+        .find(|window| {
+            window.handle != root
+                && is_enabled(window.handle)
+                && owner_of(window.handle).is_some_and(|owner| !is_enabled(owner))
+        })
+}
+
+/// Says which windows of the process of the disabled `root` still take input:
+/// one of them is what it waits on, also when `root` does not own it.
+pub(crate) fn other_windows_taking_input(root: isize) -> String {
+    let titles: Vec<String> = titled_windows_of(process_id(root))
+        .into_iter()
+        .filter(|window| window.handle != root && is_enabled(window.handle))
+        .map(|window| format!("\"{}\"", window.title))
+        .collect();
+    if titles.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Windows of that application taking input: {}.",
+            titles.join(", ")
+        )
+    }
 }
 
 pub fn is_minimized(handle: isize) -> bool {
@@ -762,9 +797,9 @@ pub(crate) fn bring_forward_for_click(x: i32, y: i32, owner: Option<isize>) -> O
     let hit = root_window_at(x, y);
     // A menu or drop-down list takes the click as it is, and bringing a window
     // forward would close it.
-    if is_popup(target)
+    if takes_click_where_it_is(target)
         || hit.is_some_and(|hit| {
-            hit != target && is_popup(hit) && process_id(hit) == process_id(target)
+            hit != target && takes_click_where_it_is(hit) && process_id(hit) == process_id(target)
         })
     {
         return None;
@@ -790,6 +825,22 @@ fn is_popup(window: isize) -> bool {
     }
     let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null());
     owned || window_class_name(hwnd) == "#32768"
+}
+
+/// Whether `window` takes a click without being brought to the front, which
+/// would close it: a popup, or a captionless window kept off the taskbar or
+/// from being activated. The list of a standard combo box is one no window
+/// owns.
+fn takes_click_where_it_is(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    let hwnd = HWND(window as *mut _);
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let extended = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    is_popup(window)
+        || style & WS_CAPTION.0 != WS_CAPTION.0
+            && extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
 }
 
 /// Whether `window` is a captionless popup, as a menu or drop-down is. Unlike
@@ -986,13 +1037,18 @@ mod tests {
     fn show_owned(title: &'static str, x: i32, y: i32, owner: Option<isize>) -> isize {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DispatchMessageW, GetMessageW, MSG, TranslateMessage, WINDOW_EX_STYLE,
-            WS_BORDER, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+            WS_BORDER, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || unsafe {
             let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+            // Owner 0 asks for a popup no window owns, as a combo box's list is.
             let window = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                if owner == Some(0) {
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+                } else {
+                    WINDOW_EX_STYLE(0)
+                },
                 windows::core::w!("Static"),
                 PCWSTR(wide.as_ptr()),
                 match owner {
@@ -1003,7 +1059,9 @@ mod tests {
                 y,
                 400,
                 300,
-                owner.map(|owner| HWND(owner as *mut _)),
+                owner
+                    .filter(|&owner| owner != 0)
+                    .map(|owner| HWND(owner as *mut _)),
                 None,
                 None,
                 None,
@@ -1060,8 +1118,16 @@ mod tests {
         assert_eq!(bring_forward_for_click(300, 300, Some(popup)), None);
         assert_eq!(root_window_at(300, 300), Some(popup));
 
-        note_viewed(0);
         close(popup);
+
+        // So does one that no window owns.
+        let list = show_owned("", 280, 280, Some(0));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(root_window_at(300, 300), Some(list));
+        note_viewed(0);
+        assert_eq!(bring_forward_for_click(300, 300, None), None);
+        close(list);
+
         close(front);
         close(behind);
     }

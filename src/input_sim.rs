@@ -352,6 +352,76 @@ pub fn mouse_up(button: MouseButton) -> Result<(), String> {
     send_mouse_input(absolute_button_flags(button, false), nx, ny, 0)
 }
 
+/// Whether Windows sends the wheel to the window under the pointer rather
+/// than to the one with the keyboard focus, which is a user's setting.
+pub fn wheel_goes_to_the_pointer() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETMOUSEWHEELROUTING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    /// `MOUSEWHEEL_ROUTING_MOUSE_POS`, the default.
+    const TO_POINTER: u32 = 2;
+    let mut routing = TO_POINTER;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEWHEELROUTING,
+            0,
+            Some((&raw mut routing).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || routing == TO_POINTER
+}
+
+/// Where and when the last click of the mouse was sent.
+static LAST_CLICK: std::sync::Mutex<Option<(std::time::Instant, i32, i32)>> =
+    std::sync::Mutex::new(None);
+
+/// How long a click at `(x, y)` has to wait so that Windows does not count it
+/// as the second half of a double-click with the `last` one.
+fn wait_to_stay_apart(
+    last: Option<(Duration, i32, i32)>,
+    (x, y): (i32, i32),
+    time: Duration,
+    (width, height): (i32, i32),
+) -> Duration {
+    match last {
+        Some((ago, last_x, last_y))
+            if (x - last_x).abs() <= width && (y - last_y).abs() <= height =>
+        {
+            time.saturating_sub(ago)
+        }
+        _ => Duration::ZERO,
+    }
+}
+
+/// Waits until a click at `(x, y)` is one of its own. Steps of one batch
+/// follow each other fast enough that a click on a row and the double-click
+/// on it after that would arrive as more clicks than were asked for.
+pub fn separate_from_last_click(x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK};
+    let last = *LAST_CLICK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (time, size) = unsafe {
+        (
+            Duration::from_millis(u64::from(GetDoubleClickTime()) + 20),
+            (
+                GetSystemMetrics(SM_CXDOUBLECLK),
+                GetSystemMetrics(SM_CYDOUBLECLK),
+            ),
+        )
+    };
+    let wait = wait_to_stay_apart(
+        last.map(|(at, x, y)| (at.elapsed(), x, y)),
+        (x, y),
+        time,
+        size,
+    );
+    if !wait.is_zero() {
+        sleep(wait);
+    }
+}
+
 /// A single click cycle at `(x, y)`: move, button down, a short gap, button
 /// up, then `wait_after`.
 pub fn click_once(x: i32, y: i32, button: MouseButton, wait_after: Duration) -> Result<(), String> {
@@ -362,6 +432,10 @@ pub fn click_once(x: i32, y: i32, button: MouseButton, wait_after: Duration) -> 
     // precision, another process moving the cursor), which used to send the
     // button event wherever the cursor had drifted to.
     send_mouse_input(absolute_button_flags(button, true), nx, ny, 0)?;
+    *LAST_CLICK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((std::time::Instant::now(), x, y));
     sleep(click_hold_delay());
     send_mouse_input(absolute_button_flags(button, false), nx, ny, 0)?;
     sleep(wait_after);
@@ -790,6 +864,16 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn only_a_click_at_the_same_place_soon_after_waits() {
+        let ms = Duration::from_millis;
+        let wait = |last| wait_to_stay_apart(last, (100, 100), ms(500), (4, 4));
+        assert_eq!(wait(None), Duration::ZERO);
+        assert_eq!(wait(Some((ms(300), 102, 99))), ms(200));
+        assert_eq!(wait(Some((ms(600), 100, 100))), Duration::ZERO);
+        assert_eq!(wait(Some((ms(10), 100, 120))), Duration::ZERO);
+    }
 
     #[test]
     fn paste_does_not_discard_non_text_clipboard_formats() {

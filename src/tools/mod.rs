@@ -25,6 +25,7 @@ pub mod scrape;
 pub mod screenshot;
 pub mod scroll;
 pub mod sequence;
+pub(crate) mod settle;
 pub mod shell;
 pub mod shortcut;
 pub mod snapshot;

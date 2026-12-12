@@ -28,6 +28,40 @@ pub struct Call {
     headed: AtomicBool,
     /// What a call that reports its actions ([`track_sending`]) has sent.
     progress: Mutex<Option<Progress>>,
+    /// What a call of several steps has finished so far.
+    steps: Mutex<Steps>,
+    /// Whether a later step of the call waits out work the application shows
+    /// progress of.
+    waits_out_progress: AtomicBool,
+}
+
+/// The finished steps of a batch, for the answer to a call abandoned in the
+/// middle of one: without them the caller would not know how far it got.
+#[derive(Debug, Default, Clone)]
+pub struct Steps {
+    /// One report per finished step.
+    pub reports: Vec<String>,
+    /// The step under way.
+    pub running: Option<String>,
+    /// Pictures the finished steps took.
+    pub pictures: Vec<(Vec<u8>, &'static str)>,
+}
+
+impl Steps {
+    /// What to add to the answer, empty when the call has no steps.
+    pub fn text(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.reports.is_empty() {
+            lines.push("Steps finished before that:".to_string());
+            lines.extend(self.reports.iter().cloned());
+        }
+        if let Some(running) = &self.running {
+            lines.push(format!(
+                "{running} was under way. The steps after it were not run and will not be."
+            ));
+        }
+        lines.join("\n")
+    }
 }
 
 /// What a call that sends its actions one at a time has sent so far.
@@ -135,6 +169,32 @@ pub fn sent(delivered: Option<bool>) {
     }
 }
 
+/// Notes the step the call this thread runs is about to begin, and whether
+/// that or a later one waits out work the application shows progress of, so
+/// that a progress dialog does not end the call.
+pub fn step_begins(step: String, waits_out_progress: bool) {
+    if let Some(call) = current() {
+        call.waits_out_progress
+            .store(waits_out_progress, Ordering::Relaxed);
+        call.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .running = Some(step);
+    }
+}
+
+/// Notes that the step under way finished with `report`, and the pictures
+/// taken up to now.
+pub fn step_ends(report: &str, pictures: &[(Vec<u8>, &'static str)]) {
+    if let Some(call) = current() {
+        let mut steps = call.steps.lock().unwrap_or_else(PoisonError::into_inner);
+        steps.running = None;
+        steps.reports.push(report.to_string());
+        let have = steps.pictures.len();
+        steps.pictures.extend(pictures.iter().skip(have).cloned());
+    }
+}
+
 /// Notes that the call this thread runs reads or acts on process `pid`, so
 /// that a dialog of that process ends the wait for it early.
 pub fn involve(pid: u32) {
@@ -239,6 +299,8 @@ pub async fn run_watched<R: Send + 'static>(
         involved: Mutex::new(Vec::new()),
         headed: AtomicBool::new(false),
         progress: Mutex::new(None),
+        steps: Mutex::default(),
+        waits_out_progress: AtomicBool::new(false),
     });
     // A dialog already open is not one this call brought up: the call may be
     // there to answer it, and reading its owner windows can take a while.
@@ -283,9 +345,10 @@ pub async fn run_watched<R: Send + 'static>(
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 let open_before = open_before.clone();
+                let progress_is_fine = call.waits_out_progress.load(Ordering::Relaxed);
                 let blocked = !involved.is_empty()
                     && tokio::task::spawn_blocking(move || {
-                        crate::win32_tree::has_dialog(&involved, &open_before)
+                        crate::win32_tree::has_dialog(&involved, &open_before, progress_is_fine)
                     })
                     .await
                     .unwrap_or(false);
@@ -320,10 +383,16 @@ pub async fn run_watched<R: Send + 'static>(
     let read = tokio::task::spawn_blocking(move || {
         Stall::read(waited, sent, id, &involved, headed, &open_before)
     });
-    let stall = match tokio::time::timeout(READ_LIMIT, read).await {
+    let mut stall = match tokio::time::timeout(READ_LIMIT, read).await {
         Ok(Ok(stall)) => stall,
         _ => Stall::without_dialogs(waited, sent),
     };
+    let steps = std::mem::take(&mut *call.steps.lock().unwrap_or_else(PoisonError::into_inner));
+    let finished = steps.text();
+    if !finished.is_empty() {
+        stall.text = format!("{}\n{finished}", stall.text.trim_end());
+    }
+    stall.pictures = steps.pictures;
     Outcome::TimedOut(stall)
 }
 
@@ -345,6 +414,8 @@ pub struct Stall {
     pub png: Option<Vec<u8>>,
     /// What the call had sent, when it reports that.
     pub sent: Option<Sent>,
+    /// Pictures that steps of the call took before it was abandoned.
+    pub pictures: Vec<(Vec<u8>, &'static str)>,
 }
 
 fn processing_title<'a>(
@@ -365,32 +436,14 @@ fn processing_title<'a>(
     }
     // A buttonless window alone could also be a custom prompt.
     let title = dialog.title.trim();
-    let lower = title.to_lowercase();
-    [
-        "処理中",
-        "適用中",
-        "保存中",
-        "読み込み中",
-        "書き込み中",
-        "processing",
-        "applying changes",
-        "saving",
-        "loading",
-    ]
-    .iter()
-    .any(|suffix| {
-        lower
-            .trim_end_matches(['.', '…'])
-            .trim_end()
-            .ends_with(suffix)
-    })
-    .then_some(title)
+    crate::win32_tree::is_progress_title(title).then_some(title)
 }
 
 impl Stall {
     fn without_dialogs(waited: Waited, sent: Option<Sent>) -> Self {
         Self {
             processing: false,
+            pictures: Vec::new(),
             text: format!(
                 "{} No dialog was found; Screenshot shows what the application is doing.",
                 lead(waited, sent)
@@ -423,6 +476,7 @@ impl Stall {
             let (look, png) = picture(window.handle, &window.title, headed);
             return Self {
                 processing: false,
+                pictures: Vec::new(),
                 text: format!("{} No dialog was found. {look}", lead(waited, sent)),
                 png,
                 sent,
@@ -431,6 +485,7 @@ impl Stall {
         if let Some(title) = processing_title(sent, &dialogs, involved, open_before) {
             return Self {
                 processing: true,
+                pictures: Vec::new(),
                 sent,
                 png: None,
                 text: format!(
@@ -482,6 +537,7 @@ impl Stall {
             png,
             sent,
             processing: false,
+            pictures: Vec::new(),
         }
     }
 }
@@ -758,6 +814,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_batch_is_answered_with_the_steps_it_finished() {
+        let outcome = run(Duration::from_millis(200), || {
+            step_begins("1. Screenshot".into(), false);
+            step_ends("1. Screenshot (9 ms): taken", &[(vec![7], "image/png")]);
+            step_begins("2. InvokeElement".into(), false);
+            std::thread::sleep(Duration::from_millis(400));
+        })
+        .await;
+        let Outcome::TimedOut(stall) = outcome else {
+            panic!("the call should have been answered without its result");
+        };
+        assert!(
+            stall.text.contains("1. Screenshot (9 ms): taken")
+                && stall.text.contains("2. InvokeElement was under way"),
+            "{}",
+            stall.text
+        );
+        assert_eq!(stall.pictures, [(vec![7], "image/png")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_call_abandoned_mid_action_may_have_sent_it() {
         let outcome = run(Duration::from_millis(200), || {
             track_sending();
@@ -779,6 +856,8 @@ mod tests {
             involved: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
             progress: Mutex::new(None),
+            steps: Mutex::default(),
+            waits_out_progress: AtomicBool::new(false),
         };
         end(&call);
         stall(call.id, [u32::MAX - 1]);
@@ -790,6 +869,8 @@ mod tests {
             involved: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
             progress: Mutex::new(None),
+            steps: Mutex::default(),
+            waits_out_progress: AtomicBool::new(false),
         };
         stall(call.id, [u32::MAX - 2]);
         assert!(is_stalled(u32::MAX - 2));

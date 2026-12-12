@@ -96,7 +96,7 @@ Prefer non-UI tools whenever they accomplish the goal: editing files via `FileSy
 | Run commands, scripts, or system queries | `PowerShell` |
 | Read, write, uniquely edit, list, or grep files | `FileSystem` (relative paths resolve from Desktop; sensitive files like `.env*` / keys are blocked by default) |
 | Wait for UI state | `WaitFor` (not `Wait`) |
-| Several inputs in a row without looking between them | `Sequence` (Click, Type, Keys, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot, Pause steps) |
+| Several inputs in a row without looking between them | `Sequence` (Click, Type, Keys, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot, Settle, Pause steps) |
 | Keyboard shortcut | Prefer menu item / button via `InvokeElement`; else `Shortcut` with `headed=true` (use `plus`/`minus` for `+`/`-` keys) |
 | Fetch a web page as Markdown | `Scrape` |
 | Registry / processes / clipboard / toast | `Registry` / `Process` / `Clipboard` / `Notification` |
@@ -125,7 +125,7 @@ InvokeElement(element_id=8589934609)
 ```
 
 - **Batching & post-action observation**: Put a run of inputs whose result you can predict in one `Sequence` and look once at the end, with a final `Screenshot` or `Snapshot` step so the result comes in the same answer. Type into boxes the way a person does: `{"tool": "Keys", "text": "value
-", "opens_window": true}` types into whatever has focus and waits for the box or dialog it opens, so the next `Keys` lands in it without coordinates. When a step opens a window (`"opens_window": true`), later steps act on it with `"window": "@opened"` plus `find` / `role`, without knowing its title. The batch stops by itself at an unexpected dialog. Batch sequential presses in `InvokeElement(element_ids=[...])`, multi-field forms in `MultiEdit(labels=[[id, text], ...])`, multi-item selection in `MultiSelect`, and launch+scan in `App(..., snapshot=true)`. On `InvokeElement`, `report_text` checks briefly by default (`null`), polls up to 400 ms when `true`, and skips both text diff and `new_elements` when `false`.
+", "opens_window": true}` types into whatever has focus and waits for the box or dialog it opens, so the next `Keys` lands in it without coordinates. When a step opens a window (`"opens_window": true`), later steps act on it with `"window": "@opened"` plus `find` / `role`, without knowing its title. The batch stops by itself at an unexpected dialog. Where a step needs time before the next one or before the final `Screenshot`, put `{"tool": "Settle"}` between them instead of guessing a `Pause`: it goes on as soon as the window has stopped changing. Batch sequential presses in `InvokeElement(element_ids=[...])`, multi-field forms in `MultiEdit(labels=[[id, text], ...])`, multi-item selection in `MultiSelect`, and launch+scan in `App(..., snapshot=true)`. On `InvokeElement`, `report_text` checks briefly by default (`null`), polls up to 400 ms when `true`, and skips both text diff and `new_elements` when `false`.
 - **Cross-app concurrency**: Waiting on one application does not block calls to other applications; calls targeting the same application serialize in order.
 - **`Type` behavior by control kind**:
   - **Text fields**: `clear=true` replaces content; `clear=false` (default) appends, or prepends with `caret_position="start"`. Background `Type` reads the value back (`Input warning` if it differs).

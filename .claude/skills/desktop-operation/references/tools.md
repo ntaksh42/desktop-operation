@@ -242,11 +242,12 @@ Use a Menu step to follow 2–10 exact menu item names in one call, e.g. `{"tool
 | pause_ms | int? | 0 | wait after each step but the last, at most 10000; prefer `opens_window` / `until` |
 
 Each step names a tool in `tool` and puts that tool's parameters beside it: `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `InvokeElement`, `Menu`, `WaitFor`, `Snapshot`, `Screenshot`, `Keys` (`{"tool": "Keys", "text": "abc
-"}`: types into whatever has the keyboard focus; needs `headed`; a line break is Enter, a tab is Tab), or `Pause` (`{"tool": "Pause", "ms": 200}`). `headed` is given once for the whole call. Steps run under one input lock, so no other call's input lands between them.
+"}`: types into whatever has the keyboard focus; needs `headed`; a line break is Enter, a tab is Tab), `Settle` (`{"tool": "Settle"}`: waits until the window in front, or `window`, takes input and has not changed for 300 ms, and goes on after `ms` in any case, default 3000, at most 60000; it waits out a dialog that only shows progress, so give a larger `ms` after a button that starts long work, and it says which of the two happened), or `Pause` (`{"tool": "Pause", "ms": 200}`). Prefer `Settle` to a guessed `Pause`. `headed` is given once for the whole call. Steps run under one input lock, so no other call's input lands between them.
 
 What a step can wait for before the next one runs:
 
 - `opens_window: true` waits up to 3 s for a window that was not shown before the step, titled or not (an input box, drop-down or dialog it opens), visible for 120 ms in the target process. To match by title instead (including another process), supply an `until` window_open or active_window condition.
+- `wait_for_cell: true` on a headed Type step with loc and press_enter waits up to 4 s for a temporary child editor, checks standard Edit text, then sends Enter once and waits up to 4 s for focus to return to the grid. Use only for grids where a click selects a cell and typing opens an editor. End each row with Screenshot and compare the rendered values before continuing. A custom editor may expose no text. On timeout inspect the row before retrying.
 - `until: {...WaitFor parameters}` waits for a window or text, as WaitFor does.
 
 After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (also in Menu and `verify`, and as `window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
@@ -280,6 +281,8 @@ Needs `headed`. `shortcut: string` — keys joined by `+`, e.g. `"ctrl+c"`, `"al
 `duration: int` seconds, 1-60. Always sleeps the full duration — prefer WaitFor.
 
 ### WaitFor
+
+Control names match Snapshot whitespace. Field values and window titles keep their original spacing.
 
 | param | type | default | notes |
 |---|---|---|---|

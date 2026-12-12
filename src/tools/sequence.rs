@@ -23,6 +23,7 @@ use crate::tools::move_mouse::{self, MoveParams};
 use crate::tools::opened;
 use crate::tools::screenshot::{self, ScreenshotParams};
 use crate::tools::scroll::{self, ScrollParams};
+use crate::tools::settle;
 use crate::tools::shortcut::{self, ShortcutParams};
 use crate::tools::snapshot::{self, SnapshotParams};
 use crate::tools::typing::{self, TypeParams};
@@ -41,6 +42,10 @@ const KEYS_INTERVAL: Duration = Duration::from_millis(5);
 pub const MAX_STEPS: usize = 100;
 /// Longest pause, in milliseconds, that a step or `pause_ms` may ask for.
 pub const MAX_PAUSE_MS: u64 = 10_000;
+/// How long a Settle step waits at most when it does not say.
+const SETTLE_MS: u64 = 3000;
+/// The longest it may be asked to wait, for work that shows its progress.
+const MAX_SETTLE_MS: u64 = 60_000;
 
 /// One step: the name of a tool in `tool`, and that tool's parameters beside
 /// it (without `headed`, which the whole sequence shares).
@@ -71,6 +76,15 @@ pub enum Step {
     /// `text` presses Enter and a tab presses Tab.
     Keys {
         text: String,
+    },
+    /// Waits until a window has stopped changing on screen and takes input:
+    /// the one named by `window`, or whichever is in front (the one last read
+    /// when not headed). Goes on as soon as
+    /// that holds, and after `ms` milliseconds (default 3000, at most 60000)
+    /// in any case. A dialog that only shows progress is waited out. Use it where the length of a Pause would be a guess.
+    Settle {
+        window: Option<String>,
+        ms: Option<u64>,
     },
     /// Waits `ms` milliseconds (at most 10000).
     Pause {
@@ -159,6 +173,7 @@ impl Step {
             Self::Snapshot(_) => "Snapshot",
             Self::Screenshot(_) => "Screenshot",
             Self::Keys { .. } => "Keys",
+            Self::Settle { .. } => "Settle",
             Self::Pause { .. } => "Pause",
         }
     }
@@ -170,6 +185,7 @@ impl Step {
             Self::Scroll(params) => params.named_target.window.as_deref(),
             Self::InvokeElement(params) => params.window.as_deref(),
             Self::Menu { window, .. } => Some(window),
+            Self::Settle { window, .. } => window.as_deref(),
             Self::WaitFor(params) => params.window_name.as_deref(),
             Self::Snapshot(params) => params.window.as_deref(),
             Self::Screenshot(params) => params.window.as_deref(),
@@ -184,6 +200,7 @@ impl Step {
             Self::Type(params) => params.text.chars().count() as f64 * 0.1,
             Self::Keys { text } => text.chars().count() as f64 * 0.1,
             Self::Pause { ms } => (*ms).min(MAX_PAUSE_MS) as f64 / 1000.0,
+            Self::Settle { ms, .. } => ms.unwrap_or(SETTLE_MS).min(MAX_SETTLE_MS) as f64 / 1000.0,
             Self::Menu { path, .. } => path.len().min(10).saturating_sub(1) as f64 * 2.0,
             Self::WaitFor(params) => params.timeout.unwrap_or(10.0),
             Self::Snapshot(params) => snapshot::scan_budget_ms(params) as f64 / 1000.0,
@@ -199,9 +216,14 @@ impl Step {
     }
 
     /// Runs the step. A picture it takes goes to `pictures`.
-    fn run(self, pictures: &mut Vec<(Vec<u8>, &'static str)>) -> Result<String, String> {
+    fn run(
+        self,
+        pictures: &mut Vec<(Vec<u8>, &'static str)>,
+        wait_for_cell: bool,
+    ) -> Result<String, String> {
         match self {
             Self::Click(params) => click::click(params),
+            Self::Type(params) if wait_for_cell => typing::type_cell(params),
             Self::Type(params) => typing::type_text(params),
             Self::Scroll(params) => scroll::scroll(params),
             Self::Move(params) => move_mouse::move_mouse(params),
@@ -246,6 +268,15 @@ impl Step {
                     "Typed {} characters into the focused window.",
                     text.chars().count()
                 ))
+            }
+            Self::Settle { window, ms } => {
+                let ms = ms.unwrap_or(SETTLE_MS);
+                if ms > MAX_SETTLE_MS {
+                    return Err(format!(
+                        "Settle ms must be at most {MAX_SETTLE_MS}, got {ms}."
+                    ));
+                }
+                settle::settle(window.as_deref(), Duration::from_millis(ms))
             }
             Self::Pause { ms } => {
                 if ms > MAX_PAUSE_MS {
@@ -371,6 +402,9 @@ pub struct StepSpec {
     pub until: Option<WaitForParams>,
     /// Check an exact element count and/or the absence of a title marker after until.
     pub verify: Option<Verify>,
+    /// Headed Type with loc and press_enter: wait for the cell editor
+    /// and for focus to return to the grid. Follow the row with Screenshot.
+    pub wait_for_cell: Option<bool>,
     /// Waits after the step until a window that was not there before it is
     /// shown, titled or not: the input box, drop-down or dialog the step
     /// opens, so the next step does not type before it is there. Defaults to
@@ -394,7 +428,13 @@ impl StepSpec {
         } else {
             0.0
         };
+        let cell = if self.wait_for_cell == Some(true) {
+            typing::CELL_TIMEOUT.as_secs_f64() * 2.0
+        } else {
+            0.0
+        };
         opens
+            + cell
             + control
             + self
                 .verify
@@ -480,8 +520,8 @@ fn awaited_window(until: Option<&WaitForParams>) -> Option<String> {
 pub struct SequenceParams {
     /// Steps run in order, each `{"tool": "<name>", ...that tool's parameters,
     /// "until": {...}?}`. Tools: Click, Type, Scroll, Move, Shortcut,
-    /// InvokeElement, WaitFor, Snapshot, Screenshot, Keys and Pause (`{"tool": "Pause", "ms":
-    /// 200}`). At most 100 steps.
+    /// InvokeElement, WaitFor, Snapshot, Screenshot, Keys, Settle (`{"tool":
+    /// "Settle"}`) and Pause (`{"tool": "Pause", "ms": 200}`). At most 100 steps.
     pub steps: Vec<StepSpec>,
     /// Milliseconds to wait after each step but the last, for applications
     /// that need a moment between inputs. Defaults to 0, at most 10000.
@@ -495,6 +535,7 @@ impl SequenceParams {
     pub(crate) fn waits_for_ui(&self) -> bool {
         self.steps.iter().any(|spec| {
             spec.verify.is_some()
+                || spec.wait_for_cell == Some(true)
                 || spec.until.is_some()
                 || spec.opens_window == Some(true)
                 || matches!(spec.step, Step::WaitFor(_))
@@ -512,6 +553,10 @@ impl SequenceParams {
         let actions = self.steps.len().saturating_sub(1) as f64 * 2.0;
         pauses + actions + self.steps.iter().map(StepSpec::extra_seconds).sum::<f64>()
     }
+}
+
+fn visible_before_step(windows: Vec<window::WindowInfo>) -> HashSet<(u32, isize)> {
+    windows.into_iter().map(|w| (w.pid, w.handle)).collect()
 }
 
 /// Windows that hold their owner until answered: titled windows whose owner
@@ -656,6 +701,19 @@ pub(crate) fn run_steps(
         ));
     }
     for spec in &params.steps {
+        if spec.wait_for_cell == Some(true) {
+            let Step::Type(p) = &spec.step else {
+                return Err("wait_for_cell requires a Type step".into());
+            };
+            if p.loc.is_none()
+                || !crate::params::opt_bool(&p.press_enter, false)?
+                || p.text.contains(['\r', '\n', '\t'])
+                || p.text.is_empty()
+                || crate::background::reason().is_some()
+            {
+                return Err("wait_for_cell requires headed Type with loc, single-line text and press_enter=true".into());
+            }
+        }
         if let Some(check) = &spec.verify {
             check.validate()?;
         }
@@ -680,6 +738,10 @@ pub(crate) fn run_steps(
         lines.push(last);
         Err(lines.join("\n"))
     };
+    let last_settle = params
+        .steps
+        .iter()
+        .rposition(|spec| matches!(spec.step, Step::Settle { .. }));
     for (index, spec) in params.steps.into_iter().enumerate() {
         let number = index + 1;
         let name = spec.step.name();
@@ -693,22 +755,28 @@ pub(crate) fn run_steps(
                 ),
             );
         }
-        let before: HashSet<isize> = dialogs().into_iter().map(|shown| shown.handle).collect();
+        let waits_out_progress = last_settle.is_some_and(|last| index <= last);
+        crate::deadline::step_begins(format!("{number}. {name}"), waits_out_progress);
+        // Applying a change can disable an existing editor's owner. That
+        // reclassifies the editor as modal without opening a new dialog.
+        let before = visible_before_step(window::list_windows());
         let started = Instant::now();
         let StepSpec {
             step,
             until,
             verify,
             opens_window,
+            wait_for_cell,
         } = spec;
         let awaited = awaited_window(until.as_ref());
         // Input to a window that waits on a dialog is dropped, and the steps
         // after it would act on a screen the caller did not foresee.
         let input = step.input_target();
         if let Some(target) = input.filter(|&target| target != 0 && !window::is_enabled(target)) {
-            let waits_on = window::owned_dialog_of(target)
-                .map(|dialog| format!(" on dialog \"{}\"", dialog.title))
-                .unwrap_or_default();
+            let (waits_on, others) = match window::owned_dialog_of(target) {
+                Some(dialog) => (format!(" on dialog \"{}\"", dialog.title), String::new()),
+                None => (String::new(), window::other_windows_taking_input(target)),
+            };
             if crate::delivery::attempts() > 0 {
                 crate::delivery::attempt();
             }
@@ -716,7 +784,7 @@ pub(crate) fn run_steps(
                 &mut lines,
                 number,
                 format!(
-                    "{number}. {name} not run: its window waits{waits_on} and takes no input. Answer or close it first. {}",
+                    "{number}. {name} not run: its window waits{waits_on} and takes no input. Answer or close it first.{others} {}",
                     crate::semantic::NOT_SENT
                 ),
             );
@@ -730,7 +798,7 @@ pub(crate) fn run_steps(
         });
         let sent_before = crate::delivery::attempts();
         let mut acted_ms = None;
-        let mut report = match step.run(pictures) {
+        let mut report = match step.run(pictures, wait_for_cell == Some(true)) {
             Ok(report) => report,
             Err(error) => {
                 // The disposition reads an error as about the last action
@@ -849,7 +917,10 @@ opened window {}.",
         let line = format!("{number}. {name} ({timing}): {}", indent(&report));
         let mut opened = Vec::new();
         for shown in dialogs() {
-            if before.contains(&shown.handle)
+            if waits_out_progress && crate::win32_tree::is_progress_title(&shown.title) {
+                continue;
+            }
+            if before.contains(&(shown.pid, shown.handle))
                 || known.contains(&shown.handle)
                 || dialog_key(shown.pid, window::owner_of(shown.handle), &shown.title)
                     .is_some_and(|key| known_titles.contains(&key))
@@ -876,6 +947,7 @@ opened window {}.",
             lines.push(note);
             break;
         }
+        crate::deadline::step_ends(&line, pictures);
         lines.push(line);
         if pause > 0 && number < total {
             std::thread::sleep(Duration::from_millis(pause));
@@ -895,6 +967,25 @@ mod tests {
 
     fn parse(value: serde_json::Value) -> SequenceParams {
         serde_json::from_value(value).expect("parameters parse")
+    }
+
+    #[test]
+    fn existing_editor_that_becomes_modal_is_not_new() {
+        let before = visible_before_step(vec![window::WindowInfo {
+            handle: 11,
+            pid: 3,
+            title: "Editor".into(),
+        }]);
+        assert!(before.contains(&(3, 11)));
+        assert!(!before.contains(&(3, 12)));
+        assert!(!before.contains(&(4, 11)));
+    }
+
+    #[test]
+    fn cell_wait_requires_a_type_step_before_any_input() {
+        let params =
+            parse(serde_json::json!({"steps":[{"tool":"Pause","ms":0,"wait_for_cell":true}]}));
+        assert!(sequence(params).unwrap_err().contains("wait_for_cell"));
     }
 
     #[test]

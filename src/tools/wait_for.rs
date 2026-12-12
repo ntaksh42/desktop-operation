@@ -85,6 +85,12 @@ fn normalize_condition(raw: &str) -> Result<Condition, String> {
     }
 }
 
+// Match names as Snapshot prints them. Keep field values and titles literal.
+fn name_contains(name: &str, query: &str) -> bool {
+    let query = snapshot::display_name(query);
+    !query.is_empty() && casefold_contains(&snapshot::display_name(name), &query)
+}
+
 fn casefold_contains(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
@@ -97,7 +103,7 @@ fn shown_text(result: &snapshot::SnapshotResult, needle: &str) -> Option<String>
         .iter()
         .chain(&result.scrollable_nodes)
         .chain(&result.informative_nodes)
-        .find(|node| casefold_contains(&node.name, needle))
+        .find(|node| name_contains(&node.name, needle))
         .map(|node| format!("text '{needle}' found in element '{}'", node.name));
     name.or_else(|| {
         result
@@ -180,7 +186,7 @@ fn visible_label(owner: isize, text: &str, budget: Duration) -> windows::core::R
             matched |= !element.CachedIsOffscreen()?.as_bool()
                 && bounds.right.min(x + width) > bounds.left.max(x)
                 && bounds.bottom.min(y + height) > bounds.top.max(y)
-                && casefold_contains(&element.CachedName()?.to_string(), text);
+                && name_contains(&element.CachedName()?.to_string(), text);
         }
         Ok(matched && window::is_enabled(owner))
     }
@@ -385,7 +391,7 @@ fn evaluate_condition(
                 .interactive_nodes
                 .iter()
                 .chain(result.scrollable_nodes.iter())
-                .find(|n| casefold_contains(&n.name, needle))
+                .find(|n| name_contains(&n.name, needle))
                 .map(|n| format!("element '{}' found", n.name))
         }
         Condition::ElementEnabled => {
@@ -395,7 +401,7 @@ fn evaluate_condition(
             result
                 .interactive_nodes
                 .iter()
-                .find(|n| casefold_contains(&n.name, needle))
+                .find(|n| name_contains(&n.name, needle))
                 .map(|n| format!("enabled element '{}' found", n.name))
         }
         Condition::FocusedElement => {
@@ -404,7 +410,7 @@ fn evaluate_condition(
                 .interactive_nodes
                 .iter()
                 .chain(result.scrollable_nodes.iter())
-                .find(|n| n.has_focus && needle.is_none_or(|t| casefold_contains(&n.name, t)))
+                .find(|n| n.has_focus && needle.is_none_or(|t| name_contains(&n.name, t)))
                 .map(|n| format!("focused element '{}' found", n.name))
         }
     }
@@ -730,6 +736,14 @@ fn fallback_wait(delay: Duration, remaining: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_names_match_with_collapsed_spaces_but_values_stay_literal() {
+        assert!(name_contains("[3]  KV-XD02", "[3] kv-xd02"));
+        assert!(name_contains("[3] KV-XD02", "[3]\n  KV-XD02"));
+        assert!(!name_contains("anything", "   "));
+        assert!(!casefold_contains("a  b", "a b"));
+    }
 
     #[test]
     fn capture_summary_distinguishes_unreadable_from_unmet() {

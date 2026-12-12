@@ -280,10 +280,16 @@ pub(crate) fn matching_row(roots: &[isize], needle: &str) -> Option<String> {
             }
         }
     }
-    let needle = needle.to_lowercase();
+    let needle = crate::tools::snapshot::display_name(needle).to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
     let mut found = None;
     visit_names(&lists, |_, _, text, _| {
-        if text.to_lowercase().contains(&needle) {
+        if crate::tools::snapshot::display_name(text)
+            .to_lowercase()
+            .contains(&needle)
+        {
             found = Some(text.to_string());
             return false;
         }
@@ -738,6 +744,48 @@ mod tests {
         assert_eq!(reveal_named_row(&[handle], "model-x"), Some((handle, 55)));
         assert!(shown_rows(list, 60).iter().any(|(r, _, _)| *r == 55));
         assert_eq!(is_row_selected(list, 55), Some(false));
+        close(top);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    fn an_editor_left_over_a_row_does_not_get_its_double_click() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_CHILD, WS_VISIBLE,
+        };
+        use windows::core::w;
+        static ROWS: [[&str; 2]; 2] = [["Alpha", "1"], ["Beta", "2"]];
+        let (handle, top) = show_list(&ROWS);
+        let list = HWND(handle as *mut _);
+        let place = row_rect(list, 1).unwrap();
+        let shown = rect_of(list);
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Edit"),
+                w!("Alpha"),
+                WS_CHILD | WS_VISIBLE,
+                place.left - shown.left,
+                place.top - shown.top,
+                place.right - place.left,
+                place.bottom - place.top,
+                Some(list),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let (x, y) = (
+            (place.left + place.right) / 2,
+            (place.top + place.bottom) / 2,
+        );
+        assert_ne!(
+            crate::native::window_at(top, x, y).unwrap(),
+            list,
+            "the editor covers the row"
+        );
+        assert_eq!(crate::native::double_click_target(list, x, y), list);
         close(top);
     }
 

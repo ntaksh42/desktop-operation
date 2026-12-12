@@ -382,7 +382,7 @@ pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), Strin
     if !unsafe { IsWindow(Some(host)).as_bool() } {
         return Err(format!("The window is gone. {NOT_SENT}"));
     }
-    let target = deepest_window_at(host, x, y);
+    let target = double_click_target(host, x, y);
     // Without this class style the window never gets a double-click message
     // and tells two presses apart itself, which posted ones cannot imitate.
     if unsafe { GetClassLongPtrW(target, GCL_STYLE) } as u32 & CS_DBLCLKS.0 == 0 {
@@ -423,6 +423,19 @@ pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// The window in `host` that gets a double-click at `(x, y)`.
+///
+/// A list or a tree draws its rows itself. A child window over a row is an
+/// editor left where another row was before the list scrolled, and would act
+/// on that one.
+pub(crate) fn double_click_target(host: HWND, x: i32, y: i32) -> HWND {
+    if crate::list_view::is_list_view(host) || crate::tree_view::is_tree_view(host) {
+        host
+    } else {
+        deepest_window_at(host, x, y)
+    }
 }
 
 /// Which mouse button a posted click uses.

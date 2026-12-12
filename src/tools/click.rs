@@ -110,6 +110,9 @@ pub fn click(params: ClickParams) -> Result<String, String> {
     // Tell the human the desktop is being driven; concurrent manual input
     // steals focus and breaks the capture path.
     let _overlay = crate::overlay::InputOverlay::show();
+    if clicks > 0 {
+        input_sim::separate_from_last_click(x, y);
+    }
     let _modifier = input_sim::ModifierGuard::press(params.modifier.as_deref())?;
 
     if clicks == 0 {
