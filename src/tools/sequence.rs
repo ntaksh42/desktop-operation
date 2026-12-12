@@ -442,6 +442,7 @@ pub fn sequence_with_pictures(
             );
         }
         let sent_before = crate::delivery::attempts();
+        let mut acted_ms = None;
         let mut report = match step.run(pictures) {
             Ok(report) => report,
             Err(error) => {
@@ -489,6 +490,9 @@ opened window {}.",
             }
         }
         if let Some(until) = until {
+            // Said apart, so that a slow step shows whether the action or the
+            // wait after it took the time.
+            acted_ms = Some(started.elapsed().as_millis());
             match wait_for::wait_for(until) {
                 Ok(_) => report.push_str("\nuntil: held."),
                 Err(error) => {
@@ -505,7 +509,14 @@ opened window {}.",
             }
         }
         let elapsed = started.elapsed().as_millis();
-        let line = format!("{number}. {name} ({elapsed} ms): {}", indent(&report));
+        let timing = match acted_ms {
+            Some(acted) => format!(
+                "{elapsed} ms: acted in {acted} ms, then until waited {} ms",
+                elapsed.saturating_sub(acted)
+            ),
+            None => format!("{elapsed} ms"),
+        };
+        let line = format!("{number}. {name} ({timing}): {}", indent(&report));
         let mut opened = Vec::new();
         for shown in dialogs() {
             if before.contains(&shown.handle)

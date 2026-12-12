@@ -139,6 +139,8 @@ fn switch_brings_the_named_window_forward() {
         response.contains("UI Tree:") && response.contains(BUTTON_TEXT),
         "{response}"
     );
+    // The window acted on is named, so the desktop's other windows are left out.
+    assert!(!response.contains("Opened Windows:"), "{response}");
 
     assert!(
         first.wait_until(Duration::from_secs(5), || {
