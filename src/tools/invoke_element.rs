@@ -112,6 +112,7 @@ impl NamedTarget {
             self.find.as_deref(),
             self.role.as_deref(),
             "label",
+            false,
         )?;
         i64::try_from(id)
             .map(Some)
@@ -138,6 +139,14 @@ fn validate_named_window(window: Option<&str>, by_name: bool) -> Result<(), Stri
 /// Most candidates listed when find and role fit more than one control.
 const MAX_LISTED_CANDIDATES: usize = 10;
 
+fn row_needs_search(node: &ElementNode, find: Option<&str>) -> bool {
+    node.list_view.is_some()
+        && find.is_some_and(|name| {
+            let needle = snapshot::display_name(name).to_lowercase();
+            node.automation_id.to_lowercase() != needle
+        })
+}
+
 /// The id of the one control of `window` that `find` and `role` name, from a
 /// fresh capture kept as the window's Snapshot.
 /// The id of the one control of `window` that `find` and `role` name in its
@@ -156,7 +165,7 @@ fn find_in_recent_read(
     )
     .as_slice()
     {
-        [only] => Some(only.element_id),
+        [only] if !row_needs_search(only, find) => Some(only.element_id),
         _ => None,
     }
 }
@@ -166,6 +175,7 @@ fn find_by_name(
     find: Option<&str>,
     role: Option<&str>,
     id_parameter: &str,
+    reveal_list_row: bool,
 ) -> Result<u64, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let capture = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
@@ -205,6 +215,43 @@ fn find_by_name(
             find,
             role,
         );
+        if reveal_list_row
+            && capture.actionable_complete
+            && disabled.is_empty()
+            && blocked.is_empty()
+            && role.is_none_or(|r| r.eq_ignore_ascii_case("listitem"))
+            && let Some(name) = find.filter(|n| !n.trim().is_empty())
+        {
+            let mut lists = Vec::new();
+            for list in capture
+                .interactive_nodes
+                .iter()
+                .filter_map(|node| node.list_view)
+            {
+                if !lists.contains(&list) {
+                    lists.push(list);
+                }
+            }
+            if let Some((list, row)) = crate::list_view::reveal_named_row(&lists, name) {
+                // Only act on the exact row we found, through a fresh snapshot.
+                let fresh = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
+                let matches = fitting(fresh.interactive_nodes.iter(), find, Some("listitem"));
+                let result =
+                    choose(&matches, fresh.actionable_complete, id_parameter).and_then(|id| {
+                        let node = matches[0];
+                        if node.list_view == Some(list)
+                            && crate::list_view::row_of(&node.automation_id) == Some(row)
+                            && node.name.to_lowercase() == name.to_lowercase()
+                        {
+                            Ok(id)
+                        } else {
+                            Err(refuse("The list changed while revealing the row".into()))
+                        }
+                    });
+                snapshot::retain_observation(fresh);
+                return result;
+            }
+        }
         refuse_disabled(&disabled)
             .and_then(|()| choose(&fit, capture.actionable_complete, id_parameter))
             .map_err(|error| {
@@ -214,6 +261,34 @@ fn find_by_name(
                     error
                 }
             })
+    } else if let Some(needle) = find
+        && fit.iter().any(|node| row_needs_search(node, find))
+    {
+        let normalized = snapshot::display_name(needle).to_lowercase();
+        let exact = fit
+            .iter()
+            .any(|node| snapshot::display_name(&node.name).to_lowercase() == normalized);
+        let (hidden, complete) = snapshot::hidden_list_matches(&capture, needle, exact);
+        if !complete {
+            Err(refuse(
+                "List search incomplete; use a visible row id".into(),
+            ))
+        } else if hidden.is_empty() {
+            choose(&fit, capture.actionable_complete, id_parameter)
+        } else {
+            let mut message = format!(
+                "{} controls match including {} offscreen; use a visible row id.",
+                fit.len() + hidden.len(),
+                hidden.len()
+            );
+            for node in fit.iter().take(MAX_LISTED_CANDIDATES) {
+                message += &format!("\n  {}", candidate_line(node));
+            }
+            for name in hidden.iter().take(MAX_LISTED_CANDIDATES) {
+                message += &format!("\n  {name} [offscreen]");
+            }
+            Err(format!("{message}\n{NOT_SENT}"))
+        }
     } else {
         choose(&fit, capture.actionable_complete, id_parameter)
     };
@@ -430,6 +505,129 @@ pub fn invoke_element(params: InvokeElementParams) -> Result<String, String> {
     }
 }
 
+/// A popup may be a separate window (WinForms) or a subtree of the
+/// original menu. A sibling on the menu bar is never a submenu command.
+fn in_submenu(node: &ElementNode, parent: &ElementNode, nodes: &[ElementNode]) -> bool {
+    if node.owner_handle != parent.owner_handle {
+        return window::is_captionless_popup(node.owner_handle)
+            && crate::uia::window_root_name(node.owner_handle).is_some_and(|name| {
+                snapshot::display_name(&name).to_lowercase()
+                    == snapshot::display_name(&parent.name).to_lowercase()
+            });
+    }
+    // Use this capture's ids: the parent was opened in an older generation.
+    let mut ancestor = node.parent_id;
+    for _ in 0..nodes.len() {
+        let Some(item) = ancestor.and_then(|id| nodes.iter().find(|n| n.element_id == id)) else {
+            break;
+        };
+        if item.control_type == "menuitem" {
+            return item.owner_handle == parent.owner_handle
+                && item.name == parent.name
+                && (item.runtime_id == parent.runtime_id && !item.runtime_id.is_empty()
+                    || item.center == parent.center);
+        }
+        ancestor = item.parent_id;
+    }
+    false
+}
+
+/// Re-read after opening each parent. Only retry lookups, never an action.
+fn menu_item(
+    window: &str,
+    name: &str,
+    root: Option<(isize, u32)>,
+    parent: Option<&ElementNode>,
+) -> Result<ElementNode, String> {
+    let expected = snapshot::display_name(name).to_lowercase();
+    let deadline = Instant::now() + Duration::from_millis(650);
+    loop {
+        let capture = snapshot::capture_named_window_with_ids(Some(window))
+            .map_err(|e| format!("{e}. {NOT_SENT}"))?;
+        if let Some((handle, pid)) = root
+            && (!capture.scanned_windows.contains(&handle) || window::process_id(handle) != pid)
+        {
+            return Err(format!("The original menu window changed. {NOT_SENT}"));
+        }
+        let exact: Vec<_> = fitting(
+            capture.interactive_nodes.iter(),
+            Some(name),
+            Some("menuitem"),
+        )
+        .into_iter()
+        .filter(|node| {
+            snapshot::display_name(&node.name).to_lowercase() == expected
+                && root.is_none_or(|(_, pid)| window::process_id(node.owner_handle) == pid)
+                && parent.is_none_or(|parent| in_submenu(node, parent, &capture.interactive_nodes))
+        })
+        .collect();
+        if !exact.is_empty() || parent.is_none() || Instant::now() >= deadline {
+            let id = choose(&exact, capture.actionable_complete, "element_id");
+            snapshot::retain_observation(capture);
+            return state::resolve_element(id?).map_err(|e| format!("{e}. {NOT_SENT}"));
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+}
+
+pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
+    if window.trim().is_empty()
+        || !(2..=10).contains(&path.len())
+        || path.iter().any(|name| name.trim().is_empty())
+    {
+        return Err(format!(
+            "Menu requires a window and 2–10 non-empty item names. {NOT_SENT}"
+        ));
+    }
+    let mut report = Vec::new();
+    let mut root = None;
+    let mut parent = None;
+    let started = crate::delivery::attempts();
+    for (level, name) in path.iter().enumerate() {
+        let before = crate::delivery::attempts();
+        let result = menu_item(window, name, root, parent.as_ref()).and_then(|item| {
+            if root.is_none() {
+                root = Some((item.owner_handle, window::process_id(item.owner_handle)));
+            }
+            let action = if level + 1 < path.len() {
+                if !item
+                    .supported_actions
+                    .contains(&SupportedAction::ExpandCollapse)
+                {
+                    return Err(format!("The item is not an expandable menu. {NOT_SENT}"));
+                }
+                ElementAction::Expand
+            } else {
+                ElementAction::Auto
+            };
+            let message = invoke_element(InvokeElementParams {
+                element_id: Some(item.element_id),
+                action: Some(action),
+                report_text: Some(BoolOrString::Bool(false)),
+                ..Default::default()
+            })?;
+            parent = Some(item);
+            Ok(message)
+        });
+        match result {
+            Ok(message) => report.push(message),
+            Err(error) => {
+                if before > started
+                    && crate::delivery::attempts() == before
+                    && error.ends_with(NOT_SENT)
+                {
+                    // The prefix already opened. Count the refused command as
+                    // the last step so the batch cannot be marked retry-safe.
+                    crate::delivery::attempt();
+                }
+                report.push(format!("Menu item {name:?} (level {}): {error}", level + 1));
+                return Err(report.join("\n"));
+            }
+        }
+    }
+    Ok(report.join("\n"))
+}
+
 /// Actions that were carried out, and what is needed to see their effect.
 pub struct Acted {
     messages: Vec<String>,
@@ -551,6 +749,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             params.find.as_deref(),
             params.role.as_deref(),
             "element_id",
+            true,
         )
     };
     // Named from a read of a moment ago, the control can have gone since;
@@ -1708,6 +1907,7 @@ fn invoke_one(
     let has_action = SupportedAction::highest_priority(&element.supported_actions).is_some();
     if has_action || action != ElementAction::Auto || !fallback_to_click {
         let performed = semantic::perform_measured(element, action, before_post)?;
+        crate::delivery::performed(&performed);
         return Ok((
             format!(
                 "{} element {} ({:?}).{}",
@@ -1768,6 +1968,48 @@ mod tests {
             image::Rgba([value, value, value, 255])
         });
         Picture::from_image(&image)
+    }
+
+    #[test]
+    fn exact_and_partial_list_names_need_search_but_row_ids_do_not() {
+        let row = ElementNode {
+            name: "KV-XH16ML".into(),
+            automation_id: "ListViewItem-37".into(),
+            list_view: Some(1),
+            ..Default::default()
+        };
+        assert!(row_needs_search(&row, Some("KV-XH16")));
+        assert!(row_needs_search(&row, Some("kv-xh16ml")));
+        assert!(!row_needs_search(&row, Some("ListViewItem-37")));
+        assert!(!row_needs_search(&ElementNode::default(), Some("KV")));
+    }
+
+    #[test]
+    fn menu_path_rejects_siblings_and_uses_fresh_parent_ids() {
+        let parent = ElementNode {
+            element_id: 1,
+            name: "File".into(),
+            control_type: "menuitem".into(),
+            ..Default::default()
+        };
+        let fresh = ElementNode {
+            element_id: 11,
+            ..parent.clone()
+        };
+        let sibling = ElementNode {
+            element_id: 12,
+            name: "View".into(),
+            ..fresh.clone()
+        };
+        let child = ElementNode {
+            element_id: 13,
+            parent_id: Some(11),
+            name: "Open".into(),
+            ..fresh.clone()
+        };
+        let nodes = [fresh, sibling, child];
+        assert!(!in_submenu(&nodes[1], &parent, &nodes));
+        assert!(in_submenu(&nodes[2], &parent, &nodes));
     }
 
     #[test]

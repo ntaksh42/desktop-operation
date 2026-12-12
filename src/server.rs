@@ -229,7 +229,7 @@ pub struct DesktopOperationServer;
 impl DesktopOperationServer {
     #[tool(
         name = "InvokeElement",
-        description = "Acts on UI element ids from a retained Snapshot through UI Automation: no mouse, no keyboard, no focus, and it works on windows behind others or minimized. Prefer it over Click. action defaults to auto (press, select, toggle or expand, whichever the element offers); check, uncheck, expand and collapse do nothing when the element is already so; double_click selects a row and posts a double-click to the window under it, for lists and canvases that act only on one. Pass element_ids to act on several in order in one call (e.g. calculator buttons 8, multiply, 9, equals). Without a Snapshot, pass find (name or automation id) and/or role, with window, to act on the one control they name; when several fit, nothing is done and their ids are listed. The response gives the state read back, any window that opened, the text that appeared since the window was last captured, and the controls that appeared with their ids (new_elements), which can be acted on at once, so a follow-up Snapshot is rarely needed; set report_text=false to skip that read and the new_elements list. A window the action opened has its controls listed too, each with the window it belongs to. wait_for / wait_for_gone wait for a result in the same call. When it fails, elements[].sent (yes/no/unknown) says which actions reached the application: repeat only those with no. Other applications can be acted on while one call waits."
+        description = "Acts on UI element ids from a retained Snapshot through UI Automation: no mouse, no keyboard, no focus, and it works on windows behind others or minimized. Prefer it over Click. action defaults to auto (press, select, toggle or expand, whichever the element offers); check, uncheck, expand and collapse do nothing when the element is already so; double_click selects a row and posts a double-click to the window under it, for lists and canvases that act only on one. Pass element_ids to act on several in order in one call (e.g. calculator buttons 8, multiply, 9, equals). Without a Snapshot, pass find (name or automation id) and/or role, with window (pid:<id> plus optional title for process targeting), to act on the one control they name; when several fit, nothing is done and their ids are listed. On a miss, a unique exact name in a standard Windows list can be scrolled into view. A delivered action still showing progress may return status=processing; check its result before continuing. The response gives the state read back, any window that opened, the text that appeared since the window was last captured, and the controls that appeared with their ids (new_elements), which can be acted on at once, so a follow-up Snapshot is rarely needed; set report_text=false to skip that read and the new_elements list. A window the action opened has its controls listed too, each with the window it belongs to. wait_for / wait_for_gone wait for a result in the same call. When it fails, elements[].sent (yes/no/unknown) says which actions reached the application: repeat only those with no. Other applications can be acted on while one call waits."
     )]
     async fn invoke_element(
         &self,
@@ -243,6 +243,9 @@ impl DesktopOperationServer {
         } else {
             0.0
         });
+        // Only a single delivered action can be reported as pending:
+        // a batch may still have unsent steps, and explicit waits can fail.
+        let single = !waits && params.params.element_ids.is_none();
         // A wait the caller asked for can be for a dialog.
         let early = (!waits).then_some(DIALOG_GRACE);
         let outcome = match deadline::run_watched(limit, early, move || {
@@ -263,6 +266,15 @@ impl DesktopOperationServer {
                     Some(deadline::Sent::Delivered) => Disposition::DeliveredUnverified,
                     Some(deadline::Sent::Unknown) | None => Disposition::DeliveryUncertain,
                 };
+                if single && stall.processing {
+                    let message = with_disposition(stall.text, disposition);
+                    let mut data = disposition.data();
+                    data["status"] = serde_json::json!("processing");
+                    data["message"] = serde_json::json!(message);
+                    let mut result = as_call_result(Ok(message), audit)?;
+                    result.structured_content = Some(data);
+                    return Ok(result);
+                }
                 return timed_out(stall, Some(disposition), audit);
             }
         };
@@ -320,7 +332,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "WaitFor",
-        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/window_open/element_exists/element_enabled/focused_element (aliases: text/gone/window/open/element/enabled/focused). active_window waits for a window in front; window_open for one that is open, in front or not, such as a dialog opened behind the user's window. text is the target to match (casefold substring). window_name names the window to look in, which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
+        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/window_open/element_exists/element_enabled/focused_element (aliases: text/gone/window/open/element/enabled/focused). active_window waits for a window in front; window_open for one that is open, in front or not, such as a dialog opened behind the user's window. text is the target to match (casefold substring). window_name names the window to look in (pid:<id> plus optional title is supported), which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn wait_for_tool(
@@ -448,7 +460,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Sequence",
-        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens, titled or not; until={...WaitFor parameters} waits for a window or text. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
+        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, Menu, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens in the target process, titled or not (to match by title instead, including another process, use until with window_open or active_window); until={...WaitFor parameters} waits for a window or text. verify on a step checks window with find and count (optional role) and/or title_excludes, with timeout in seconds. Window selectors accept pid:<id> plus optional title. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
     )]
     async fn sequence(
         &self,
@@ -456,18 +468,16 @@ impl DesktopOperationServer {
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Sequence");
         let limit = limit_after(params.params.extra_seconds());
-        let pictures = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let taken = pictures.clone();
-        let (result, disposition) =
-            match deadline::run_watched(limit, Some(DIALOG_GRACE), move || {
-                act_tracked(params, |params| {
-                    let mut pictures = Vec::new();
-                    let result = sequence::sequence_with_pictures(params, &mut pictures);
-                    *taken
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = pictures;
-                    result
-                })
+        // A progress dialog may be part of the change the caller waits for.
+        let early = (!params.params.waits_for_ui()).then_some(DIALOG_GRACE);
+        let (result, disposition, pictures, checks) =
+            match deadline::run_watched(limit, early, move || {
+                let mut pictures = Vec::new();
+                let mut checks = Vec::new();
+                let (result, disposition) = act_tracked(params, |params| {
+                    sequence::run_steps(params, &mut pictures, &mut checks)
+                });
+                (result, disposition, pictures, checks)
             })
             .await
             {
@@ -475,22 +485,22 @@ impl DesktopOperationServer {
                 Outcome::Panicked(error) => (
                     Err(format!("Sequence tool panicked: {error}")),
                     Disposition::DeliveryUncertain,
+                    Vec::new(),
+                    Vec::new(),
                 ),
                 Outcome::TimedOut(stall) => {
                     return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
                 }
             };
-        let data = structured(&result, disposition);
+        let mut data = structured(&result, disposition);
+        if !checks.is_empty() {
+            data["verifications"] = serde_json::Value::Array(checks);
+        }
         let result = match result {
             Ok(message) => Ok(with_disposition(message, disposition)),
             Err(message) => Err(with_disposition(message, disposition)),
         };
         let mut answer = as_call_result(result, audit)?;
-        let pictures = std::mem::take(
-            &mut *pictures
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
         for png in pictures {
             answer
                 .content
@@ -620,7 +630,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Snapshot",
-        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or scope=all for whole-desktop discovery. Element lines include generation-scoped ids for InvokeElement. The server retains up to 16 Snapshots; a newer Snapshot of the same windows takes over the older one's ids, which keep naming their controls when it found them again. use_vision=true adds an annotated screenshot of the named window when window is set and display is omitted. To keep the response small, use summary=true for counts or narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for one window and 8000 for scope=all.",
+        description = "Captures desktop state and a structured UI accessibility map. UI tree scanning defaults to the foreground window; use window for one fuzzy title match or pid:<id> followed by an optional title to restrict the process or scope=all for whole-desktop discovery. Element lines include generation-scoped ids for InvokeElement. The server retains up to 16 Snapshots; a newer Snapshot of the same windows takes over the older one's ids, which keep naming their controls when it found them again. use_vision=true adds an annotated screenshot of the named window when window is set and display is omitted. To keep the response small, use summary=true for counts or narrow with find (text in name or automation id) and/or role (control type). timeout_ms (range 100-30000) is a soft UIA scan budget; slow provider calls may overrun it (reported in the response); it defaults to 2000 for one window and 8000 for scope=all.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn snapshot(
@@ -631,6 +641,10 @@ impl DesktopOperationServer {
         if let Err(error) = snapshot::validate_params(&params) {
             return as_call_result(Err(error), audit);
         }
+        let pid_scoped = params
+            .window
+            .as_deref()
+            .is_some_and(|name| !matches!(crate::window::pid_query(name), Ok(None)));
         let budget = Duration::from_millis(snapshot::scan_budget_ms(&params));
         // The scan budget is the caller's to spend. The scan itself stops a
         // little past it, so this limit only cuts off a scan that hangs.
@@ -653,6 +667,9 @@ impl DesktopOperationServer {
                     content.push(ContentBlock::image(BASE64.encode(png_bytes), "image/png"));
                 }
                 Ok(CallToolResult::success(content))
+            }
+            Err(message) if pid_scoped => {
+                Ok(CallToolResult::error(vec![ContentBlock::text(message)]))
             }
             Err(message) => Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
         }

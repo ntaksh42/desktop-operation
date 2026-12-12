@@ -430,6 +430,54 @@ pub fn is_point_occluded(x: i32, y: i32, owner_handle: isize) -> bool {
     }
 }
 
+/// A PID qualifier is a hard filter. A typo must never fall back to
+/// matching the entire selector as a fuzzy title in another process.
+pub(crate) fn pid_query(query: &str) -> Result<Option<(u32, &str)>, String> {
+    let query = query.trim();
+    if !query
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pid:"))
+    {
+        return Ok(None);
+    }
+    let rest = &query[4..];
+    let (number, title) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let pid = number
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| {
+            "Use pid:<positive process id> followed by an optional window title".to_string()
+        })?;
+    Ok(Some((pid, title.trim())))
+}
+
+pub(crate) fn pid_target<'a, T>(
+    pid: u32,
+    title: &str,
+    candidates: impl Iterator<Item = (&'a T, u32, &'a str)>,
+) -> Result<Option<&'a T>, String> {
+    let needle = title.to_lowercase();
+    let mut matches = candidates
+        .filter(|(_, id, name)| {
+            *id == pid && !name.is_empty() && name.to_lowercase().contains(&needle)
+        })
+        .collect::<Vec<_>>();
+    if matches
+        .iter()
+        .any(|(_, _, name)| name.to_lowercase() == needle)
+    {
+        matches.retain(|(_, _, name)| name.to_lowercase() == needle);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [(item, _, _)] => Ok(Some(*item)),
+        _ => Err(format!(
+            "Multiple windows match pid:{pid} {title}; specify a more precise title."
+        )),
+    }
+}
+
 /// Finds one fuzzy-name match, refusing to act when equally good windows exist.
 pub fn find_by_name(name: &str) -> Result<Option<WindowInfo>, String> {
     let found = find_in_windows_by_name(name, &list_windows()).map(|window| window.cloned())?;
@@ -443,6 +491,13 @@ fn find_in_windows_by_name<'a>(
     name: &str,
     windows: &'a [WindowInfo],
 ) -> Result<Option<&'a WindowInfo>, String> {
+    if let Some((pid, title)) = pid_query(name)? {
+        return pid_target(
+            pid,
+            title,
+            windows.iter().map(|w| (w, w.pid, w.title.as_str())),
+        );
+    }
     let query = name.to_lowercase();
     let query_len = query.chars().count();
     let mut best: Option<(&WindowInfo, f64, f64)> = None;
