@@ -215,7 +215,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const BUSY_AFTER: Duration = Duration::from_millis(800);
 /// How long the window gets to answer that check.
 const BUSY_PROBE: Duration = Duration::from_millis(100);
-const BUSY: &str = " The application is still carrying it out: its window does not answer until that ends. Wait for its result (WaitFor) before acting on it again.";
+const BUSY: &str =
+    " The window was busy immediately after the action. Check the result before retrying.";
 const CALL_POLL: Duration = Duration::from_millis(30);
 /// How long a window that stopped taking input gets to show its dialog.
 const DIALOG_SETTLE: Duration = Duration::from_millis(1500);

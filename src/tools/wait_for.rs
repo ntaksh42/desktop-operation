@@ -490,11 +490,19 @@ fn snapshot_timeout_ms(remaining: Duration) -> Option<u64> {
     (remaining >= MIN_SNAPSHOT_BUDGET).then(|| remaining.as_millis().clamp(100, 30_000) as u64)
 }
 fn wait_for_window(
-    params: &WaitForParams,
+    mut params: WaitForParams,
     condition: Condition,
     timeout: f64,
     interval: f64,
 ) -> Result<String, String> {
+    let pid = if let Some((id, title)) = crate::window::pid_query(window_needle(&params))? {
+        params.window_name = Some(title.to_string());
+        Some(id)
+    } else {
+        None
+    };
+    let params = &params;
+    let scope = pid.map(|id| format!(" in pid:{id}")).unwrap_or_default();
     let started = Instant::now();
     let timeout_duration = Duration::from_secs_f64(timeout);
     let interval_duration = Duration::from_secs_f64(interval);
@@ -504,15 +512,22 @@ fn wait_for_window(
         attempt += 1;
         let found = if condition == Condition::WindowOpen {
             let windows = crate::window::list_snapshot_windows();
-            open_window_match(params, windows.iter().map(|window| window.title.as_str()))
+            open_window_match(
+                params,
+                windows
+                    .iter()
+                    .filter(|w| pid.is_none_or(|id| id == w.pid))
+                    .map(|window| window.title.as_str()),
+            )
         } else {
             crate::window::foreground_window()
+                .filter(|w| pid.is_none_or(|id| id == w.pid))
                 .and_then(|window| active_window_match(params, &window.title))
         };
         if let Some(detail) = found {
             let elapsed = started.elapsed().as_secs_f64();
             return Ok(format!(
-                "WaitFor condition '{}' satisfied after {elapsed:.2}s and {attempt} attempt(s): {detail}.",
+                "WaitFor condition '{}' satisfied after {elapsed:.2}s and {attempt} attempt(s): {detail}{scope}.",
                 params.condition
             ));
         }
@@ -520,9 +535,10 @@ fn wait_for_window(
         let elapsed = started.elapsed();
         if elapsed >= timeout_duration {
             return Err(format!(
-                "Timed out after {:.2}s waiting for '{}': {}.",
+                "Timed out after {:.2}s waiting for '{}'{}: {}.",
                 elapsed.as_secs_f64(),
                 params.condition,
+                scope,
                 timeout_hint(condition, params)
             ));
         }
@@ -565,7 +581,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
                 params.condition
             ));
         }
-        return wait_for_window(&params, condition, timeout, interval);
+        return wait_for_window(params, condition, timeout, interval);
     }
 
     let watch_elements = !use_dom
@@ -597,18 +613,25 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     let max_interval = params.interval.map_or(QUIET_ELEMENT_INTERVAL, |_| interval);
     let mut fallback = interval;
     let mut watch: Option<Watch> = None;
-    let mut attempt: u32 = 0;
+    let mut attempts = 0;
+    let mut failures = 0;
+    let mut last_error = None;
     loop {
-        attempt += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(snapshot_timeout_ms) = snapshot_timeout_ms(remaining) else {
             let elapsed = started.elapsed().as_secs_f64();
-            return Err(format!(
-                "Timed out after {elapsed:.2}s waiting for '{}': {}.",
-                params.condition,
+            let detail = capture_summary(attempts, failures, last_error.as_deref());
+            let hint = if attempts == failures {
+                "Could not check the condition".to_string()
+            } else {
                 timeout_hint(condition, &params)
+            };
+            return Err(format!(
+                "Timed out after {elapsed:.2}s waiting for '{}': {hint}. {detail}",
+                params.condition
             ));
         };
+        attempts += 1;
         snapshot_params.timeout_ms = Some(snapshot_timeout_ms);
         let mut roots = Vec::new();
         let captured = if watch_elements {
@@ -617,32 +640,34 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
             snapshot::capture_for_polling(&snapshot_params)
         };
         let matched = match captured {
-            Ok(result) => evaluate_condition(condition, &params, &result),
+            Ok(result) => evaluate_condition(condition, &params, &result).or_else(|| {
+                if !watch_elements || Instant::now() >= deadline {
+                    return None;
+                }
+                crate::list_view::matching_row(&result.scanned_windows, params.text.as_deref()?)
+                    .map(|name| format!("enabled list item {name:?} found (may be offscreen)"))
+            }),
             // Nothing is shown by a window that closed.
             Err(error)
                 if condition == Condition::TextGone && error.starts_with("Window not found") =>
             {
                 Some("the window is closed".to_string())
             }
-            Err(_) => None,
-        };
-        {
-            if let Some(detail) = matched {
-                let elapsed = started.elapsed().as_secs_f64();
-                return Ok(format!(
-                    "WaitFor condition '{}' satisfied after {elapsed:.2}s and {attempt} attempt(s): {detail}.",
-                    params.condition
-                ));
+            Err(error) => {
+                failures += 1;
+                last_error = Some(error);
+                None
             }
-        }
-
-        if started.elapsed().as_secs_f64() >= timeout {
+        };
+        if let Some(detail) = matched {
             let elapsed = started.elapsed().as_secs_f64();
-            return Err(format!(
-                "Timed out after {elapsed:.2}s waiting for '{}': {}.",
-                params.condition,
-                timeout_hint(condition, &params)
+            return Ok(format!(
+                "WaitFor condition '{}' satisfied after {elapsed:.2}s and {attempts} attempt(s): {detail}.",
+                params.condition
             ));
+        }
+        if Instant::now() >= deadline {
+            continue;
         }
         if watch_elements && !watch.as_ref().is_some_and(|watch| watch.covers(&roots)) {
             watch = if roots.is_empty() {
@@ -673,6 +698,24 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     }
 }
 
+fn capture_summary(attempts: u32, failures: u32, last_error: Option<&str>) -> String {
+    if attempts == 0 {
+        return "Too little time for a snapshot (minimum 100 ms).".into();
+    }
+    let Some(error) = last_error else {
+        return format!("Condition not met in {attempts} snapshot(s).");
+    };
+    let error: String = error.chars().take(300).collect();
+    if attempts == failures {
+        format!("All {attempts} snapshots failed. Last error: {error}")
+    } else {
+        format!(
+            "Condition not met in {} snapshot(s); {failures} failed. Last error: {error}",
+            attempts - failures
+        )
+    }
+}
+
 fn fallback_wait(delay: Duration, remaining: Duration) -> Duration {
     let last_probe = MIN_SNAPSHOT_BUDGET + FINAL_PROBE_MARGIN;
     if remaining > last_probe {
@@ -685,6 +728,17 @@ fn fallback_wait(delay: Duration, remaining: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_summary_distinguishes_unreadable_from_unmet() {
+        assert!(capture_summary(0, 0, None).contains("100 ms"));
+        assert!(
+            capture_summary(2, 2, Some("busy"))
+                .contains("All 2 snapshots failed. Last error: busy")
+        );
+        assert!(capture_summary(3, 1, Some("busy")).contains("2 snapshot(s); 1 failed"));
+        assert!(capture_summary(3, 0, None).contains("not met in 3"));
+    }
 
     #[test]
     fn normalizes_canonical_and_alias_names() {
