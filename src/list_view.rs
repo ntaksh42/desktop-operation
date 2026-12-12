@@ -226,6 +226,89 @@ pub(crate) fn shown_rows(list: HWND, limit: usize) -> Vec<(usize, String, String
         .collect()
 }
 
+/// Inspect row names without changing selection or paging through the list.
+/// None means the scan was incomplete or the visitor stopped it.
+pub(crate) fn visit_names(
+    lists: &[isize],
+    mut visit: impl FnMut(isize, usize, &str, &dyn Fn() -> Option<String>) -> bool,
+) -> Option<()> {
+    let mut remaining = MAX_ROWS;
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    for &handle in lists {
+        let list = HWND(handle as *mut _);
+        if !is_list_view(list)
+            || !crate::window::is_shown(handle)
+            || !crate::window::is_enabled(handle)
+        {
+            return None;
+        }
+        let reader = RowReader::open(list)?;
+        remaining = remaining.checked_sub(reader.rows)?;
+        for row in 0..reader.rows {
+            if std::time::Instant::now() >= end || reader.remote.is_unanswered() {
+                return None;
+            }
+            for column in 0..reader.columns {
+                let cell = reader.cell(row, column)?;
+                if cell.trim().is_empty() {
+                    continue;
+                }
+                // Fetch remaining columns only for rows included in a detailed snapshot.
+                let value = || name_and_rest(&reader.row(row)?).map(|(_, rest)| rest);
+                if !visit(handle, row, cell.trim(), &value) {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Element polls omit automation ids, so owner-drawn rows can have empty
+/// UIA names. Look through the lists of the polled windows on a miss only.
+pub(crate) fn matching_row(roots: &[isize], needle: &str) -> Option<String> {
+    let mut lists = Vec::new();
+    for &root in roots {
+        if !crate::window::is_enabled(root) {
+            continue;
+        }
+        for list in list_views(HWND(root as *mut _)) {
+            let handle = list.0 as isize;
+            if crate::window::is_enabled(handle) && !lists.contains(&handle) {
+                lists.push(handle);
+            }
+        }
+    }
+    let needle = needle.to_lowercase();
+    let mut found = None;
+    visit_names(&lists, |_, _, text, _| {
+        if text.to_lowercase().contains(&needle) {
+            found = Some(text.to_string());
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Only used after a visible lookup misses. Refuse incomplete and ambiguous searches.
+pub(crate) fn reveal_named_row(lists: &[isize], name: &str) -> Option<(isize, usize)> {
+    let needle = name.to_lowercase();
+    let mut found = None;
+    visit_names(lists, |handle, row, cell, _| {
+        cell.to_lowercase() != needle || found.replace((handle, row)).is_none()
+    })?;
+    let (handle, row) = found?;
+    if crate::deadline::current().is_some_and(|call| call.is_abandoned())
+        || row_name(handle, row)?.to_lowercase() != needle
+    {
+        return None;
+    }
+    let shown = send(HWND(handle as *mut _), LVM_ENSUREVISIBLE, row, 0)?;
+    (shown != 0).then_some((handle, row))
+}
+
 /// Whether row `row` of the list view `list` is selected, `None` when it does
 /// not answer.
 pub(crate) fn is_row_selected(list: HWND, row: usize) -> Option<bool> {
@@ -623,6 +706,38 @@ mod tests {
         assert_eq!(named(4), ("", "", None));
         assert_eq!(row_name(list, 1).as_deref(), Some("Model-B"));
         assert_eq!(row_name(list, 9), None);
+        close(top);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    fn reveals_only_unique_exact_rows_and_does_not_select_them() {
+        static ROWS: [[&str; 2]; 60] = {
+            let mut rows = [["Other", ""]; 60];
+            rows[55] = ["Model-X", "Details"];
+            rows
+        };
+        let (handle, top) = show_list(&ROWS);
+        let list = HWND(handle as *mut _);
+        assert!(!shown_rows(list, 60).iter().any(|(r, _, _)| *r == 55));
+        let mut hits = Vec::new();
+        visit_names(&[handle], |_, row, name, value| {
+            if name.contains("Model") {
+                assert_eq!(value().as_deref(), Some("Details"));
+                hits.push(row);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(hits, [55]);
+        assert_eq!(matching_row(&[top], "MODEL-x").as_deref(), Some("Model-X"));
+        assert_eq!(matching_row(&[top], "missing"), None);
+        assert!(!shown_rows(list, 60).iter().any(|(r, _, _)| *r == 55));
+        assert_eq!(reveal_named_row(&[handle], "Other"), None);
+        assert_eq!(reveal_named_row(&[handle], "Model"), None);
+        assert_eq!(reveal_named_row(&[handle], "model-x"), Some((handle, 55)));
+        assert!(shown_rows(list, 60).iter().any(|(r, _, _)| *r == 55));
+        assert_eq!(is_row_selected(list, 55), Some(false));
         close(top);
     }
 

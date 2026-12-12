@@ -42,9 +42,6 @@ pub const MAX_STEPS: usize = 100;
 /// Longest pause, in milliseconds, that a step or `pause_ms` may ask for.
 pub const MAX_PAUSE_MS: u64 = 10_000;
 
-/// A picture a Screenshot step took, and its media type.
-pub type Picture = (Vec<u8>, &'static str);
-
 /// One step: the name of a tool in `tool`, and that tool's parameters beside
 /// it (without `headed`, which the whole sequence shares).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -56,6 +53,12 @@ pub enum Step {
     Move(MoveParams),
     Shortcut(ShortcutParams),
     InvokeElement(InvokeElementParams),
+    /// Open a menu and invoke its command in one step. Use exact menu item
+    /// names, e.g. {"tool":"Menu","window":"Editor","path":["File","Save"]}.
+    Menu {
+        window: String,
+        path: Vec<String>,
+    },
     WaitFor(WaitForParams),
     /// Reads a window, as Snapshot does, so the batch ends with what the
     /// caller would otherwise call Snapshot for.
@@ -100,6 +103,49 @@ impl Step {
         }
     }
 
+    /// Resolve the recipient before the action can change the foreground window.
+    fn opening_target(&self, input: Option<isize>) -> Option<isize> {
+        if opened::is_reference(self.window()) {
+            return opened::resolve().ok();
+        }
+        let point = |loc: &Option<crate::params::ListOrString<i32>>, label: Option<i64>| {
+            if let Some(label) = label {
+                return super::support::resolve_label_value(label)
+                    .ok()
+                    .map(|n| n.owner_handle);
+            }
+            let (x, y) = super::support::resolve_point_required(loc.clone(), None).ok()?;
+            window::root_window_at(x, y)
+        };
+        input.or_else(|| match self {
+            Self::Click(p) => point(&p.loc, p.label),
+            Self::Type(p) => point(&p.loc, p.label),
+            Self::Move(p) => point(&p.loc, p.label),
+            Self::Scroll(p) => point(&p.loc, p.label),
+            Self::InvokeElement(p) => {
+                if let Some(ids) = p.element_ids.clone()
+                    && let Some(id) = ids.into_list().ok()?.last()
+                {
+                    return crate::state::resolve_element(*id)
+                        .ok()
+                        .map(|n| n.owner_handle);
+                }
+                if let Some(id) = p.element_id {
+                    return crate::state::resolve_element(id)
+                        .ok()
+                        .map(|n| n.owner_handle);
+                }
+                match &p.window {
+                    Some(name) => window::find_by_name(name).ok()?.map(|w| w.handle),
+                    None => crate::state::latest_target(),
+                }
+            }
+            Self::Menu { window: name, .. } => window::find_by_name(name).ok()?.map(|w| w.handle),
+            Self::Shortcut(_) => crate::state::latest_target(),
+            _ => Some(window::foreground_handle()),
+        })
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Click(_) => "Click",
@@ -108,6 +154,7 @@ impl Step {
             Self::Move(_) => "Move",
             Self::Shortcut(_) => "Shortcut",
             Self::InvokeElement(_) => "InvokeElement",
+            Self::Menu { .. } => "Menu",
             Self::WaitFor(_) => "WaitFor",
             Self::Snapshot(_) => "Snapshot",
             Self::Screenshot(_) => "Screenshot",
@@ -122,6 +169,7 @@ impl Step {
             Self::Type(params) => params.named_target.window.as_deref(),
             Self::Scroll(params) => params.named_target.window.as_deref(),
             Self::InvokeElement(params) => params.window.as_deref(),
+            Self::Menu { window, .. } => Some(window),
             Self::WaitFor(params) => params.window_name.as_deref(),
             Self::Snapshot(params) => params.window.as_deref(),
             Self::Screenshot(params) => params.window.as_deref(),
@@ -136,6 +184,7 @@ impl Step {
             Self::Type(params) => params.text.chars().count() as f64 * 0.1,
             Self::Keys { text } => text.chars().count() as f64 * 0.1,
             Self::Pause { ms } => (*ms).min(MAX_PAUSE_MS) as f64 / 1000.0,
+            Self::Menu { path, .. } => path.len().min(10).saturating_sub(1) as f64 * 2.0,
             Self::WaitFor(params) => params.timeout.unwrap_or(10.0),
             Self::Snapshot(params) => snapshot::scan_budget_ms(params) as f64 / 1000.0,
             // Capturing and encoding a large window takes about a second.
@@ -150,7 +199,7 @@ impl Step {
     }
 
     /// Runs the step. A picture it takes goes to `pictures`.
-    fn run(self, pictures: &mut Vec<Picture>) -> Result<String, String> {
+    fn run(self, pictures: &mut Vec<(Vec<u8>, &'static str)>) -> Result<String, String> {
         match self {
             Self::Click(params) => click::click(params),
             Self::Type(params) => typing::type_text(params),
@@ -158,6 +207,7 @@ impl Step {
             Self::Move(params) => move_mouse::move_mouse(params),
             Self::Shortcut(params) => shortcut::shortcut(params),
             Self::InvokeElement(params) => invoke_element::invoke_element(params),
+            Self::Menu { window, path } => invoke_element::menu(&window, &path),
             Self::WaitFor(params) => wait_for::wait_for(params),
             Self::Snapshot(params) => {
                 snapshot::validate_params(&params)?;
@@ -210,6 +260,103 @@ impl Step {
     }
 }
 
+/// State to read back after a step, without repeating the action.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Verify {
+    pub window: String,
+    /// Match names and automation ids as Snapshot does. Requires count.
+    pub find: Option<String>,
+    pub role: Option<String>,
+    pub count: Option<usize>,
+    /// The window must still be open and its title must not contain this text.
+    pub title_excludes: Option<String>,
+    /// Seconds to wait, default 10, at most 120.
+    pub timeout: Option<f64>,
+}
+
+impl Verify {
+    fn validate(&self) -> Result<(), String> {
+        wait_for::validate_timeout(self.timeout)?;
+        window::pid_query(&self.window)?;
+        if self.window.trim().is_empty()
+            || self.find.is_some() != self.count.is_some()
+            || (self.count.is_none() && (self.title_excludes.is_none() || self.role.is_some()))
+            || [&self.find, &self.role, &self.title_excludes]
+                .into_iter()
+                .flatten()
+                .any(|s| s.trim().is_empty())
+        {
+            return Err("verify requires window and either find with count or title_excludes; fields cannot be blank".into());
+        }
+        Ok(())
+    }
+
+    fn check(&self, remaining: Duration, last_count: &mut Option<usize>) -> Result<String, String> {
+        let windows = window::list_snapshot_windows();
+        let target = snapshot::find_window(&self.window, &windows)?;
+        if !window::is_enabled(target.handle) || window::is_hung(target.handle) {
+            return Err("Target is busy or blocked".into());
+        }
+        let mut details = Vec::new();
+        if let Some(marker) = &self.title_excludes {
+            if target.title.to_lowercase().contains(&marker.to_lowercase()) {
+                return Err(format!("Title still contains {marker:?}"));
+            }
+            details.push(format!("title {:?} excludes {marker:?}", target.title));
+        }
+        if let (Some(find), Some(expected)) = (&self.find, self.count) {
+            // ElementPoll omits automation ids and native list names, both
+            // required for the Snapshot matching rules used by verification.
+            let result = snapshot::capture(&SnapshotParams {
+                window: Some(self.window.clone()),
+                summary: Some(crate::params::BoolOrString::Bool(true)),
+                timeout_ms: Some(remaining.as_millis().clamp(100, 2000) as u64),
+                ..Default::default()
+            })?;
+            if !result.scanned_windows.contains(&target.handle) {
+                return Err("Target changed during verification".into());
+            }
+            let count = snapshot::count_matches(&result, find, self.role.as_deref())?;
+            *last_count = Some(count);
+            if count != expected {
+                return Err("Count mismatch".into());
+            }
+            details.push(format!(
+                "{find:?}: {count} {}",
+                if count == 1 { "match" } else { "matches" }
+            ));
+        }
+        Ok(details.join(", "))
+    }
+
+    fn wait(&self, last_count: &mut Option<usize>) -> Result<String, String> {
+        let deadline = Instant::now() + wait_for::validate_timeout(self.timeout)?;
+        loop {
+            if crate::deadline::current().is_some_and(|call| call.is_abandoned()) {
+                return Err("Verification interrupted".into());
+            }
+            let error = match self.check(
+                deadline.saturating_duration_since(Instant::now()),
+                last_count,
+            ) {
+                Ok(details) => return Ok(details),
+                Err(error) => error,
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining <= Duration::from_millis(100) {
+                return Err(match (&self.find, self.count, *last_count) {
+                    (Some(find), Some(expected), Some(count)) => format!(
+                        "{error}. {find:?}: expected {expected}, last complete count {count}"
+                    ),
+                    _ => error,
+                });
+            }
+            std::thread::sleep((remaining / 2).min(Duration::from_millis(150)));
+        }
+    }
+}
+
 /// A step, and what must hold before the next one runs.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StepSpec {
@@ -222,13 +369,16 @@ pub struct StepSpec {
     /// when it does not hold within `timeout` (default 10 s). A dialog that
     /// `until` names does not stop the batch.
     pub until: Option<WaitForParams>,
+    /// Check an exact element count and/or the absence of a title marker after until.
+    pub verify: Option<Verify>,
     /// Waits after the step until a window that was not there before it is
     /// shown, titled or not: the input box, drop-down or dialog the step
     /// opens, so the next step does not type before it is there. Defaults to
     /// false. The batch stops when none comes within 3 s, and a dialog it
-    /// waited for does not stop the batch. Later steps pass `@opened` as
-    /// `window` to act on it without its title; their find and role wait up to
-    /// 3 s for a control that is not there yet.
+    /// waited for does not stop the batch. For another process, specify
+    /// its expected title with until (window_open or active_window). Later
+    /// steps pass `@opened` as `window` to act on it without its title; their
+    /// find and role wait up to 3 s for a control that is not there yet.
     pub opens_window: Option<bool>,
 }
 
@@ -246,6 +396,10 @@ impl StepSpec {
         };
         opens
             + control
+            + self
+                .verify
+                .as_ref()
+                .map_or(0.0, |v| v.timeout.unwrap_or(10.0))
             + self.step.extra_seconds()
             + self
                 .until
@@ -281,7 +435,12 @@ fn check_references(steps: &[StepSpec]) -> Result<(), String> {
                 ));
             }
         }
-        if named && !here || awaited && !opens {
+        // So is `verify`.
+        let verified = spec
+            .verify
+            .as_ref()
+            .is_some_and(|check| opened::is_reference(Some(&check.window)));
+        if named && !here || (awaited || verified) && !opens {
             return Err(format!(
                 "Step {} names window {}, but no step before it has opens_window=true. {}",
                 index + 1,
@@ -305,7 +464,14 @@ fn waits_for_window(wait: &WaitForParams) -> bool {
 fn awaited_window(until: Option<&WaitForParams>) -> Option<String> {
     let until = until?;
     waits_for_window(until)
-        .then(|| until.text.as_ref().map(|text| text.trim().to_lowercase()))
+        .then(|| {
+            until
+                .window_name
+                .as_ref()
+                .or(until.text.as_ref())
+                .map(|text| text.trim().to_lowercase())
+                .filter(|t| !t.is_empty())
+        })
         .flatten()
 }
 
@@ -324,6 +490,19 @@ pub struct SequenceParams {
 }
 
 impl SequenceParams {
+    /// A sequence can intentionally open a dialog, act on it and keep
+    /// going. Its own per-step checks know which dialogs are expected.
+    pub(crate) fn waits_for_ui(&self) -> bool {
+        self.steps.iter().any(|spec| {
+            spec.verify.is_some()
+                || spec.until.is_some()
+                || spec.opens_window == Some(true)
+                || matches!(spec.step, Step::WaitFor(_))
+                || matches!(&spec.step, Step::InvokeElement(p)
+                    if p.wait_for.is_some() || p.wait_for_gone.is_some())
+        })
+    }
+
     /// Seconds the whole sequence may be expected to take beyond one action
     /// per step.
     pub fn extra_seconds(&self) -> f64 {
@@ -350,8 +529,15 @@ fn dialogs() -> Vec<window::WindowInfo> {
 /// opened. Thinner ones are frames and shadows drawn around others.
 const MIN_OPENED_SIDE: i32 = 8;
 
+#[cfg(test)]
+thread_local! {
+    static SHOWN_WINDOW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Every shown top-level window, titled or not, big enough to type into.
 fn shown_windows() -> Vec<isize> {
+    #[cfg(test)]
+    SHOWN_WINDOW_SCANS.set(SHOWN_WINDOW_SCANS.get() + 1);
     window::all_top_level()
         .into_iter()
         .filter(|&handle| window::is_shown(handle))
@@ -363,81 +549,55 @@ fn shown_windows() -> Vec<isize> {
         .collect()
 }
 
-/// A window that came up, and whether it is the step's doing: in front, or of
-/// the application the step went to.
-struct NewWindow {
-    handle: isize,
-    expected: bool,
-}
-
-/// Waits for a shown window that is not in `before`: one in front, or one of
-/// the application the step went to. That is the one of `acted`, the window
-/// the step acted on, when it named one; otherwise `process`, or the
-/// application now in front. A window of another application, such as a
-/// notification that happened to come up, is taken only when none of those
-/// came in time.
-fn wait_for_new_window(before: &HashSet<isize>, acted: u32, process: u32) -> Option<NewWindow> {
-    let expected = |handle| NewWindow {
-        handle,
-        expected: true,
-    };
-    let deadline = Instant::now() + OPENS_WINDOW_TIMEOUT;
-    loop {
-        let new: Vec<isize> = shown_windows()
-            .into_iter()
-            .filter(|handle| !before.contains(handle))
-            .collect();
-        let front = window::foreground_handle();
-        if new.contains(&front) {
-            return Some(expected(settle(front, before, deadline)));
-        }
-        // A click brings its window in front, so the application in front
-        // now is the one the step went to as well.
-        let in_front = window::process_id(front);
-        if let Some(&own) = new.iter().find(|&&handle| {
-            let owner = window::process_id(handle);
-            owner != 0
-                && if acted != 0 {
-                    owner == acted
-                } else {
-                    owner == process || owner == in_front
-                }
-        }) {
-            return Some(expected(own));
-        }
-        if Instant::now() >= deadline {
-            return new.first().map(|&handle| NewWindow {
-                handle,
-                expected: false,
-            });
-        }
-        std::thread::sleep(OPENS_WINDOW_POLL);
-    }
-}
-
-/// How long the window in front must stay the same before a step that
-/// opened it counts as done: an application can open one box and replace it
-/// with the next as it takes the input.
 const SETTLE: Duration = Duration::from_millis(120);
 
-/// Waits until the window in front has stayed the same for [`SETTLE`], from
-/// `front`, and gives the last one that is not in `before`: in background mode
-/// the window the person was using comes back to the front.
-fn settle(mut front: isize, before: &HashSet<isize>, deadline: Instant) -> isize {
-    let mut opened = front;
-    let mut since = Instant::now();
-    while since.elapsed() < SETTLE && Instant::now() < deadline {
-        std::thread::sleep(OPENS_WINDOW_POLL);
-        let now = window::foreground_handle();
-        if now != front {
-            front = now;
-            since = Instant::now();
-            if !before.contains(&now) && window::is_shown(now) {
-                opened = now;
-            }
-        }
+fn matches_opening(process: u32, pid: u32, expected: Option<&str>, title: &str) -> bool {
+    match expected {
+        Some(name) => match window::pid_query(name) {
+            Ok(Some((id, needle))) => id == pid && title.to_lowercase().contains(needle),
+            Ok(None) => !name.is_empty() && title.to_lowercase().contains(name),
+            Err(_) => false,
+        },
+        None => process != 0 && pid == process,
     }
-    opened
+}
+
+/// Recheck eligibility on every poll, including after a transient popup closes.
+fn wait_for_new_window(
+    before: &HashSet<isize>,
+    process: u32,
+    expected: Option<&str>,
+) -> Option<isize> {
+    let deadline = Instant::now() + OPENS_WINDOW_TIMEOUT;
+    let mut pending = None;
+    while Instant::now() < deadline {
+        let front = window::foreground_handle();
+        let candidate = shown_windows()
+            .into_iter()
+            .filter(|h| !before.contains(h))
+            .filter(|&h| {
+                let title = expected
+                    .map(|_| window::window_title(windows::Win32::Foundation::HWND(h as *mut _)))
+                    .unwrap_or_default();
+                matches_opening(process, window::process_id(h), expected, &title)
+            })
+            .min_by_key(|&h| h != front);
+        match (candidate, pending) {
+            (Some(h), Some((last, since))) if h == last => {
+                if Instant::now().duration_since(since) >= SETTLE {
+                    return Some(h);
+                }
+            }
+            _ => pending = candidate.map(|h| (h, Instant::now())),
+        }
+        std::thread::sleep(OPENS_WINDOW_POLL);
+    }
+    None
+}
+
+fn dialog_key(pid: u32, owner: Option<isize>, title: &str) -> Option<(u32, isize, String)> {
+    let owner = owner?;
+    (pid != 0 && !title.is_empty()).then(|| (pid, owner, title.to_owned()))
 }
 
 /// A window as the report names it: its title, or that it has none, and
@@ -467,7 +627,20 @@ pub fn sequence(params: SequenceParams) -> Result<String, String> {
 /// [`sequence`], giving the pictures that Screenshot steps took.
 pub fn sequence_with_pictures(
     params: SequenceParams,
-    pictures: &mut Vec<Picture>,
+    pictures: &mut Vec<Vec<u8>>,
+) -> Result<String, String> {
+    let mut images = Vec::new();
+    let result = run_steps(params, &mut images, &mut Vec::new());
+    pictures.extend(images.into_iter().map(|(bytes, _)| bytes));
+    result
+}
+
+/// Keep observed state separate from delivery: a condition can already be
+/// true, and an earlier action in the batch may have no independent readback.
+pub(crate) fn run_steps(
+    params: SequenceParams,
+    pictures: &mut Vec<(Vec<u8>, &'static str)>,
+    checks: &mut Vec<serde_json::Value>,
 ) -> Result<String, String> {
     let total = params.steps.len();
     if total == 0 {
@@ -482,6 +655,11 @@ pub fn sequence_with_pictures(
             "pause_ms must be at most {MAX_PAUSE_MS}, got {pause}."
         ));
     }
+    for spec in &params.steps {
+        if let Some(check) = &spec.verify {
+            check.validate()?;
+        }
+    }
     check_references(&params.steps)?;
     let _batch = opened::Batch::begin();
     let mut lines = Vec::with_capacity(total + 1);
@@ -491,7 +669,7 @@ pub fn sequence_with_pictures(
     let mut known: HashSet<isize> = HashSet::new();
     // Their titles: an application may open a new window of the same kind
     // for each entry.
-    let mut known_titles: HashSet<String> = HashSet::new();
+    let mut known_titles = HashSet::new();
     let stop = |lines: &mut Vec<String>, number: usize, last: String| {
         if number < total {
             lines.push(format!(
@@ -505,25 +683,29 @@ pub fn sequence_with_pictures(
     for (index, spec) in params.steps.into_iter().enumerate() {
         let number = index + 1;
         let name = spec.step.name();
+        if crate::deadline::current().is_some_and(|call| call.is_abandoned()) {
+            return stop(
+                &mut lines,
+                number,
+                format!(
+                    "{number}. {name} not run: the call expired. {}",
+                    crate::semantic::NOT_SENT
+                ),
+            );
+        }
         let before: HashSet<isize> = dialogs().into_iter().map(|shown| shown.handle).collect();
         let started = Instant::now();
-        let shown_before: HashSet<isize> = shown_windows().into_iter().collect();
-        // The application the step goes to, unless it names a window: the one
-        // in front, for input.
-        crate::badge::take_target();
-        let process = window::process_id(window::foreground_handle());
         let StepSpec {
             step,
             until,
+            verify,
             opens_window,
         } = spec;
         let awaited = awaited_window(until.as_ref());
         // Input to a window that waits on a dialog is dropped, and the steps
         // after it would act on a screen the caller did not foresee.
-        if let Some(target) = step
-            .input_target()
-            .filter(|&target| target != 0 && !window::is_enabled(target))
-        {
+        let input = step.input_target();
+        if let Some(target) = input.filter(|&target| target != 0 && !window::is_enabled(target)) {
             let waits_on = window::owned_dialog_of(target)
                 .map(|dialog| format!(" on dialog \"{}\"", dialog.title))
                 .unwrap_or_default();
@@ -539,6 +721,13 @@ pub fn sequence_with_pictures(
                 ),
             );
         }
+        let opening = (opens_window == Some(true)).then(|| {
+            let process = step
+                .opening_target(input)
+                .map(window::process_id)
+                .unwrap_or(0);
+            (shown_windows().into_iter().collect(), process)
+        });
         let sent_before = crate::delivery::attempts();
         let mut acted_ms = None;
         let mut report = match step.run(pictures) {
@@ -558,33 +747,25 @@ pub fn sequence_with_pictures(
                 );
             }
         };
-        if opens_window == Some(true) {
+        if let Some((shown_before, process)) = opening {
             // Until found: a step after this one must not act on an earlier
             // window in its place.
             opened::forget();
-            let acted = match crate::badge::take_target() {
-                0 => 0,
-                target => window::process_id(target),
-            };
-            match wait_for_new_window(&shown_before, acted, process) {
-                Some(NewWindow {
-                    handle: new,
-                    expected,
-                }) => {
-                    if expected {
-                        opened::set(new, shown_before);
-                    }
-                    crate::deadline::expect_dialog(new);
+            match wait_for_new_window(&shown_before, process, awaited.as_deref()) {
+                Some(new) => {
                     report.push_str(&format!(
                         "
 opened window {}.",
                         describe(new)
                     ));
                     known.insert(new);
+                    opened::set(new, shown_before);
                     let title =
                         window::window_title(windows::Win32::Foundation::HWND(new as *mut _));
-                    if !title.is_empty() {
-                        known_titles.insert(title);
+                    if let Some(key) =
+                        dialog_key(window::process_id(new), window::owner_of(new), &title)
+                    {
+                        known_titles.insert(key);
                     }
                 }
                 None => {
@@ -593,7 +774,7 @@ opened window {}.",
                         number,
                         format!(
                             "{number}. {name}: {}
-   opens_window: no new window was shown within {} s. {WAS_SENT}",
+   opens_window: no matching new window stayed visible within {} s. {WAS_SENT}",
                             indent(&report),
                             OPENS_WINDOW_TIMEOUT.as_secs()
                         ),
@@ -606,7 +787,7 @@ opened window {}.",
             // wait after it took the time.
             acted_ms = Some(started.elapsed().as_millis());
             match wait_for::wait_for(until) {
-                Ok(_) => report.push_str("\nuntil: held."),
+                Ok(detail) => report.push_str(&format!("\nuntil: held. {detail}")),
                 Err(error) => {
                     return stop(
                         &mut lines,
@@ -620,11 +801,48 @@ opened window {}.",
                 }
             }
         }
+        let before_verify_ms = started.elapsed().as_millis();
+        if let Some(check) = verify {
+            let mut last_count = None;
+            let result = check.wait(&mut last_count);
+            checks.push(serde_json::json!({
+                "step": number,
+                "window": check.window,
+                "passed": result.is_ok(),
+                "find": check.find,
+                "role": check.role,
+                "expected_count": check.count,
+                "last_complete_count": last_count,
+                "title_excludes": check.title_excludes,
+                "detail": match &result { Ok(text) | Err(text) => text }
+
+            }));
+            match result {
+                Ok(detail) => report.push_str(&format!("\nverified: {detail}")),
+                Err(error) => {
+                    let sent = if crate::delivery::attempts() > sent_before {
+                        WAS_SENT
+                    } else {
+                        ""
+                    };
+                    return stop(
+                        &mut lines,
+                        number,
+                        format!(
+                            "{number}. {name}: {}\n   verification failed for {:?}: {}. {sent}",
+                            indent(&report),
+                            check.window,
+                            indent(&error)
+                        ),
+                    );
+                }
+            }
+        }
         let elapsed = started.elapsed().as_millis();
         let timing = match acted_ms {
             Some(acted) => format!(
                 "{elapsed} ms: acted in {acted} ms, then until waited {} ms",
-                elapsed.saturating_sub(acted)
+                before_verify_ms.saturating_sub(acted)
             ),
             None => format!("{elapsed} ms"),
         };
@@ -633,13 +851,14 @@ opened window {}.",
         for shown in dialogs() {
             if before.contains(&shown.handle)
                 || known.contains(&shown.handle)
-                || known_titles.contains(&shown.title)
+                || dialog_key(shown.pid, window::owner_of(shown.handle), &shown.title)
+                    .is_some_and(|key| known_titles.contains(&key))
             {
                 continue;
             }
             if awaited
                 .as_ref()
-                .is_some_and(|title| shown.title.to_lowercase().contains(title))
+                .is_some_and(|title| matches_opening(0, shown.pid, Some(title), &shown.title))
             {
                 known.insert(shown.handle);
             } else {
@@ -676,6 +895,97 @@ mod tests {
 
     fn parse(value: serde_json::Value) -> SequenceParams {
         serde_json::from_value(value).expect("parameters parse")
+    }
+
+    #[test]
+    fn a_planned_dialog_is_not_a_stall() {
+        for step in [
+            serde_json::json!({"tool":"Pause","ms":0,"until":{"condition":"window_open","text":"Editor"}}),
+            serde_json::json!({"tool":"Pause","ms":0,"opens_window":true}),
+            serde_json::json!({"tool":"WaitFor","condition":"window_open","text":"Editor"}),
+        ] {
+            let params = parse(serde_json::json!({"steps":[step]}));
+            assert!(params.waits_for_ui());
+        }
+        assert!(!parse(serde_json::json!({"steps":[{"tool":"Pause","ms":0}]})).waits_for_ui());
+    }
+
+    #[test]
+    fn invalid_verification_is_rejected_before_any_step() {
+        for verify in [
+            serde_json::json!({"window":"Editor","find":"item"}),
+            serde_json::json!({"window":"pid:0","title_excludes":"*"}),
+            serde_json::json!({"window":"Editor","title_excludes":""}),
+        ] {
+            let params = parse(
+                serde_json::json!({"steps":[{"tool":"Pause","ms":99999},{"tool":"Pause","ms":0,"verify":verify}]}),
+            );
+            assert!(!sequence(params).unwrap_err().contains("Pause"));
+        }
+        let params = parse(
+            serde_json::json!({"steps":[{"tool":"Pause","ms":0,"verify":{"window":"pid:2 Editor","find":"model","role":"treeitem","count":1,"title_excludes":"*","timeout":5}}]}),
+        );
+        assert_eq!(params.extra_seconds(), 5.0);
+        assert!(params.waits_for_ui());
+        assert!(matches_opening(1, 2, Some("pid:2 editor"), "Editor"));
+        assert!(!matches_opening(1, 3, Some("pid:2 editor"), "Editor"));
+    }
+
+    #[test]
+    fn menu_validates_the_whole_path_before_acting() {
+        for path in [
+            vec![],
+            vec!["File".into()],
+            vec!["File".into(), " ".into()],
+            vec!["File".into(); 11],
+        ] {
+            assert!(
+                invoke_element::menu("Editor", &path)
+                    .unwrap_err()
+                    .contains(crate::semantic::NOT_SENT)
+            );
+        }
+        let params = parse(
+            serde_json::json!({"steps":[{"tool":"Menu","window":"Editor","path":["File","Save"]}]}),
+        );
+        assert_eq!(params.steps[0].step.name(), "Menu");
+        assert_eq!(params.extra_seconds(), 2.0);
+    }
+
+    #[test]
+    fn steps_without_opening_skip_the_extra_window_scan() {
+        let pause = serde_json::json!({"tool": "Pause", "ms": 0});
+        let params = parse(serde_json::json!({"steps": vec![pause; MAX_STEPS]}));
+        SHOWN_WINDOW_SCANS.set(0);
+        sequence(params).unwrap();
+        assert_eq!(SHOWN_WINDOW_SCANS.get(), 0);
+    }
+
+    #[test]
+    fn repeated_dialog_requires_same_process_and_owner() {
+        let known = dialog_key(1, Some(10), "Save").unwrap();
+        assert_eq!(Some(&known), dialog_key(1, Some(10), "Save").as_ref());
+        assert_ne!(Some(&known), dialog_key(2, Some(10), "Save").as_ref());
+        assert_ne!(Some(&known), dialog_key(1, Some(11), "Save").as_ref());
+        assert_eq!(None, dialog_key(1, None, "Save"));
+    }
+
+    #[test]
+    fn unrelated_notifications_cannot_satisfy_an_opening() {
+        assert!(!matches_opening(1, 2, None, "Notification"));
+        assert!(!matches_opening(0, 0, None, ""));
+        assert!(matches_opening(1, 1, None, ""));
+        assert!(!matches_opening(1, 1, Some("editor"), "Notification"));
+        assert!(matches_opening(1, 2, Some("editor"), "New Editor"));
+    }
+
+    #[test]
+    fn expected_title_uses_the_same_precedence_as_wait_for() {
+        let until = serde_json::from_value(serde_json::json!({
+            "condition":"open","window_name":"Editor","text":"other"
+        }))
+        .unwrap();
+        assert_eq!(awaited_window(Some(&until)).as_deref(), Some("editor"));
     }
 
     #[test]

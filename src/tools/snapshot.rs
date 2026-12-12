@@ -147,6 +147,16 @@ pub(crate) fn find_window<'a>(
         crate::deadline::involve(found.pid);
         return Ok(found);
     }
+    if let Some((pid, title)) = window::pid_query(query)? {
+        let target = window::pid_target(
+            pid,
+            title,
+            windows.iter().map(|w| (w, w.pid, w.title.as_str())),
+        )?
+        .ok_or_else(|| format!("Window not found: {query}"))?;
+        crate::deadline::involve(pid);
+        return Ok(target);
+    }
     find_titled_window(query, windows).or_else(|error| {
         find_menu_popup(query, windows, |handle| {
             window::is_captionless_popup(handle)
@@ -280,16 +290,17 @@ fn select_scan_targets<'a>(
     }
     if let Some(query) = options.window.as_deref() {
         let best = find_window(query, windows)?;
+        let scoped = window::pid_query(query)?.is_some();
         // Scan the matched window plus everything belonging to the same
         // application: its other windows, and — for a packaged app — the other
         // half of the frame/core pair, which lives in a different process and
         // is where the controls actually are.
         let mut application_windows = vec![best];
-        application_windows.extend(
-            windows
-                .iter()
-                .filter(|candidate| candidate.handle != best.handle && related(best, candidate)),
-        );
+        application_windows.extend(windows.iter().filter(|candidate| {
+            candidate.handle != best.handle
+                && (!scoped || candidate.pid == best.pid)
+                && related(best, candidate)
+        }));
         return Ok(application_windows);
     }
 
@@ -331,7 +342,9 @@ fn select_scan_targets<'a>(
 pub struct SnapshotParams {
     #[schemars(description = "UI tree scan scope. Defaults to foreground.")]
     pub scope: Option<SnapshotScope>,
-    #[schemars(description = "Fuzzy title query for scanning one explicit window.")]
+    #[schemars(
+        description = "Window title or pid:<id> followed by an optional title. A PID restricts the search to that process."
+    )]
     pub window: Option<String>,
     #[schemars(
         description = "Total UIA scan deadline in milliseconds (100-30000). Defaults to 2000 for a single window, 8000 for scope=all."
@@ -366,7 +379,7 @@ pub struct SnapshotParams {
     )]
     pub display: Option<ListOrString<i32>>,
     #[schemars(
-        description = "Return only elements whose name or automation id contains this text (case-insensitive), instead of the full report. Ids work with InvokeElement as usual."
+        description = "Return only elements whose name or automation id contains this text (case-insensitive), instead of the full report. Offscreen Windows list rows are included by name without ids. Use InvokeElement with their exact names."
     )]
     pub find: Option<String>,
     #[schemars(
@@ -1105,9 +1118,15 @@ fn setting(node: &state::ElementNode) -> String {
     if let Some(percent) = node.scroll_position.horizontal {
         text += &format!(", scroll_x={percent:.0}%");
     }
-    let value = display_name(&node.value);
+    text += &shown_value(&node.name, &node.value);
+    text
+}
+
+fn shown_value(name: &str, value: &str) -> String {
+    let mut text = String::new();
+    let value = display_name(value);
     // Many controls repeat their name as their value.
-    if !value.is_empty() && value != display_name(&node.name) {
+    if !value.is_empty() && value != display_name(name) {
         let shown: String = value.chars().take(MAX_SHOWN_VALUE_CHARS).collect();
         let more = if shown.len() < value.len() { "…" } else { "" };
         text += &format!(", value=\"{shown}{more}\"");
@@ -1256,6 +1275,91 @@ struct Narrowing {
     summary: bool,
 }
 
+/// A row outside the viewport has no actionable element id.
+struct HiddenRow {
+    owner: isize,
+    row: usize,
+    name: String,
+    value: String,
+}
+
+/// The rows that `find` names and no view shows, of the lists among the
+/// controls that `meant` lets through.
+pub(super) fn hidden_list_matches(
+    result: &SnapshotResult,
+    find: &str,
+    exact: bool,
+    meant: impl Fn(&&state::ElementNode) -> bool,
+) -> (Vec<String>, bool) {
+    let needle = display_name(find).to_lowercase();
+    let filter = Narrowing {
+        find: Some(needle.clone()),
+        role: Some("listitem".into()),
+        summary: true,
+    };
+    let nodes = result
+        .interactive_nodes
+        .iter()
+        .chain(&result.informative_nodes)
+        .filter(meant)
+        .map(|node| (node, false))
+        .collect::<Vec<_>>();
+    let (rows, complete) = filter.offscreen(&nodes);
+    let candidates = rows
+        .into_iter()
+        .filter(|r| {
+            !exact
+                || r.name.to_lowercase() == needle
+                || crate::list_view::row_id(r.row).to_lowercase() == needle
+        })
+        .map(|r| format!("{:?} #{}", r.name, crate::list_view::row_id(r.row)))
+        .collect();
+    (candidates, complete)
+}
+
+/// Verification uses the same name, role and offscreen rules as Snapshot.
+/// An unread window or an interrupted native scan cannot prove an exact count.
+pub(super) fn count_matches(
+    result: &SnapshotResult,
+    find: &str,
+    role: Option<&str>,
+) -> Result<usize, String> {
+    if !result.complete {
+        let reason = result.text.lines().find(|line| {
+            line.starts_with("UI Tree Scan: truncated")
+                || line.starts_with("Not responding")
+                || line.starts_with("Could not be read")
+                || line.starts_with(READ_BY_MESSAGES)
+                || line.contains(TAKES_NO_INPUT)
+        });
+        return Err(match reason {
+            Some(line) => format!("Window read incomplete: {line}"),
+            None => "Window read incomplete".into(),
+        });
+    }
+    let filter = Narrowing {
+        find: Some(display_name(find).to_lowercase()),
+        role: role.map(str::to_lowercase),
+        summary: true,
+    };
+    let nodes = result
+        .interactive_nodes
+        .iter()
+        .chain(&result.scrollable_nodes)
+        .chain(&result.informative_nodes)
+        .map(|node| (node, false))
+        .collect::<Vec<_>>();
+    let (extra, complete) = filter.offscreen(&nodes);
+    if !complete {
+        return Err("List read incomplete".into());
+    }
+    Ok(nodes
+        .iter()
+        .filter(|(node, _)| filter.matches(node))
+        .count()
+        + extra.len())
+}
+
 impl Narrowing {
     fn from_params(params: &SnapshotParams) -> Result<Option<Self>, String> {
         let summary = opt_bool(&params.summary, false)?;
@@ -1282,12 +1386,56 @@ impl Narrowing {
             })
     }
 
+    /// Read native rows without scrolling or creating ids for invisible items.
+    fn offscreen(&self, elements: &[(&state::ElementNode, bool)]) -> (Vec<HiddenRow>, bool) {
+        let Some(find) = self.find.as_deref().filter(|name| !name.is_empty()) else {
+            return (vec![], true);
+        };
+        if self.role.as_deref().is_some_and(|r| r != "listitem") {
+            return (vec![], true);
+        }
+        let mut owners = std::collections::BTreeMap::new();
+        let mut visible = std::collections::HashSet::new();
+        for (node, _) in elements {
+            if let Some(list) = node.list_view
+                && let Some(row) = crate::list_view::row_of(&node.automation_id)
+            {
+                owners.insert(list, node.owner_handle);
+                visible.insert((list, row));
+            }
+        }
+        let mut rows = Vec::new();
+        let lists = owners.keys().copied().collect::<Vec<_>>();
+        let complete = crate::list_view::visit_names(&lists, |list, row, name, read_value| {
+            if !visible.contains(&(list, row))
+                && (display_name(name).to_lowercase().contains(find)
+                    || crate::list_view::row_id(row).to_lowercase().contains(find))
+            {
+                let value = if self.summary {
+                    String::new()
+                } else {
+                    read_value().unwrap_or_default()
+                };
+                rows.push(HiddenRow {
+                    owner: owners[&list],
+                    row,
+                    name: display_name(name),
+                    value,
+                });
+            }
+            true
+        })
+        .is_some();
+        (rows, complete)
+    }
+
     /// `elements` pairs each node with whether another window covers it, and
     /// `windows` names the owner handles. Text has no id: it cannot be acted on.
     fn render(
         &self,
         windows: &[(isize, String)],
         elements: &[(&state::ElementNode, bool)],
+        scan_complete: bool,
         max_elements: Option<usize>,
     ) -> String {
         let mut matched: Vec<_> = elements
@@ -1295,26 +1443,48 @@ impl Narrowing {
             .filter(|(node, _)| self.matches(node))
             .collect();
         matched.sort_unstable_by_key(|(node, _)| node.element_id);
-        let mut lines = vec![format!("Matches: {}", matched.len())];
-        let omitted = if self.summary {
-            0
+        let (mut hidden, complete) = self.offscreen(elements);
+        let count = matched.len() + hidden.len();
+        let mut lines = vec![if scan_complete && complete {
+            format!("Matches: {count}")
+        } else if count == 0 {
+            "Matches: unknown (incomplete read). Wait for the target element before retrying."
+                .into()
         } else {
-            matched
-                .len()
-                .saturating_sub(max_elements.unwrap_or(usize::MAX))
+            format!("Matches: at least {count} (incomplete read)")
+        }];
+        if !complete {
+            lines.push(
+                "Offscreen list search incomplete (unreadable list, row limit or time limit)."
+                    .into(),
+            );
+        }
+        let limit = if self.summary {
+            usize::MAX
+        } else {
+            max_elements.unwrap_or(usize::MAX)
         };
-        matched.truncate(matched.len() - omitted);
+        let omitted = count.saturating_sub(limit);
+        matched.truncate(limit);
+        hidden.truncate(limit - matched.len());
         for (handle, name) in windows {
             let owned: Vec<_> = matched
                 .iter()
                 .filter(|(node, _)| node.owner_handle == *handle)
                 .collect();
-            if owned.is_empty() {
+            let extra = hidden
+                .iter()
+                .filter(|r| &r.owner == handle)
+                .collect::<Vec<_>>();
+            if owned.is_empty() && extra.is_empty() {
                 continue;
             }
             lines.push(format!("window \"{name}\""));
             if self.summary {
                 let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+                if !extra.is_empty() {
+                    counts.insert("listitem", extra.len());
+                }
                 for (node, _) in &owned {
                     *counts.entry(node.control_type.as_str()).or_default() += 1;
                 }
@@ -1350,6 +1520,16 @@ impl Narrowing {
                     node.center.1
                 )
             }));
+            for HiddenRow {
+                row, name, value, ..
+            } in extra
+            {
+                lines.push(format!(
+                    "  listitem {name:?} #{}{} [offscreen]",
+                    crate::list_view::row_id(*row),
+                    shown_value(name, value)
+                ));
+            }
         }
         let mut text = lines.join("\n");
         append_element_limit_note(&mut text, omitted, max_elements);
@@ -1603,7 +1783,9 @@ fn window_status(handle: isize) -> String {
     }
 }
 
-const WINDOW_TABLE_HEADERS: &[&str] = &["Name", "Depth", "Status", "Width", "Height", "Handle"];
+const WINDOW_TABLE_HEADERS: &[&str] = &[
+    "Name", "Depth", "Status", "Width", "Height", "Handle", "PID",
+];
 
 fn window_table_row(window: &window::WindowInfo, depth: usize) -> Vec<String> {
     let status = window_status(window.handle);
@@ -1615,6 +1797,7 @@ fn window_table_row(window: &window::WindowInfo, depth: usize) -> Vec<String> {
         width.to_string(),
         height.to_string(),
         window.handle.to_string(),
+        window.pid.to_string(),
     ]
 }
 
@@ -2978,7 +3161,8 @@ fn capture_inner_with_format(
             .map(|node| (node, narrowed_covered.contains(&node.element_id)))
             .collect();
         let mut text =
-            narrowing.render(&narrowed_windows, &elements, params.max_elements) + &scan_notes;
+            narrowing.render(&narrowed_windows, &elements, complete, params.max_elements)
+                + &scan_notes;
         if let Some(line) = &screenshot_size_line {
             text += &format!("\n{line}");
         }
@@ -3169,6 +3353,27 @@ mod tests {
         )
     }
 
+    #[test]
+    fn pid_limits_title_matching_and_never_falls_back() {
+        let mut windows = vec![
+            snapshot_window(1, "Editor"),
+            snapshot_window(2, "Editor - Test"),
+            snapshot_window(3, "Dialog"),
+        ];
+        windows[2].pid = 2;
+        assert_eq!(find_window("pid:2 editor", &windows).unwrap().handle, 2);
+        assert_eq!(find_window("pid:1", &windows).unwrap().handle, 1);
+        for query in [
+            "pid:0 Editor",
+            "pid:bad Editor",
+            "pid:2",
+            "pid:9 Editor",
+            "pid:1 Dialog",
+        ] {
+            assert!(find_window(query, &windows).is_err(), "{query}");
+        }
+    }
+
     fn named_node(name: &str, control_type: &str, center: (i32, i32)) -> state::ElementNode {
         state::ElementNode {
             element_id: 0,
@@ -3217,11 +3422,33 @@ mod tests {
             narrowing.render(
                 &[(0, "Calc".to_string())],
                 &[(&equals, true), (&result, false)],
+                true,
                 None
             ),
             "Matches: 1
 window \"Calc\"
   id=7 button \"Equals\" #equalButton (1,2) [covered]"
+        );
+    }
+
+    #[test]
+    fn unread_windows_cannot_prove_zero_matches() {
+        let filter = Narrowing {
+            find: Some("unit".into()),
+            role: None,
+            summary: false,
+        };
+        assert_eq!(filter.render(&[], &[], true, None), "Matches: 0");
+        assert!(
+            filter
+                .render(&[], &[], false, None)
+                .starts_with("Matches: unknown")
+        );
+        let unit = named_node("Unit", "button", (1, 1));
+        assert!(
+            filter
+                .render(&[], &[(&unit, false)], false, None)
+                .starts_with("Matches: at least 1")
         );
     }
 
@@ -3239,6 +3466,7 @@ window \"Calc\"
             narrowing.render(
                 &[(0, "Calc".to_string())],
                 &[(&one, false), (&two, false)],
+                true,
                 None
             ),
             "Matches: 2
@@ -3261,6 +3489,7 @@ window \"Calc\"
         let text = narrowing.render(
             &[(0, "Calc".to_string())],
             &[(&one, false), (&two, false)],
+            true,
             Some(1),
         );
         assert!(

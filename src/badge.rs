@@ -9,7 +9,6 @@
 //! over the badges of other processes already there. Like the input border, it is excluded from capture, transparent to
 //! the mouse, and never takes focus.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Mutex, OnceLock};
@@ -219,22 +218,9 @@ pub fn begin(tool: &str) -> BadgeGuard {
     BadgeGuard { shown: true }
 }
 
-thread_local! {
-    static TARGET: Cell<isize> = const { Cell::new(0) };
-}
-
-/// The window the call on this thread last acted on, forgetting it; 0 when it
-/// named none since.
-pub(crate) fn take_target() -> isize {
-    TARGET.with(|target| target.replace(0))
-}
-
 /// Moves the badge onto `window`, the window a call is acting on. Does nothing
-/// but note it ([`take_target`]) while no call shows the badge.
+/// while no call shows the badge.
 pub fn set_target(window: isize) {
-    if window != 0 {
-        TARGET.with(|target| target.set(window));
-    }
     if window == 0 || ACTIVE.load(Ordering::SeqCst) == 0 {
         return;
     }

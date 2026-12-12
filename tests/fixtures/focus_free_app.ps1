@@ -167,6 +167,9 @@ public class FocusFreeForm : Form {
                 TextBox name = new TextBox { AccessibleName = "Box name", Width = 140 };
                 Button press = new Button { Text = "Press", Top = 40 };
                 press.Click += delegate { status.Text = "box " + name.Text; box.Close(); };
+                Button ask = new Button { Text = "Ask box", Top = 70 };
+                ask.Click += delegate { status.Text = "asked " + MessageBox.Show(box, "Sure?", "Box question", MessageBoxButtons.OKCancel); };
+                box.Controls.Add(ask);
                 box.Controls.Add(name);
                 box.Controls.Add(press);
             });

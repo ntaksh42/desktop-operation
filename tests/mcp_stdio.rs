@@ -14,6 +14,32 @@ fn assert_tool_error(response: &Value, expected_text: &str) {
 }
 
 #[test]
+fn sequence_reports_a_failed_readback_separately_from_delivery() {
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let window = "pid:4294967295 KVS-Missing-Window";
+    let response = server.call_tool(2, "Sequence", json!({"steps":[
+        {"tool":"Pause","ms":0,"verify":{"window":window,"find":"Model","role":"treeitem","count":0,"timeout":0.3}},
+        {"tool":"Pause","ms":0}
+    ]}));
+    assert_tool_error(&response, "steps 2-2 were not run");
+    let data = &response["result"]["structuredContent"];
+    assert_eq!(data["disposition"], "not_delivered");
+    let check = &data["verifications"][0];
+    assert_eq!(check["step"], 1);
+    assert_eq!(check["passed"], false);
+    assert_eq!(check["expected_count"], 0);
+    assert!(check["last_complete_count"].is_null());
+    assert_eq!(check["window"], window);
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Window not found")
+    );
+}
+
+#[test]
 fn mcp_contract_reports_failures_and_rejects_invalid_requests() {
     let mut server = McpServer::spawn("App,Click");
 

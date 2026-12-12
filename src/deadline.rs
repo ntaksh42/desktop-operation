@@ -24,8 +24,6 @@ pub struct Call {
     abandoned: AtomicBool,
     /// Processes the call reads or acts on.
     involved: Mutex<Vec<u32>>,
-    /// Dialogs the caller said the call would open, which end no wait.
-    expected: Mutex<Vec<isize>>,
     /// Whether the caller let the call bring windows to the front.
     headed: AtomicBool,
     /// What a call that reports its actions ([`track_sending`]) has sent.
@@ -151,40 +149,6 @@ pub fn involve(pid: u32) {
     }
 }
 
-/// Notes that the caller said the call this thread runs would open the window
-/// `handle`, and goes on to act on it: a dialog, but no reason to stop.
-pub fn expect_dialog(handle: isize) {
-    if let Some(call) = current() {
-        call.expected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(handle);
-    }
-}
-
-/// Whether a process `call` involves shows a dialog that was not open before
-/// it and that it does not expect.
-async fn shows_dialog(call: &Arc<Call>, open_before: &[isize]) -> bool {
-    let involved = call
-        .involved
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    if involved.is_empty() {
-        return false;
-    }
-    let mut except = open_before.to_vec();
-    except.extend(
-        call.expected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter(),
-    );
-    tokio::task::spawn_blocking(move || crate::win32_tree::has_dialog(&involved, &except))
-        .await
-        .unwrap_or(false)
-}
-
 /// Processes found showing a dialog when a call was abandoned, by call, and
 /// the calls that have ended. Guarded together so that a call ending as it is
 /// abandoned leaves no process behind.
@@ -273,7 +237,6 @@ pub async fn run_watched<R: Send + 'static>(
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         abandoned: AtomicBool::new(false),
         involved: Mutex::new(Vec::new()),
-        expected: Mutex::new(Vec::new()),
         headed: AtomicBool::new(false),
         progress: Mutex::new(None),
     });
@@ -314,7 +277,19 @@ pub async fn run_watched<R: Send + 'static>(
             Ok(Err(error)) => return Outcome::Panicked(error.to_string()),
             Err(_) if tokio::time::Instant::now() >= deadline => break Waited::Limit(limit),
             Err(_) => {
-                if shows_dialog(&call, &open_before).await {
+                let involved = call
+                    .involved
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let open_before = open_before.clone();
+                let blocked = !involved.is_empty()
+                    && tokio::task::spawn_blocking(move || {
+                        crate::win32_tree::has_dialog(&involved, &open_before)
+                    })
+                    .await
+                    .unwrap_or(false);
+                if blocked {
                     // The call may have done its part already and be reading
                     // the window after it, which the dialog does not hold up:
                     // its own answer says more than one read from outside.
@@ -322,12 +297,7 @@ pub async fn run_watched<R: Send + 'static>(
                     match tokio::time::timeout_at(finish, &mut task).await {
                         Ok(Ok(result)) => return Outcome::Done(result),
                         Ok(Err(error)) => return Outcome::Panicked(error.to_string()),
-                        // A step that waited for the dialog may have found it
-                        // meanwhile, and said so.
-                        Err(_) if shows_dialog(&call, &open_before).await => {
-                            break Waited::Dialog(started.elapsed());
-                        }
-                        Err(_) => {}
+                        Err(_) => break Waited::Dialog(started.elapsed()),
                     }
                 }
             }
@@ -347,8 +317,9 @@ pub async fn run_watched<R: Send + 'static>(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let headed = call.headed.load(Ordering::Relaxed);
-    let read =
-        tokio::task::spawn_blocking(move || Stall::read(waited, sent, id, &involved, headed));
+    let read = tokio::task::spawn_blocking(move || {
+        Stall::read(waited, sent, id, &involved, headed, &open_before)
+    });
     let stall = match tokio::time::timeout(READ_LIMIT, read).await {
         Ok(Ok(stall)) => stall,
         _ => Stall::without_dialogs(waited, sent),
@@ -367,6 +338,8 @@ enum Waited {
 
 /// What the desktop showed when a call was abandoned.
 pub struct Stall {
+    /// A new progress dialog corroborates delivery, not completion.
+    pub processing: bool,
     pub text: String,
     /// A picture of the first dialog found.
     pub png: Option<Vec<u8>>,
@@ -374,9 +347,50 @@ pub struct Stall {
     pub sent: Option<Sent>,
 }
 
+fn processing_title<'a>(
+    sent: Option<Sent>,
+    dialogs: &'a [crate::win32_tree::Dialog],
+    involved: &[u32],
+    before: &[isize],
+) -> Option<&'a str> {
+    if sent != Some(Sent::Delivered) {
+        return None;
+    }
+    let mut new = dialogs
+        .iter()
+        .filter(|d| involved.contains(&d.pid) && !before.contains(&d.handle));
+    let dialog = new.next()?;
+    if new.next().is_some() || !dialog.buttons.is_empty() {
+        return None;
+    }
+    // A buttonless window alone could also be a custom prompt.
+    let title = dialog.title.trim();
+    let lower = title.to_lowercase();
+    [
+        "処理中",
+        "適用中",
+        "保存中",
+        "読み込み中",
+        "書き込み中",
+        "processing",
+        "applying changes",
+        "saving",
+        "loading",
+    ]
+    .iter()
+    .any(|suffix| {
+        lower
+            .trim_end_matches(['.', '…'])
+            .trim_end()
+            .ends_with(suffix)
+    })
+    .then_some(title)
+}
+
 impl Stall {
     fn without_dialogs(waited: Waited, sent: Option<Sent>) -> Self {
         Self {
+            processing: false,
             text: format!(
                 "{} No dialog was found; Screenshot shows what the application is doing.",
                 lead(waited, sent)
@@ -389,7 +403,14 @@ impl Stall {
     /// Reads the dialogs the call may wait on. Only a `headed` call's window
     /// is brought to the front for a picture; otherwise the caller is told
     /// how to look at it.
-    fn read(waited: Waited, sent: Option<Sent>, call: u64, involved: &[u32], headed: bool) -> Self {
+    fn read(
+        waited: Waited,
+        sent: Option<Sent>,
+        call: u64,
+        involved: &[u32],
+        headed: bool,
+        open_before: &[isize],
+    ) -> Self {
         let dialogs = crate::win32_tree::dialogs(Duration::from_millis(700));
         stall(call, dialogs.iter().map(|dialog| dialog.pid));
         if dialogs.is_empty() {
@@ -401,9 +422,20 @@ impl Stall {
             };
             let (look, png) = picture(window.handle, &window.title, headed);
             return Self {
+                processing: false,
                 text: format!("{} No dialog was found. {look}", lead(waited, sent)),
                 png,
                 sent,
+            };
+        }
+        if let Some(title) = processing_title(sent, &dialogs, involved, open_before) {
+            return Self {
+                processing: true,
+                sent,
+                png: None,
+                text: format!(
+                    "Action delivered. The application showed a progress dialog ({title}). Completion is unverified. Do not repeat the action; check the result with WaitFor or Snapshot."
+                ),
             };
         }
         let mut text = lead(waited, sent);
@@ -445,7 +477,12 @@ impl Stall {
         let (look, png) = picture(dialog.handle, &dialog.title, headed);
         text.push('\n');
         text.push_str(&look);
-        Self { text, png, sent }
+        Self {
+            text,
+            png,
+            sent,
+            processing: false,
+        }
     }
 }
 
@@ -517,6 +554,33 @@ fn lead(waited: Waited, sent: Option<Sent>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_needs_delivery_and_a_new_buttonless_dialog_of_the_target() {
+        let mut dialogs = [crate::win32_tree::Dialog {
+            handle: 5,
+            pid: 7,
+            title: "変更の適用中".into(),
+            text: String::new(),
+            buttons: vec![],
+        }];
+        let sent = Some(Sent::Delivered);
+        assert_eq!(
+            processing_title(sent, &dialogs, &[7], &[]),
+            Some("変更の適用中")
+        );
+        assert_eq!(
+            processing_title(Some(Sent::Unknown), &dialogs, &[7], &[]),
+            None
+        );
+        assert_eq!(processing_title(sent, &dialogs, &[8], &[]), None);
+        assert_eq!(processing_title(sent, &dialogs, &[7], &[5]), None);
+        dialogs[0].buttons.push("OK".into());
+        assert_eq!(processing_title(sent, &dialogs, &[7], &[]), None);
+        dialogs[0].buttons.clear();
+        dialogs[0].title = "Confirm".into();
+        assert_eq!(processing_title(sent, &dialogs, &[7], &[]), None);
+    }
 
     #[test]
     fn limits_read_as_seconds() {
@@ -713,7 +777,6 @@ mod tests {
             id: u64::MAX,
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
-            expected: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
             progress: Mutex::new(None),
         };
@@ -725,7 +788,6 @@ mod tests {
             id: u64::MAX - 1,
             abandoned: AtomicBool::new(true),
             involved: Mutex::new(Vec::new()),
-            expected: Mutex::new(Vec::new()),
             headed: AtomicBool::new(false),
             progress: Mutex::new(None),
         };

@@ -80,8 +80,7 @@ pub(crate) fn resolve() -> Result<isize, String> {
         let Some(opened) = opened.as_ref() else {
             return Err(format!(
                 "{REFERENCE} names no window: it is the one that an earlier step of the same \
-                 Sequence opened, with opens_window=true, in the application it acted on or in \
-                 front"
+                 Sequence opened with opens_window=true"
             ));
         };
         if !window::is_shown(opened.handle) || window::process_id(opened.handle) != opened.pid {

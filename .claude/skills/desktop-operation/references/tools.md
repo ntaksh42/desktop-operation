@@ -75,7 +75,13 @@ Records the screen, displays, or one window to an animated GIF. Two calls: `star
 
 `stop` returns the saved path, GIF size, frame count, duration and file size. The GIF is downscaled by `min(1280/w, 720/h, WINDOWS_MCP_SCREENSHOT_SCALE, 1.0)`, has no mouse cursor, and merges unchanged frames, so an idle stretch costs no space. One recording at a time. A `Recording Warning:` line means every frame was black — see the `Screenshot Warning` note above.
 
+### Process targeting
+
+Use `window="pid:1234 Editor"` to restrict a title search to one process. Use `pid:1234` alone only for a process with one titled window. Title matching in this mode is a case-insensitive substring with exact names preferred. Ambiguous targets fail. Snapshot window tables include PID. The same selector works in InvokeElement, Screenshot, Menu, and WaitFor's window_name. Window existence waits accept any matching title in the specified PID.
+
 ### Snapshot
+
+A nonempty `find` also searches exposed Windows list views without scrolling (up to 500 rows total within a 400 ms search budget). Matching hidden rows appear as `[offscreen]` without ids. Use InvokeElement with the exact name to reveal and act. Counts include those rows. An incomplete offscreen scan is marked.
 
 UI accessibility tree with element ids and semantic actions.
 
@@ -113,6 +119,10 @@ Errors (not empty results) when the focused element does not support TextPattern
 ## Element actions
 
 ### InvokeElement
+
+On a visible lookup miss, specify an exact row name in `find` with `role="listitem"` or no role. For standard Windows list views with visible rows, it checks up to 500 rows total within a 400 ms search budget, reveals a unique match and rechecks it before acting. A visible list row matched by name also gets checked for offscreen duplicates. Exact names take priority over substrings. For repeated settings, read the row values with Snapshot and choose a visible element id from the correct section. Offscreen rows show values but have no actionable element id. Incomplete reads report an unknown count or a lower bound. After window_open, wait for element_enabled when a new editor takes time to initialize.
+
+For a single delivered action, `status="processing"` means a new progress dialog appeared and completion is unknown. Do not repeat the action. Check the result with WaitFor or Snapshot.
 
 | param | type | default | notes |
 |---|---|---|---|
@@ -219,20 +229,27 @@ With `headed`, `labels` entries validate their Snapshot target (window, process,
 
 ### Sequence
 
+Use `verify` after a step to check a fresh observation without repeating the action. Give a window and either a Snapshot-style find with exact count (optional role), a title_excludes substring, or both. Timeout defaults to 10 seconds (max 120). Runs after until. A failed check stops the batch. Read structuredContent.verifications for the result of each check and the last complete count. Delivery describes the action separately. Use a stable window selector that still matches after saving.
+
+- `{"tool":"InvokeElement","window":"pid:1234 Editor","find":"OK","verify":{"window":"pid:1234 Main","role":"treeitem","find":"Model-X","count":1}}`
+- `{"tool":"Menu","window":"pid:1234 Main","path":["File","Save"],"verify":{"window":"pid:1234 Main","title_excludes":"*"}}`
+
+Use a Menu step to follow 2–10 exact menu item names in one call, e.g. `{"tool":"Menu","window":"Editor","path":["File","Save"]}`. Each level is read after opening the previous one. A missing or ambiguous item stops the batch.
+
 | param | type | default | notes |
 |---|---|---|---|
 | steps | [{tool, ...params, until?, opens_window?}] | | 1–100 steps run in order |
 | pause_ms | int? | 0 | wait after each step but the last, at most 10000; prefer `opens_window` / `until` |
 
-Each step names a tool in `tool` and puts that tool's parameters beside it: `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `InvokeElement`, `WaitFor`, `Snapshot`, `Screenshot`, `Keys` (`{"tool": "Keys", "text": "abc
+Each step names a tool in `tool` and puts that tool's parameters beside it: `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `InvokeElement`, `Menu`, `WaitFor`, `Snapshot`, `Screenshot`, `Keys` (`{"tool": "Keys", "text": "abc
 "}`: types into whatever has the keyboard focus; needs `headed`; a line break is Enter, a tab is Tab), or `Pause` (`{"tool": "Pause", "ms": 200}`). `headed` is given once for the whole call. Steps run under one input lock, so no other call's input lands between them.
 
 What a step can wait for before the next one runs:
 
-- `opens_window: true` waits up to 3 s for a window that was not shown before the step, titled or not (an input box, drop-down or dialog it opens), preferring one in front or of the application the step went to, and until the window in front has stayed the same for 120 ms.
+- `opens_window: true` waits up to 3 s for a window that was not shown before the step, titled or not (an input box, drop-down or dialog it opens), visible for 120 ms in the target process. To match by title instead (including another process), supply an `until` window_open or active_window condition.
 - `until: {...WaitFor parameters}` waits for a window or text, as WaitFor does.
 
-After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (`window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
+After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (also in Menu and `verify`, and as `window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
 
 ```json
 {"steps": [
@@ -243,7 +260,7 @@ After an `opens_window` step, later steps of the same call name that window with
 ```
 
 - `find` / `role` look only in that window and popups shown since, and wait up to 3 s for a control that is not there yet. Several that fit are listed and nothing is done, as usual.
-- Nothing runs when no earlier step has `opens_window`. The batch stops when the window has closed, or when the only new window belonged to another application.
+- Nothing runs when no earlier step has `opens_window`. The batch stops when the window has closed.
 - Click, Move and Keys take no `window`; WaitFor's `window_open` and `active_window` do not take `@opened`.
 
 The batch stops at the first step that fails or whose wait does not hold, before a mouse or keyboard step whose window waits on a dialog (nothing is sent), and after a step that brings up a dialog nobody waited for. A window the batch waited for, or one with the same title, does not count as such a dialog.
