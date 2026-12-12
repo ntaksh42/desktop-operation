@@ -36,7 +36,7 @@ Every tool call costs a model round trip, far more than the call itself (0.1–0
    - `InvokeElement` with `element_id` / `element_ids` — activates controls via UIA patterns (`Invoke` / `Select` / `Toggle` / `ExpandCollapse` / `LegacyIAccessible`) with no screen coordinates. `action="check"`, `"uncheck"`, `"expand"`, and `"collapse"` are idempotent no-ops when already in that state. `action="double_click"` double-clicks a row or picture that does something only when double-clicked (a parts list that adds to a layout), still in the background.
    - `Type` / `Click` / `Scroll` with an element id as `label` (preferred) or raw `loc=[x, y]`; `MultiEdit` / `MultiSelect` with plural `labels` or `locs`.
 4. **Read the result from the action response**, not from another observation. `InvokeElement` reports read-back state, newly opened windows, new text, and newly appeared controls with ready-to-use ids (`New controls` in text, `new_elements` in `structuredContent`). `Type` reads back what the field now holds.
-5. **Synchronize** only for delayed effects: pass `wait_for="Saved"` or `wait_for_gone="Loading"` directly on `InvokeElement`, or call `WaitFor` (returns as soon as its condition holds). Avoid `Wait`, which always sleeps its full duration.
+5. **Synchronize** only for delayed effects: pass `wait_for="Saved"` or `wait_for_gone="Loading"` directly on `InvokeElement`, or call `WaitFor` (returns as soon as its condition holds). For a new result dialog, use `wait_for_window="Result", wait_timeout=30` on one `InvokeElement` action. Inspect the result before continuing. If Sequence stops at a dialog, check the reported focus and delivery before sending any more keys. Avoid `Wait`, which always sleeps its full duration.
 
 ## App notes
 

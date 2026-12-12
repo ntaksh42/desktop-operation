@@ -206,11 +206,7 @@ impl Step {
             Self::Snapshot(params) => snapshot::scan_budget_ms(params) as f64 / 1000.0,
             // Capturing and encoding a large window takes about a second.
             Self::Screenshot(_) => 2.0,
-            Self::InvokeElement(params)
-                if params.wait_for.is_some() || params.wait_for_gone.is_some() =>
-            {
-                params.wait_timeout.unwrap_or(10.0)
-            }
+            Self::InvokeElement(params) if params.has_wait() => params.wait_timeout.unwrap_or(10.0),
             _ => 0.0,
         }
     }
@@ -220,6 +216,7 @@ impl Step {
         self,
         pictures: &mut Vec<(Vec<u8>, &'static str)>,
         wait_for_cell: bool,
+        known: &mut HashSet<isize>,
     ) -> Result<String, String> {
         match self {
             Self::Click(params) => click::click(params),
@@ -228,7 +225,13 @@ impl Step {
             Self::Scroll(params) => scroll::scroll(params),
             Self::Move(params) => move_mouse::move_mouse(params),
             Self::Shortcut(params) => shortcut::shortcut(params),
-            Self::InvokeElement(params) => invoke_element::invoke_element(params),
+            Self::InvokeElement(params) => {
+                let (message, matched) = invoke_element::invoke_and_wait(params)?;
+                if let Some(handle) = matched {
+                    known.insert(handle);
+                }
+                Ok(message)
+            }
             Self::Menu { window, path } => invoke_element::menu(&window, &path),
             Self::WaitFor(params) => wait_for::wait_for(params),
             Self::Snapshot(params) => {
@@ -540,7 +543,7 @@ impl SequenceParams {
                 || spec.opens_window == Some(true)
                 || matches!(spec.step, Step::WaitFor(_))
                 || matches!(&spec.step, Step::InvokeElement(p)
-                    if p.wait_for.is_some() || p.wait_for_gone.is_some())
+                    if p.has_wait())
         })
     }
 
@@ -557,6 +560,57 @@ impl SequenceParams {
 
 fn visible_before_step(windows: Vec<window::WindowInfo>) -> HashSet<(u32, isize)> {
     windows.into_iter().map(|w| (w.pid, w.handle)).collect()
+}
+
+// Report where keys would land without reading text or moving focus.
+fn input_hint(dialog: &window::WindowInfo) -> String {
+    let fallback = || {
+        format!(
+            "Snapshot it with window=\"pid:{} {}\". Check the input target before sending keys.",
+            dialog.pid, dialog.title
+        )
+    };
+    let active = window::foreground_handle();
+    if active == 0
+        || window::process_id(active) != dialog.pid
+        || (active != dialog.handle
+            && window::owner_of(dialog.handle) != Some(active)
+            && !window::owned_by(active, dialog.handle))
+    {
+        return fallback();
+    }
+    let Some(edit) =
+        crate::native::thread_focus(windows::Win32::Foundation::HWND(active as *mut _))
+    else {
+        return fallback();
+    };
+    let handle = edit.0 as isize;
+    let class = crate::win32_tree::class_name(edit);
+    if !is_edit_class(&class)
+        || !window::is_enabled(handle)
+        || !window::is_shown(handle)
+        || window::root_window(handle) != active
+        || window::foreground_handle() != active
+    {
+        return fallback();
+    }
+    let Some((x, y, width, height)) =
+        window::get_window_rect(handle).filter(|&(_, _, w, h)| w > 0 && h > 0)
+    else {
+        return fallback();
+    };
+    format!(
+        "Keyboard focus: edit in {} at ({x},{y}), {width}x{height}, pid {}. Verify this field before continuing with Keys.",
+        describe(active),
+        dialog.pid
+    )
+}
+
+fn is_edit_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("edit")
+        || class
+            .to_ascii_lowercase()
+            .starts_with("windowsforms10.edit.")
 }
 
 /// Windows that hold their owner until answered: titled windows whose owner
@@ -774,7 +828,10 @@ pub(crate) fn run_steps(
         let input = step.input_target();
         if let Some(target) = input.filter(|&target| target != 0 && !window::is_enabled(target)) {
             let (waits_on, others) = match window::owned_dialog_of(target) {
-                Some(dialog) => (format!(" on dialog \"{}\"", dialog.title), String::new()),
+                Some(dialog) => (
+                    format!(" on dialog \"{}\"", dialog.title),
+                    format!(" {}", input_hint(&dialog)),
+                ),
                 None => (String::new(), window::other_windows_taking_input(target)),
             };
             if crate::delivery::attempts() > 0 {
@@ -784,7 +841,7 @@ pub(crate) fn run_steps(
                 &mut lines,
                 number,
                 format!(
-                    "{number}. {name} not run: its window waits{waits_on} and takes no input. Answer or close it first.{others} {}",
+                    "{number}. {name} not run: its window waits{waits_on} and takes no input. {}{others}",
                     crate::semantic::NOT_SENT
                 ),
             );
@@ -798,7 +855,7 @@ pub(crate) fn run_steps(
         });
         let sent_before = crate::delivery::attempts();
         let mut acted_ms = None;
-        let mut report = match step.run(pictures, wait_for_cell == Some(true)) {
+        let mut report = match step.run(pictures, wait_for_cell == Some(true), &mut known) {
             Ok(report) => report,
             Err(error) => {
                 // The disposition reads an error as about the last action
@@ -938,8 +995,9 @@ opened window {}.",
         }
         if let Some(dialog) = opened.first() {
             let note = format!(
-                "{line}\n   It brought up dialog \"{}\", which holds its window until answered. Snapshot it with window=\"{}\". {WAS_SENT}",
-                dialog.title, dialog.title
+                "{line}\n   It brought up dialog \"{}\", which holds its window until answered. {WAS_SENT} {}",
+                dialog.title,
+                input_hint(dialog)
             );
             if number < total {
                 return stop(&mut lines, number, note);
@@ -964,6 +1022,23 @@ fn indent(report: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_wait_gets_its_own_time_and_dialog_grace() {
+        let params = parse(
+            serde_json::json!({"steps":[{"tool":"InvokeElement","element_id":1,"wait_for_window":"変換結果","wait_timeout":18.0}]}),
+        );
+        assert!(params.waits_for_ui());
+        assert_eq!(params.extra_seconds(), 18.0);
+    }
+
+    #[test]
+    fn focus_hint_only_identifies_edit_controls() {
+        assert!(is_edit_class("Edit"));
+        assert!(is_edit_class("WindowsForms10.EDIT.app.0.123"));
+        assert!(!is_edit_class("WindowsForms10.BUTTON.app.0.123"));
+        assert!(!is_edit_class("FakeModalSupportForm"));
+    }
 
     fn parse(value: serde_json::Value) -> SequenceParams {
         serde_json::from_value(value).expect("parameters parse")

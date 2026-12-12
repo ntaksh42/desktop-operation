@@ -131,7 +131,8 @@ For a single delivered action, `status="processing"` means a new progress dialog
 | action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse / double_click; check, uncheck, expand and collapse do nothing when the element is already so. `double_click` is for a row or picture that acts only when double-clicked, such as a parts list that adds the part to a layout: it selects the row when it can, then posts the double-click message and the release to the window under the element's center. It does not move the cursor, and sends no press first, because a list that gets a posted press starts a drag. A window whose class does not take double-clicks is refused |
 | wait_for | string? | null | then wait until the application shows this text |
 | wait_for_gone | string? | null | then wait until it no longer does |
-| wait_timeout | float | 10.0 | `0 < wait_timeout ≤ 120`; single shared deadline across `wait_for` and `wait_for_gone` |
+| wait_for_window | string? | null | wait for a new window in the target process by case-insensitive title substring (one action only). Existing windows do not count. Check the dialog text for success or failure. |
+| wait_timeout | float | 10.0 | `0 < wait_timeout ≤ 120`; shared by `wait_for_window`, `wait_for` and `wait_for_gone`, in that order |
 | find | string? | null | instead of an id: the control whose name or automation id contains this text; an exact match wins. Refused with the candidates' ids when several fit |
 | role | string? | null | control type for find, or alone |
 | window | string? | null | fuzzy title for find and role; defaults to the latest Snapshot's window |

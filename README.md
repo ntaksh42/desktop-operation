@@ -53,6 +53,8 @@ cargo build --release
 cargo run --release
 ```
 
+The MCP initialize response identifies the running executable in `serverInfo.version` as `<exact tag or package version-dev>+<commit>[.dirty].<profile>`. Builds without Git metadata use `unknown` for the commit.
+
 Use the release profile for desktop automation. Debug builds are substantially
 slower when resizing and encoding 4K screenshots.
 

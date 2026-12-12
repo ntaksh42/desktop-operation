@@ -453,14 +453,17 @@ fn a_dialog_neither_blocks_the_call_nor_keeps_the_foreground() {
         let started = Instant::now();
         let message = invoke_element::invoke_element(InvokeElementParams {
             element_id: Some(app.id("button", button)),
+            wait_for_window: (button == "Ask later").then(|| dialog.to_uppercase()),
             wait_for: Some("Accept".to_string()),
             ..Default::default()
         })
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "{message}");
-        if button == "Ask" {
-            assert!(message.contains(&dialog), "{message}");
-        }
+        assert!(
+            message.contains(&dialog)
+                && (button == "Ask" || message.contains("Observed new window")),
+            "{message}"
+        );
         // The window behind the dialog takes no input, and the pattern call
         // would go through all the same.
         let error = press(press_button).unwrap_err();
@@ -476,6 +479,26 @@ fn a_dialog_neither_blocks_the_call_nor_keeps_the_foreground() {
         press(app.id("button", "Accept")).unwrap();
         app.wait("answered OK");
     }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_window_wait_ignores_the_existing_target_and_never_repeats_a_press() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Existing Window");
+    app.snapshot();
+    let error = invoke_element::invoke_element(InvokeElementParams {
+        element_id: Some(app.id("button", "Press")),
+        wait_for_window: Some(app.title.clone()),
+        wait_timeout: Some(0.3),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        error.contains("Timed out waiting for a new window") && error.contains("sent=yes"),
+        "{error}"
+    );
+    app.wait("pressed 1");
 }
 
 #[test]

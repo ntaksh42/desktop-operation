@@ -232,7 +232,7 @@ pub struct DesktopOperationServer;
 impl DesktopOperationServer {
     #[tool(
         name = "InvokeElement",
-        description = "Acts on UI element ids from a retained Snapshot through UI Automation: no mouse, no keyboard, no focus, and it works on windows behind others or minimized. Prefer it over Click. action defaults to auto (press, select, toggle or expand, whichever the element offers); check, uncheck, expand and collapse do nothing when the element is already so; double_click selects a row and posts a double-click to the window under it, for lists and canvases that act only on one. Pass element_ids to act on several in order in one call (e.g. calculator buttons 8, multiply, 9, equals). Without a Snapshot, pass find (name or automation id) and/or role, with window (pid:<id> plus optional title for process targeting), to act on the one control they name; when several fit, nothing is done and their ids are listed. On a miss, a unique exact name in a standard Windows list can be scrolled into view. A delivered action still showing progress may return status=processing; check its result before continuing. The response gives the state read back, any window that opened, the text that appeared since the window was last captured, and the controls that appeared with their ids (new_elements), which can be acted on at once, so a follow-up Snapshot is rarely needed; set report_text=false to skip that read and the new_elements list. A window the action opened has its controls listed too, each with the window it belongs to. wait_for / wait_for_gone wait for a result in the same call. When it fails, elements[].sent (yes/no/unknown) says which actions reached the application: repeat only those with no. Other applications can be acted on while one call waits."
+        description = "Acts on UI element ids from a retained Snapshot through UI Automation: no mouse, no keyboard, no focus, and it works on windows behind others or minimized. Prefer it over Click. action defaults to auto (press, select, toggle or expand, whichever the element offers); check, uncheck, expand and collapse do nothing when the element is already so; double_click selects a row and posts a double-click to the window under it, for lists and canvases that act only on one. Pass element_ids to act on several in order in one call (e.g. calculator buttons 8, multiply, 9, equals). Without a Snapshot, pass find (name or automation id) and/or role, with window (pid:<id> plus optional title for process targeting), to act on the one control they name; when several fit, nothing is done and their ids are listed. On a miss, a unique exact name in a standard Windows list can be scrolled into view. A delivered action still showing progress may return status=processing; check its result before continuing. The response gives the state read back, any window that opened, the text that appeared since the window was last captured, and the controls that appeared with their ids (new_elements), which can be acted on at once, so a follow-up Snapshot is rarely needed; set report_text=false to skip that read and the new_elements list. A window the action opened has its controls listed too, each with the window it belongs to. wait_for / wait_for_gone wait for a result in the same call. wait_for_window waits for a newly opened window of the same process by title substring, with wait_timeout in seconds. When it fails, elements[].sent (yes/no/unknown) says which actions reached the application: repeat only those with no. Other applications can be acted on while one call waits."
     )]
     async fn invoke_element(
         &self,
@@ -240,7 +240,7 @@ impl DesktopOperationServer {
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("InvokeElement");
         // Other applications can be acted on while this one's answer is awaited.
-        let waits = params.params.wait_for.is_some() || params.params.wait_for_gone.is_some();
+        let waits = params.params.has_wait();
         let limit = limit_after(if waits {
             params.params.wait_timeout.unwrap_or(10.0)
         } else {
@@ -844,25 +844,35 @@ impl DesktopOperationServer {
     }
 }
 
-// `name` must be set explicitly: rmcp's default `Implementation::from_build_env()`
-// bakes in `env!("CARGO_CRATE_NAME")` from rmcp's own build, not this crate's,
-// so the server would otherwise report itself as "rmcp".
-#[tool_handler(
-    name = "desktop-operation",
-    instructions = "Windows desktop automation MCP server. It works in the background: tools act through \
+#[tool_handler]
+impl ServerHandler for DesktopOperationServer {
+    fn get_info(&self) -> rmcp::model::ServerInfo {
+        rmcp::model::ServerInfo::new(rmcp::model::ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new("desktop-operation", env!("DESKTOP_OPERATION_VERSION")))
+            .with_instructions("Windows desktop automation MCP server. It works in the background: tools act through \
                     UI Automation, without moving the mouse, pressing keys or taking focus from the \
                     person at the computer. Work like this: Snapshot with window=<title> (summary, \
                     find or role keep it short), then InvokeElement or Type with the ids it lists, \
                     with wait_for when a result takes time. Windows need not be in front. Pass \
                     headed=true only for what has no such route, and only when the user agreed to \
-                    it. When an error says the action may have taken effect, look before repeating."
-)]
-impl ServerHandler for DesktopOperationServer {}
+                    it. When an error says the action may have taken effect, look before repeating.".to_string())
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn initialize_identifies_the_running_build() {
+        let info = DesktopOperationServer.get_info();
+        assert_eq!(info.server_info.name, "desktop-operation");
+        assert_eq!(info.server_info.version, env!("DESKTOP_OPERATION_VERSION"));
+        assert!(info.server_info.version.contains('+'));
+        assert!(info.capabilities.tools.is_some());
+        assert!(info.instructions.unwrap().contains("Snapshot"));
+    }
 
     #[test]
     fn an_action_answers_with_its_report_as_data() {

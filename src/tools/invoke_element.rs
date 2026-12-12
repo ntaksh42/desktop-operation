@@ -48,7 +48,10 @@ pub struct InvokeElementParams {
     /// After acting, wait until the application no longer shows this text, such
     /// as "Loading".
     pub wait_for_gone: Option<String>,
-    /// Longest to wait for `wait_for` and `wait_for_gone`, in seconds (up to
+    /// Wait for a new window in the target process whose title contains this
+    /// string (case-insensitive). One action only. Does not dismiss the window.
+    pub wait_for_window: Option<String>,
+    /// Shared deadline for the requested waits, in seconds (up to
     /// 120). Defaults to 10.
     pub wait_timeout: Option<f64>,
     /// Instead of an id: the control whose name or automation id is this text
@@ -62,6 +65,12 @@ pub struct InvokeElementParams {
     /// Fuzzy title of the window find and role look in. Defaults to the
     /// window of the latest Snapshot.
     pub window: Option<String>,
+}
+
+impl InvokeElementParams {
+    pub(crate) fn has_wait(&self) -> bool {
+        self.wait_for.is_some() || self.wait_for_gone.is_some() || self.wait_for_window.is_some()
+    }
 }
 
 /// A candidate with what tells it from others of the same name: its
@@ -474,6 +483,7 @@ fn validate_fallback(
 #[derive(Debug)]
 pub struct Outcome {
     pub ok: bool,
+    pub(crate) matched_window: Option<isize>,
     pub message: String,
     pub data: serde_json::Value,
     pub disposition: Disposition,
@@ -484,6 +494,7 @@ impl Outcome {
     fn refused(message: String) -> Self {
         Self {
             ok: false,
+            matched_window: None,
             data: json!({"outcome": "refused", "message": message, "elements": []}),
             message,
             disposition: Disposition::NotDelivered,
@@ -531,12 +542,18 @@ struct Wait {
 /// per button and another for the Snapshot that would only confirm it: a
 /// calculator's "8 × 9 =" is one call that answers with "72".
 pub fn invoke_element(params: InvokeElementParams) -> Result<String, String> {
+    invoke_and_wait(params).map(|(message, _)| message)
+}
+
+pub(super) fn invoke_and_wait(
+    params: InvokeElementParams,
+) -> Result<(String, Option<isize>), String> {
     let outcome = match act(params) {
         Ok(acted) => acted.observe(),
         Err(refused) => refused,
     };
     if outcome.ok {
-        Ok(outcome.message)
+        Ok((outcome.message, outcome.matched_window))
     } else {
         Err(outcome.message)
     }
@@ -686,6 +703,8 @@ pub struct Acted {
     titles_before: Vec<String>,
     waits: Vec<Wait>,
     wait_timeout: Duration,
+    window_title: Option<String>,
+    matched_window: Option<isize>,
     text_poll_budget: Option<Duration>,
     closure: Option<ClosureWatch>,
     /// Controls the action brought up, with ids kept for acting on them.
@@ -754,6 +773,14 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut ids: Vec<u64> = params.element_id.into_iter().collect();
     if let Some(more) = params.element_ids {
         ids.extend(more.into_list()?);
+    }
+    let window_title = params.wait_for_window.map(|s| s.trim().to_string());
+    if window_title.as_ref().is_some_and(String::is_empty)
+        || (window_title.is_some() && ids.len() > 1)
+    {
+        return Err(format!(
+            "wait_for_window requires a nonblank title and a single action. {NOT_SENT}"
+        ));
     }
     let by_name = has_named_target(params.find.as_deref(), params.role.as_deref())?;
     if by_name && !ids.is_empty() {
@@ -877,6 +904,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         let measure = index == 0
             && text_poll_budget.is_some()
             && waits.is_empty()
+            && window_title.is_none()
             && closure_before.is_none()
             && reads_back_nothing(action, &element);
         if measure && action != ElementAction::DoubleClick {
@@ -949,6 +977,8 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         titles_before,
         waits,
         wait_timeout,
+        window_title,
+        matched_window: None,
         text_poll_budget,
         closure,
         controls: Vec::new(),
@@ -967,6 +997,28 @@ impl Acted {
         }
         let deadline = Instant::now() + self.wait_timeout;
         let (owner, pid) = self.owners.last().copied().unwrap_or_default();
+        if let Some(title) = &self.window_title {
+            let needle = title.to_lowercase();
+            let watch = &self.watches[0]; // validated single action
+            let mut found = None;
+            poll_until(self.wait_timeout, || {
+                found = watch
+                    .windows()
+                    .into_iter()
+                    .find(|w| w.title.to_lowercase().contains(&needle));
+                found.is_some()
+            });
+            let Some(dialog) = found else {
+                self.messages.push(format!("Timed out waiting for a new window containing {title:?} in pid {pid}. The action was sent. Check the application before retrying."));
+                return self.failed("wait_timed_out");
+            };
+            self.matched_window = Some(dialog.handle);
+            self.steps[0].confirmed = true;
+            self.messages.push(format!(
+                "Observed new window {:?} in pid {pid}.",
+                dialog.title
+            ));
+        }
         let report_target = self.text_poll_budget.map(|_| report_target(owner));
         // What the last wait read, when that is all there is to read.
         let mut read = None;
@@ -1347,6 +1399,9 @@ impl Acted {
             "opened_windows": opened,
             "new_elements": new_elements,
         });
+        if let Some(title) = self.window_title {
+            data["window_wait"] = json!({"title": title, "met": self.matched_window.is_some()});
+        }
         let more = controls.len().saturating_sub(MAX_REPORTED_CONTROLS);
         if more > 0 {
             data["new_elements_not_listed"] = json!(more);
@@ -1354,6 +1409,7 @@ impl Acted {
         Outcome {
             disposition,
             ok: outcome == "completed",
+            matched_window: self.matched_window,
             data,
             message: text,
         }
@@ -2219,6 +2275,20 @@ mod tests {
         assert!(normal_watch.is_none());
         assert!(matches!(popup_watch, Some(ClosureWatch::Menu)));
         assert!(ClosureWatch::before(popup.0 as isize, &item).is_none());
+    }
+
+    #[test]
+    fn invalid_window_waits_are_rejected_before_delivery() {
+        for args in [
+            json!({"element_id":1, "wait_for_window":"  "}),
+            json!({"element_ids":[1,2],"wait_for_window":"Done"}),
+        ] {
+            let err = invoke_element(serde_json::from_value(args).unwrap()).unwrap_err();
+            assert!(
+                err.contains("wait_for_window") && err.contains(NOT_SENT),
+                "{err}"
+            );
+        }
     }
 
     #[test]
