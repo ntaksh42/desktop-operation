@@ -2,7 +2,7 @@
 //!
 //! A caller writing a batch cannot know the title of a window that is not
 //! there yet, and an input box or a drop-down may have none. The step that
-//! opens it says `opens_window`, and the steps after it pass `@opened` where
+//! opens it uses `opens_window` or `wait_for_window`, and the steps after it pass `@opened` where
 //! they would pass a title. A call runs on one thread from start to finish,
 //! so the window is kept for that thread while the batch runs.
 
@@ -80,7 +80,7 @@ pub(crate) fn resolve() -> Result<isize, String> {
         let Some(opened) = opened.as_ref() else {
             return Err(format!(
                 "{REFERENCE} names no window: it is the one that an earlier step of the same \
-                 Sequence opened with opens_window=true"
+                 Sequence opened with opens_window=true or wait_for_window or wait_for_window"
             ));
         };
         if !window::is_shown(opened.handle) || window::process_id(opened.handle) != opened.pid {

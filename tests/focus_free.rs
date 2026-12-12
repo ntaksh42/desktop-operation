@@ -622,6 +622,57 @@ fn vision_with_a_window_returns_its_image_and_actionable_ids() {
     assert_eq!(steps(&result), [(json!("yes"), json!(true))]);
 }
 
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn doctor_probes_the_selected_window_without_returning_an_image() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Doctor");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let result = server.call_tool(2, "Doctor", json!({"window":app.title}));
+    let value: Value = serde_json::from_str(&result_text(&result)).unwrap();
+    let probe = &value["checks"]["window_capture"];
+    assert_eq!(probe["ok"], true, "{value}");
+    assert_eq!(probe["method"], "PrintWindow");
+    assert_eq!(result["result"]["content"].as_array().unwrap().len(), 1);
+    app.assert_stayed_behind(Duration::ZERO);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn named_window_waits_bind_opened_and_report_delivery_separately() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Window Wait");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let dialog = format!("{} Dialog", app.title);
+    for (index, both) in [false, true].into_iter().enumerate() {
+        let result = server.call_tool(2 + index as u64, "Sequence", json!({"steps":[
+            {"tool":"InvokeElement","window":app.title,"find":"Ask later","wait_for_window":dialog,"opens_window":both},
+            {"tool":"InvokeElement","window":"@opened","find":"Accept","role":"button"}
+        ]}));
+        assert_ne!(result["result"]["isError"], json!(true), "{result}");
+        let steps = &result["result"]["structuredContent"]["steps"];
+        assert_eq!(steps[0]["window_wait"]["met"], true, "{result}");
+        assert_eq!(steps[0]["opened"], true);
+        assert_eq!(steps[1]["action_ok"], true);
+        app.wait("answered OK");
+    }
+    let missed = server.call_tool(4, "Sequence", json!({"steps":[
+        {"tool":"InvokeElement","window":app.title,"find":"Press","wait_for_window":"Never opened","wait_timeout":0.3},
+        {"tool":"InvokeElement","window":"@opened","find":"Accept"}
+    ]}));
+    assert_eq!(missed["result"]["isError"], true, "{missed}");
+    let steps = missed["result"]["structuredContent"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["window_wait"]["met"], false);
+    assert_eq!(steps[0]["outcome"], "wait_timed_out");
+    assert_ne!(steps[0]["disposition"], "not_delivered");
+    app.wait("pressed 1");
+}
+
 /// The window a step opened is acted on without its title, in the same call.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]

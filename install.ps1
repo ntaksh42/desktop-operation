@@ -8,6 +8,8 @@ Copies the release binary to a per-user install directory, installs the bundled
 Claude Code skill to %USERPROFILE%\.claude\skills so it is available in every
 project, and registers the MCP server in Claude Code's user-scope configuration
 via `claude mcp add --scope user`.
+If the Codex CLI is available, warn when its desktop-operation registration
+points to another executable. The installer does not modify Codex settings.
 
 The binary comes from one of three places, in order of preference:
   -FromRelease  downloads a prebuilt archive from GitHub Releases (no Rust needed)
@@ -46,6 +48,37 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Test-CodexDesktopRegistration {
+    param([string]$InstalledPath)
+
+    # Use the CLI's effective configuration, including CODEX_HOME and overrides.
+    $cli = Get-Command -Name codex.exe, codex.cmd -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $cli) { return }
+    try {
+        $json = & $cli.Source mcp get desktop-operation --json 2>$null
+        # Codex also returns a nonzero exit code when there is no registration.
+        if ($LASTEXITCODE -ne 0) { return }
+        $entry = ($json -join "`n") | ConvertFrom-Json
+        if ($entry.transport.type -ne 'stdio' -or -not $entry.transport.command) { return }
+        $registered = [Environment]::ExpandEnvironmentVariables($entry.transport.command)
+        $installed = (Get-Item -LiteralPath $InstalledPath).FullName
+        if ([IO.Path]::IsPathRooted($registered)) {
+            $registered = [IO.Path]::GetFullPath($registered)
+        } else {
+            $resolved = Get-Command -Name $registered -CommandType Application -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if ($resolved) { $registered = $resolved.Source }
+        }
+        if ($registered -ne $installed) {
+            Write-Warning "Codex desktop-operation points to '$registered'. This installer updated '$installed'. Check 'codex mcp get desktop-operation' before restarting Codex. Codex settings were not changed."
+        }
+    } catch {
+        Write-Warning 'Could not check the Codex desktop-operation registration. Codex settings were not changed.'
+    }
+}
+
 $repoRoot = $PSScriptRoot
 $Repository = 'ntaksh42/desktop-operation'
 # The archive built for this computer's processor. PowerShell itself can run
@@ -147,6 +180,7 @@ try {
     $exePath = Join-Path $InstallDir 'desktop-operation.exe'
     Copy-Item $exeSource $exePath -Force
     Write-Host "Installed binary: $exePath"
+    Test-CodexDesktopRegistration -InstalledPath $exePath
 
     # 3. Install the skill user-wide. The repo copy under .claude\skills only
     #    loads when working inside this repository; copying it to the user skills

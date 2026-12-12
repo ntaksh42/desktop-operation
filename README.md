@@ -4,6 +4,8 @@ Windows desktop automation MCP server (Rust).
 
 ## Install (Claude Code)
 
+When the Codex CLI is available, the installer warns if an existing Codex desktop-operation registration points to a different executable. It leaves the Codex configuration unchanged.
+
 No Rust toolchain required - this downloads a prebuilt binary from GitHub
 Releases:
 

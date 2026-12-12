@@ -542,20 +542,18 @@ struct Wait {
 /// per button and another for the Snapshot that would only confirm it: a
 /// calculator's "8 × 9 =" is one call that answers with "72".
 pub fn invoke_element(params: InvokeElementParams) -> Result<String, String> {
-    invoke_and_wait(params).map(|(message, _)| message)
-}
-
-pub(super) fn invoke_and_wait(
-    params: InvokeElementParams,
-) -> Result<(String, Option<isize>), String> {
-    let outcome = match act(params) {
-        Ok(acted) => acted.observe(),
-        Err(refused) => refused,
-    };
+    let outcome = invoke_and_wait(params);
     if outcome.ok {
-        Ok((outcome.message, outcome.matched_window))
+        Ok(outcome.message)
     } else {
         Err(outcome.message)
+    }
+}
+
+pub(super) fn invoke_and_wait(params: InvokeElementParams) -> Outcome {
+    match act(params) {
+        Ok(acted) => acted.observe(),
+        Err(refused) => refused,
     }
 }
 

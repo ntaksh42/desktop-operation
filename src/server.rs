@@ -463,7 +463,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Sequence",
-        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, Menu, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter), Settle ({\"tool\": \"Settle\"}: waits until the window in front, or window if given, has stopped changing, at most ms, default 3000, up to 60000 to wait out a progress dialog; use it instead of guessing a Pause) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens in the target process, titled or not (to match by title instead, including another process, use until with window_open or active_window), and later steps name that window with window=\"@opened\", where find and role wait up to 3 s for the control; until={...WaitFor parameters} waits for a window or text. verify on a step checks window with find and count (optional role) and/or title_excludes, with timeout in seconds. Window selectors accept pid:<id> plus optional title. On headed Type steps with loc and press_enter, wait_for_cell=true waits for the grid editor to open and close. Check the row with Screenshot. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
+        description = "Runs several steps in order in one call, so a run of inputs whose outcome you can predict costs one round trip instead of one per input. Each step is {\"tool\": \"<name>\", ...that tool's parameters}; tools are Click, Type, Scroll, Move, Shortcut, InvokeElement, Menu, WaitFor, Snapshot, Screenshot (its picture comes with the answer), Keys ({\"tool\": \"Keys\", \"text\": \"42\\n\"}: types into whatever has the keyboard focus, as a person keeps typing into the box that just opened; needs headed; a line break is Enter), Settle ({\"tool\": \"Settle\"}: waits until the window in front, or window if given, has stopped changing, at most ms, default 3000, up to 60000 to wait out a progress dialog; use it instead of guessing a Pause) and Pause ({\"tool\": \"Pause\", \"ms\": 200}). A step can wait for what the next one needs: opens_window=true waits for the window, input box or drop-down it opens in the target process, titled or not (to match by title instead, including another process, use until with window_open or active_window), and later steps name that window with window=\"@opened\", where find and role wait up to 3 s for the control; until={...WaitFor parameters} waits for a window or text. verify on a step checks window with find and count (optional role) and/or title_excludes, with timeout in seconds. Window selectors accept pid:<id> plus optional title. On headed Type steps with loc and press_enter, wait_for_cell=true waits for the grid editor to open and close. Check the row with Screenshot. headed applies to every step. It stops at the first step that fails or whose wait does not hold, and at a dialog that comes up unasked for, and reports each step's result and time; steps after it are not run. InvokeElement wait_for_window also sets @opened to the exact match. structuredContent.steps reports InvokeElement disposition separately from window_wait.met and waits[].met. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with Screenshot or Snapshot to see the result in the same answer."
     )]
     async fn sequence(
         &self,
@@ -473,14 +473,15 @@ impl DesktopOperationServer {
         let limit = limit_after(params.params.extra_seconds());
         // A progress dialog may be part of the change the caller waits for.
         let early = (!params.params.waits_for_ui()).then_some(DIALOG_GRACE);
-        let (result, disposition, pictures, checks) =
+        let (result, disposition, pictures, checks, steps) =
             match deadline::run_watched(limit, early, move || {
                 let mut pictures = Vec::new();
                 let mut checks = Vec::new();
+                let mut steps = Vec::new();
                 let (result, disposition) = act_tracked(params, |params| {
-                    sequence::run_steps(params, &mut pictures, &mut checks)
+                    sequence::run_steps(params, &mut pictures, &mut checks, &mut steps)
                 });
-                (result, disposition, pictures, checks)
+                (result, disposition, pictures, checks, steps)
             })
             .await
             {
@@ -490,12 +491,14 @@ impl DesktopOperationServer {
                     Disposition::DeliveryUncertain,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 ),
                 Outcome::TimedOut(stall) => {
                     return timed_out(stall, Some(Disposition::DeliveryUncertain), audit);
                 }
             };
         let mut data = structured(&result, disposition);
+        data["steps"] = serde_json::Value::Array(steps);
         if !checks.is_empty() {
             data["verifications"] = serde_json::Value::Array(checks);
         }
@@ -569,15 +572,15 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Doctor",
-        description = "Runs environment diagnostics for UI Automation, displays, DXGI capture, PowerShell, administrator status, and virtual desktop support. Returns JSON with checks and blockers.",
+        description = "Runs environment diagnostics for UI Automation, displays, GDI and DXGI capture, PowerShell, administrator status, and virtual desktop support. Optional window probes capture of that specific window without returning pixels. Returns checks, warnings and blockers.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn doctor(
         &self,
-        Parameters(DoctorParams {}): Parameters<DoctorParams>,
+        Parameters(params): Parameters<DoctorParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Doctor");
-        let result = tokio::task::spawn_blocking(doctor::doctor).await;
+        let result = tokio::task::spawn_blocking(move || doctor::diagnose(params)).await;
         audit.finish(result.is_ok());
         let message = result
             .unwrap_or_else(|error| format!(r#"{{"blockers":["Doctor tool panicked: {error}"]}}"#));

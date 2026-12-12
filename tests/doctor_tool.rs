@@ -36,12 +36,18 @@ fn the_report_is_complete_and_well_formed() {
         "uia_com",
         "monitor_count",
         "dxgi",
+        "gdi",
+        "desktop_capture",
+        "desktop_backend",
+        "window_capture",
         "powershell",
         "administrator",
         "virtual_desktop_api",
     ] {
         assert!(checks.contains_key(key), "the report is missing {key}");
     }
+    assert!(value["warnings"].is_array());
+    assert!(checks["window_capture"].is_null());
     assert!(
         value["blockers"].is_array(),
         "blockers should be an array: {value}"
@@ -59,7 +65,10 @@ fn blockers_match_the_failed_checks() {
 
     let failed = [
         ("uia_com", checks["uia_com"] == false),
-        ("dxgi", checks["dxgi"] == false),
+        (
+            "desktop_capture",
+            checks["desktop_capture"] == false && checks["monitor_count"] != 0,
+        ),
         (
             "virtual_desktop_api",
             checks["virtual_desktop_api"] == false,

@@ -36,7 +36,7 @@ Every tool call costs a model round trip, far more than the call itself (0.1–0
    - `InvokeElement` with `element_id` / `element_ids` — activates controls via UIA patterns (`Invoke` / `Select` / `Toggle` / `ExpandCollapse` / `LegacyIAccessible`) with no screen coordinates. `action="check"`, `"uncheck"`, `"expand"`, and `"collapse"` are idempotent no-ops when already in that state. `action="double_click"` double-clicks a row or picture that does something only when double-clicked (a parts list that adds to a layout), still in the background.
    - `Type` / `Click` / `Scroll` with an element id as `label` (preferred) or raw `loc=[x, y]`; `MultiEdit` / `MultiSelect` with plural `labels` or `locs`.
 4. **Read the result from the action response**, not from another observation. `InvokeElement` reports read-back state, newly opened windows, new text, and newly appeared controls with ready-to-use ids (`New controls` in text, `new_elements` in `structuredContent`). `Type` reads back what the field now holds.
-5. **Synchronize** only for delayed effects: pass `wait_for="Saved"` or `wait_for_gone="Loading"` directly on `InvokeElement`, or call `WaitFor` (returns as soon as its condition holds). For a new result dialog, use `wait_for_window="Result", wait_timeout=30` on one `InvokeElement` action. Inspect the result before continuing. If Sequence stops at a dialog, check the reported focus and delivery before sending any more keys. Avoid `Wait`, which always sleeps its full duration.
+5. **Synchronize** only for delayed effects: pass `wait_for="Saved"` or `wait_for_gone="Loading"` directly on `InvokeElement`, or call `WaitFor` (returns as soon as its condition holds). For a new result dialog, use `wait_for_window="Result", wait_timeout=30` on one `InvokeElement` action. In Sequence, use `window="@opened"` next and inspect `steps[].window_wait.met` separately from delivery. Read the result before continuing. If Sequence stops at a dialog, check the reported focus and delivery before sending any more keys. Avoid `Wait`, which always sleeps its full duration.
 
 ## App notes
 
@@ -79,7 +79,7 @@ What one session learns about an application by trial and error is kept on this 
 | Window opened after `InvokeElement`, response says `Snapshot it with window=<title>` | Call `Snapshot(window="<title>")` (or `Screenshot(window="<title>")`) — `New controls` omits unnamed controls with no automation id, and is skipped when `report_text=false` |
 | `The call did not finish within Ns` (an application stopped answering, usually behind a modal dialog) | Read the dialog's text and buttons in the answer. Press the button the task calls for with `InvokeElement(window="<dialog title>", find="<button>", role="button")`, or ask the user. Then look at the window before repeating what timed out |
 | Refused because `headed=true` is required | Use a semantic UIA action (`InvokeElement`, `Type`) or non-UI tool (`FileSystem`, `PowerShell`) first; ask the user before passing `headed=true`, unless the skill runs in [headed mode](#headed-mode) |
-| `Screenshot Warning` / `Recording Warning` (black capture) or inexplicable UIA / shell failure | Run `Doctor` and inspect `blockers` (locked workstation, UAC/secure desktop, disconnected RDP, missing shell) |
+| `Screenshot Warning` / `Recording Warning` (black capture) or inexplicable UIA / shell failure | Run `Doctor` with the target `window` and inspect `checks.window_capture`, `warnings` and `blockers` (locked workstation, UAC/secure desktop, disconnected RDP, missing shell) |
 
 ## Choosing a tool
 

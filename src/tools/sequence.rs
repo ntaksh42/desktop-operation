@@ -211,12 +211,16 @@ impl Step {
         }
     }
 
+    fn waits_for_new_window(&self) -> bool {
+        matches!(self, Self::InvokeElement(p) if p.wait_for_window.is_some())
+    }
+
     /// Runs the step. A picture it takes goes to `pictures`.
     fn run(
         self,
         pictures: &mut Vec<(Vec<u8>, &'static str)>,
         wait_for_cell: bool,
-        known: &mut HashSet<isize>,
+        on_invoke: impl FnOnce(&invoke_element::Outcome),
     ) -> Result<String, String> {
         match self {
             Self::Click(params) => click::click(params),
@@ -226,11 +230,13 @@ impl Step {
             Self::Move(params) => move_mouse::move_mouse(params),
             Self::Shortcut(params) => shortcut::shortcut(params),
             Self::InvokeElement(params) => {
-                let (message, matched) = invoke_element::invoke_and_wait(params)?;
-                if let Some(handle) = matched {
-                    known.insert(handle);
+                let result = invoke_element::invoke_and_wait(params);
+                on_invoke(&result);
+                if result.ok {
+                    Ok(result.message)
+                } else {
+                    Err(result.message)
                 }
-                Ok(message)
             }
             Self::Menu { window, path } => invoke_element::menu(&window, &path),
             Self::WaitFor(params) => wait_for::wait_for(params),
@@ -421,7 +427,7 @@ pub struct StepSpec {
 
 impl StepSpec {
     fn extra_seconds(&self) -> f64 {
-        let opens = if self.opens_window == Some(true) {
+        let opens = if self.opens_window == Some(true) && !self.step.waits_for_new_window() {
             OPENS_WINDOW_TIMEOUT.as_secs_f64()
         } else {
             0.0
@@ -458,7 +464,7 @@ fn check_references(steps: &[StepSpec]) -> Result<(), String> {
     for (index, spec) in steps.iter().enumerate() {
         let named = opened::is_reference(spec.step.window());
         let here = opens;
-        opens |= spec.opens_window == Some(true);
+        opens |= spec.opens_window == Some(true) || spec.step.waits_for_new_window();
         // `until` is looked at after the window has opened.
         let awaited = spec
             .until
@@ -485,7 +491,7 @@ fn check_references(steps: &[StepSpec]) -> Result<(), String> {
             .is_some_and(|check| opened::is_reference(Some(&check.window)));
         if named && !here || (awaited || verified) && !opens {
             return Err(format!(
-                "Step {} names window {}, but no step before it has opens_window=true. {}",
+                "Step {} names window {}, but no step before it has opens_window=true or wait_for_window. {}",
                 index + 1,
                 opened::REFERENCE,
                 crate::semantic::NOT_SENT
@@ -729,7 +735,7 @@ pub fn sequence_with_pictures(
     pictures: &mut Vec<Vec<u8>>,
 ) -> Result<String, String> {
     let mut images = Vec::new();
-    let result = run_steps(params, &mut images, &mut Vec::new());
+    let result = run_steps(params, &mut images, &mut Vec::new(), &mut Vec::new());
     pictures.extend(images.into_iter().map(|(bytes, _)| bytes));
     result
 }
@@ -740,6 +746,7 @@ pub(crate) fn run_steps(
     params: SequenceParams,
     pictures: &mut Vec<(Vec<u8>, &'static str)>,
     checks: &mut Vec<serde_json::Value>,
+    step_results: &mut Vec<serde_json::Value>,
 ) -> Result<String, String> {
     let total = params.steps.len();
     if total == 0 {
@@ -846,16 +853,34 @@ pub(crate) fn run_steps(
                 ),
             );
         }
-        let opening = (opens_window == Some(true)).then(|| {
-            let process = step
-                .opening_target(input)
-                .map(window::process_id)
-                .unwrap_or(0);
+        let named_wait = step.waits_for_new_window();
+        let opening = (opens_window == Some(true) || named_wait).then(|| {
+            let process = if named_wait {
+                0
+            } else {
+                step.opening_target(input)
+                    .map(window::process_id)
+                    .unwrap_or(0)
+            };
             (shown_windows().into_iter().collect(), process)
         });
         let sent_before = crate::delivery::attempts();
         let mut acted_ms = None;
-        let mut report = match step.run(pictures, wait_for_cell == Some(true), &mut known) {
+        let mut matched = None;
+        let mut details = serde_json::json!({"step": number, "tool": name});
+        let result = step.run(pictures, wait_for_cell == Some(true), |outcome| {
+            matched = outcome.matched_window;
+            details["disposition"] = outcome.disposition.name().into();
+            for key in ["outcome", "window_wait", "waits"] {
+                if let Some(value) = outcome.data.get(key) {
+                    details[key] = value.clone();
+                }
+            }
+        });
+        details["action_ok"] = result.is_ok().into();
+        step_results.push(details);
+        let details = step_results.last_mut().unwrap();
+        let mut report = match result {
             Ok(report) => report,
             Err(error) => {
                 // The disposition reads an error as about the last action
@@ -876,7 +901,15 @@ pub(crate) fn run_steps(
             // Until found: a step after this one must not act on an earlier
             // window in its place.
             opened::forget();
-            match wait_for_new_window(&shown_before, process, awaited.as_deref()) {
+            // Use the exact match even when opens_window was also supplied.
+            // A second search could choose an unrelated transient window.
+            let new_window = if named_wait {
+                matched.filter(|&handle| window::is_shown(handle))
+            } else {
+                wait_for_new_window(&shown_before, process, awaited.as_deref())
+            };
+            details["opened"] = new_window.is_some().into();
+            match new_window {
                 Some(new) => {
                     report.push_str(&format!(
                         "
@@ -887,11 +920,23 @@ opened window {}.",
                     opened::set(new, shown_before);
                     let title =
                         window::window_title(windows::Win32::Foundation::HWND(new as *mut _));
-                    if let Some(key) =
-                        dialog_key(window::process_id(new), window::owner_of(new), &title)
+                    if !named_wait
+                        && let Some(key) =
+                            dialog_key(window::process_id(new), window::owner_of(new), &title)
                     {
                         known_titles.insert(key);
                     }
+                }
+                None if named_wait => {
+                    return stop(
+                        &mut lines,
+                        number,
+                        format!(
+                            "{number}. {name}: {}\n   {}. {WAS_SENT}",
+                            indent(&report),
+                            opened::CLOSED
+                        ),
+                    );
                 }
                 None => {
                     return stop(
@@ -911,7 +956,9 @@ opened window {}.",
             // Said apart, so that a slow step shows whether the action or the
             // wait after it took the time.
             acted_ms = Some(started.elapsed().as_millis());
-            match wait_for::wait_for(until) {
+            let waited = wait_for::wait_for(until);
+            details["until_met"] = waited.is_ok().into();
+            match waited {
                 Ok(detail) => report.push_str(&format!("\nuntil: held. {detail}")),
                 Err(error) => {
                     return stop(
@@ -930,6 +977,7 @@ opened window {}.",
         if let Some(check) = verify {
             let mut last_count = None;
             let result = check.wait(&mut last_count);
+            details["verified"] = result.is_ok().into();
             checks.push(serde_json::json!({
                 "step": number,
                 "window": check.window,
@@ -1208,6 +1256,10 @@ mod tests {
         let open =
             serde_json::json!({"tool": "InvokeElement", "find": "Open", "opens_window": true});
         assert!(check(serde_json::json!([open, find])).is_ok());
+        let titled =
+            serde_json::json!({"tool":"InvokeElement","find":"Convert","wait_for_window":"Result"});
+        assert!(check(serde_json::json!([titled, find])).is_ok());
+        assert!(check(serde_json::json!([find, titled])).is_err());
         let error = check(serde_json::json!([{"tool": "Pause", "ms": 0}, find, open])).unwrap_err();
         assert!(error.starts_with("Step 2 names window @opened"), "{error}");
         assert!(error.ends_with(crate::semantic::NOT_SENT), "{error}");

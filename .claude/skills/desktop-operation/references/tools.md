@@ -251,6 +251,10 @@ What a step can wait for before the next one runs:
 - `wait_for_cell: true` on a headed Type step with loc and press_enter waits up to 4 s for a temporary child editor, checks standard Edit text, then sends Enter once and waits up to 4 s for focus to return to the grid. Use only for grids where a click selects a cell and typing opens an editor. End each row with Screenshot and compare the rendered values before continuing. A custom editor may expose no text. On timeout inspect the row before retrying.
 - `until: {...WaitFor parameters}` waits for a window or text, as WaitFor does.
 
+An InvokeElement step with `wait_for_window` binds the exact matching window to `@opened`. It takes precedence if you also pass `opens_window: true`. If that window closes, inspect the result instead of repeating the action.
+
+The batch disposition describes delivery. Read `structuredContent.steps` for the actions that ran. Each entry has a one-based `step`, `tool` and `action_ok` (the tool returned successfully before any additional step checks). InvokeElement also reports its own `disposition`, `outcome` and, when requested, `window_wait.met` and `waits[].met`. Check `opened`, `until_met` and `verified` for additional conditions that ran. A matched title does not establish that the operation succeeded. Read the result dialog.
+
 After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (also in Menu and `verify`, and as `window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
 
 ```json
@@ -386,23 +390,28 @@ set creates missing keys automatically.
 
 ### Doctor
 
-No parameters. Returns environment diagnostics as JSON:
+Optional `window` (title or PID selector) probes one window without returning an image. Returns environment diagnostics as JSON:
 
 ```json
 {
   "checks": {
     "uia_com": true,            // UI Automation COM init succeeded
     "monitor_count": 2,
-    "dxgi": true,               // DXGI screen capture available
+    "dxgi": true,
+    "gdi": true,
+    "desktop_backend": "auto",
+    "desktop_capture": true,
+    "window_capture": null,     // or {"ok":true,"method":"PrintWindow"}
     "powershell": "pwsh.exe",   // resolved shell, or null if neither found
     "administrator": false,     // elevated process
     "virtual_desktop_api": true
   },
-  "blockers": []                // human-readable strings; empty = healthy
+  "warnings": [],
+  "blockers": []
 }
 ```
 
-First thing to run when automation misbehaves for no obvious reason: a non-empty `blockers` array explains why Snapshot, Screenshot, or PowerShell cannot work at all. Always succeeds (never an error result), so the report itself is safe to request.
+A failed backend produces a warning. Desktop capture is blocked only if the configured backend cannot capture a nonblank frame (in auto mode, both must fail). Window capture is checked separately. A `screen_region:...` result may include covering windows. A failed window probe includes an error and does not imply that other windows fail.
 
 ## Web
 
