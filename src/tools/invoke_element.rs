@@ -14,6 +14,7 @@ use crate::semantic::{self, Delivery, ElementAction, NOT_SENT, OpenedWindows, po
 use crate::state::{self, ElementNode, SupportedAction};
 use crate::tool_policy::Observation;
 use crate::tools::click::{self, ClickButton, ClickParams};
+use crate::tools::opened;
 use crate::tools::snapshot;
 use crate::tools::support;
 use crate::tools::wait_for;
@@ -158,8 +159,12 @@ fn find_in_recent_read(
     role: Option<&str>,
 ) -> Option<u64> {
     let kept = snapshot::recent_read_of(window)?;
+    let in_opened = opened::is_reference(window);
     match fitting(
-        kept.interactive_nodes.iter().chain(&kept.scrollable_nodes),
+        kept.interactive_nodes
+            .iter()
+            .chain(&kept.scrollable_nodes)
+            .filter(|node| !in_opened || opened::includes(node.owner_handle)),
         find,
         role,
     )
@@ -170,6 +175,10 @@ fn find_in_recent_read(
     }
 }
 
+/// How often a control missing from a window that has just opened is looked
+/// for.
+const OPENED_POLL: Duration = Duration::from_millis(50);
+
 fn find_by_name(
     window: Option<&str>,
     find: Option<&str>,
@@ -178,11 +187,32 @@ fn find_by_name(
     reveal_list_row: bool,
 ) -> Result<u64, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
-    let capture = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
+    let in_opened = opened::is_reference(window);
+    let meant = |node: &&ElementNode| !in_opened || opened::includes(node.owner_handle);
+    let deadline = Instant::now() + opened::CONTROL_TIMEOUT;
+    // A window that has just opened is shown before its controls are, so one
+    // missing there is looked for again.
+    let capture = loop {
+        let read = snapshot::capture_named_window_with_ids(window);
+        let shown = read.as_ref().is_ok_and(|capture| {
+            let nodes = capture
+                .interactive_nodes
+                .iter()
+                .chain(&capture.scrollable_nodes)
+                .chain(&capture.informative_nodes)
+                .filter(meant);
+            !fitting(nodes, find, role).is_empty()
+        });
+        if !in_opened || shown || opened::resolve().is_err() || Instant::now() >= deadline {
+            break read.map_err(refuse)?;
+        }
+        std::thread::sleep(OPENED_POLL);
+    };
     let nodes = capture
         .interactive_nodes
         .iter()
-        .chain(&capture.scrollable_nodes);
+        .chain(&capture.scrollable_nodes)
+        .filter(meant);
     let fit = fitting(nodes, find, role);
     // Controls of a window that takes no input are listed without ids.
     let blocked = capture
@@ -196,6 +226,7 @@ fn find_by_name(
             capture
                 .informative_nodes
                 .iter()
+                .filter(meant)
                 .filter(|node| !node.disabled),
             find,
             role,
@@ -211,6 +242,7 @@ fn find_by_name(
             capture
                 .informative_nodes
                 .iter()
+                .filter(meant)
                 .filter(|node| node.disabled),
             find,
             role,
@@ -226,6 +258,7 @@ fn find_by_name(
             for list in capture
                 .interactive_nodes
                 .iter()
+                .filter(meant)
                 .filter_map(|node| node.list_view)
             {
                 if !lists.contains(&list) {
@@ -235,7 +268,11 @@ fn find_by_name(
             if let Some((list, row)) = crate::list_view::reveal_named_row(&lists, name) {
                 // Only act on the exact row we found, through a fresh snapshot.
                 let fresh = snapshot::capture_named_window_with_ids(window).map_err(refuse)?;
-                let matches = fitting(fresh.interactive_nodes.iter(), find, Some("listitem"));
+                let matches = fitting(
+                    fresh.interactive_nodes.iter().filter(meant),
+                    find,
+                    Some("listitem"),
+                );
                 let result =
                     choose(&matches, fresh.actionable_complete, id_parameter).and_then(|id| {
                         let node = matches[0];
@@ -268,7 +305,7 @@ fn find_by_name(
         let exact = fit
             .iter()
             .any(|node| snapshot::display_name(&node.name).to_lowercase() == normalized);
-        let (hidden, complete) = snapshot::hidden_list_matches(&capture, needle, exact);
+        let (hidden, complete) = snapshot::hidden_list_matches(&capture, needle, exact, meant);
         if !complete {
             Err(refuse(
                 "List search incomplete; use a visible row id".into(),
@@ -540,6 +577,7 @@ fn menu_item(
     parent: Option<&ElementNode>,
 ) -> Result<ElementNode, String> {
     let expected = snapshot::display_name(name).to_lowercase();
+    let in_opened = opened::is_reference(Some(window));
     let deadline = Instant::now() + Duration::from_millis(650);
     loop {
         let capture = snapshot::capture_named_window_with_ids(Some(window))
@@ -557,6 +595,7 @@ fn menu_item(
         .into_iter()
         .filter(|node| {
             snapshot::display_name(&node.name).to_lowercase() == expected
+                && (!in_opened || opened::includes(node.owner_handle))
                 && root.is_none_or(|(_, pid)| window::process_id(node.owner_handle) == pid)
                 && parent.is_none_or(|parent| in_submenu(node, parent, &capture.interactive_nodes))
         })

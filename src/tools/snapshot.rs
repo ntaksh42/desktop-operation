@@ -19,6 +19,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::UIA_E_TIMEOUT;
 
 use crate::params::{BoolOrString, ListOrString, opt_bool};
+use crate::tools::opened;
 use crate::tools::screenshot;
 use crate::{capture, display, ia2, state, uia, vdm, window};
 
@@ -131,11 +132,21 @@ fn related(named: &window::SnapshotWindow, candidate: &window::SnapshotWindow) -
 const MAX_SUGGESTED_TITLES: usize = 5;
 
 /// Finds the one window whose title best matches `query`, or else the menu
-/// popup Snapshot showed under that name.
+/// popup Snapshot showed under that name. Within a Sequence, `@opened` is the
+/// window an earlier step opened.
 pub(crate) fn find_window<'a>(
     query: &str,
     windows: &'a [window::SnapshotWindow],
 ) -> Result<&'a window::SnapshotWindow, String> {
+    if opened::is_reference(Some(query)) {
+        let handle = opened::resolve()?;
+        let found = windows
+            .iter()
+            .find(|candidate| candidate.handle == handle)
+            .ok_or_else(|| format!("The window that {} names is not listed", opened::REFERENCE))?;
+        crate::deadline::involve(found.pid);
+        return Ok(found);
+    }
     if let Some((pid, title)) = window::pid_query(query)? {
         let target = window::pid_target(
             pid,
@@ -1272,10 +1283,13 @@ struct HiddenRow {
     value: String,
 }
 
+/// The rows that `find` names and no view shows, of the lists among the
+/// controls that `meant` lets through.
 pub(super) fn hidden_list_matches(
     result: &SnapshotResult,
     find: &str,
     exact: bool,
+    meant: impl Fn(&&state::ElementNode) -> bool,
 ) -> (Vec<String>, bool) {
     let needle = display_name(find).to_lowercase();
     let filter = Narrowing {
@@ -1287,6 +1301,7 @@ pub(super) fn hidden_list_matches(
         .interactive_nodes
         .iter()
         .chain(&result.informative_nodes)
+        .filter(meant)
         .map(|node| (node, false))
         .collect::<Vec<_>>();
     let (rows, complete) = filter.offscreen(&nodes);

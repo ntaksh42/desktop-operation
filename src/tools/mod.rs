@@ -17,6 +17,7 @@ pub mod move_mouse;
 pub mod multi_edit;
 pub mod multi_select;
 pub mod notification;
+pub(crate) mod opened;
 pub mod process;
 pub mod record;
 pub mod registry;

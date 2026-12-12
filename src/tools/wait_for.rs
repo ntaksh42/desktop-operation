@@ -649,7 +649,9 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
             }),
             // Nothing is shown by a window that closed.
             Err(error)
-                if condition == Condition::TextGone && error.starts_with("Window not found") =>
+                if condition == Condition::TextGone
+                    && (error.starts_with("Window not found")
+                        || error.starts_with(crate::tools::opened::CLOSED)) =>
             {
                 Some("the window is closed".to_string())
             }

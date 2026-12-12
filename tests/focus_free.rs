@@ -599,6 +599,85 @@ fn vision_with_a_window_returns_its_image_and_actionable_ids() {
     assert_eq!(steps(&result), [(json!("yes"), json!(true))]);
 }
 
+/// The window a step opened is acted on without its title, in the same call.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_sequence_acts_on_the_window_a_step_opened() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Opened");
+    let mut server = McpServer::spawn("");
+    server.initialize();
+
+    // Untitled, with its controls late and one named as in the main window.
+    let started = Instant::now();
+    let box_used = server.call_tool(
+        2,
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Open box", "opens_window": true},
+            {"tool": "Type", "window": "@opened", "role": "edit", "text": "typed"},
+            {"tool": "InvokeElement", "window": "@opened", "find": "Press"},
+        ]}),
+    );
+    println!("box: {:?} {}", started.elapsed(), result_text(&box_used));
+    assert_ne!(box_used["result"]["isError"], json!(true), "{box_used}");
+    app.wait("box typed");
+
+    // A standard dialog, which ends a call that did not expect it. The batch
+    // outlasts the grace such a call gets.
+    let started = Instant::now();
+    let answered = server.call_tool(
+        3,
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Message", "opens_window": true},
+            {"tool": "Pause", "ms": 2500},
+            {"tool": "InvokeElement", "window": "@opened", "find": "OK"},
+        ]}),
+    );
+    println!("dialog: {:?} {}", started.elapsed(), result_text(&answered));
+    assert_ne!(answered["result"]["isError"], json!(true), "{answered}");
+    app.wait("message OK");
+
+    // A window opened from the opened one takes its place.
+    let nested = server.call_tool(
+        4,
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Open box", "opens_window": true},
+            {"tool": "InvokeElement", "window": "@opened", "find": "Ask box", "opens_window": true},
+            {"tool": "InvokeElement", "window": "@opened", "find": "OK"},
+        ]}),
+    );
+    println!("nested: {}", result_text(&nested));
+    assert_ne!(nested["result"]["isError"], json!(true), "{nested}");
+    app.wait("asked OK");
+
+    // The main window has this button, menu and closed box's button; none is
+    // in the opened window, so nothing is sent to them.
+    let refused = [
+        json!([{"tool": "InvokeElement", "window": "@opened", "find": "Slow"}]),
+        json!([{"tool": "Menu", "window": "@opened", "path": ["File", "Open thing"]}]),
+        json!([
+            {"tool": "InvokeElement", "window": "@opened", "find": "Press"},
+            {"tool": "InvokeElement", "window": "@opened", "find": "Press"},
+        ]),
+    ];
+    let reasons = ["No control fits", "No control fits", "has closed"];
+    for (index, (then, reason)) in refused.into_iter().zip(reasons).enumerate() {
+        let mut steps = vec![json!(
+            {"tool": "InvokeElement", "window": app.title, "find": "Open box", "opens_window": true}
+        )];
+        steps.extend(then.as_array().unwrap().iter().cloned());
+        let answer = server.call_tool(5 + index as u64, "Sequence", json!({"steps": steps}));
+        println!("refused: {}", result_text(&answer));
+        assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
+        assert!(result_text(&answer).contains(reason), "{answer}");
+    }
+    // What the last box reported, not "menu open" or "pressed 1".
+    app.wait("box ");
+}
+
 fn steps(response: &Value) -> Vec<(Value, Value)> {
     response["result"]["structuredContent"]["elements"]
         .as_array()

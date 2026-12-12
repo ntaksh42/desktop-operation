@@ -20,6 +20,7 @@ use crate::semantic::WAS_SENT;
 use crate::tools::click::{self, ClickParams};
 use crate::tools::invoke_element::{self, InvokeElementParams};
 use crate::tools::move_mouse::{self, MoveParams};
+use crate::tools::opened;
 use crate::tools::screenshot::{self, ScreenshotParams};
 use crate::tools::scroll::{self, ScrollParams};
 use crate::tools::shortcut::{self, ShortcutParams};
@@ -104,6 +105,9 @@ impl Step {
 
     /// Resolve the recipient before the action can change the foreground window.
     fn opening_target(&self, input: Option<isize>) -> Option<isize> {
+        if opened::is_reference(self.window()) {
+            return opened::resolve().ok();
+        }
         let point = |loc: &Option<crate::params::ListOrString<i32>>, label: Option<i64>| {
             if let Some(label) = label {
                 return super::support::resolve_label_value(label)
@@ -156,6 +160,20 @@ impl Step {
             Self::Screenshot(_) => "Screenshot",
             Self::Keys { .. } => "Keys",
             Self::Pause { .. } => "Pause",
+        }
+    }
+
+    /// The window the step names, for the tools that take one.
+    fn window(&self) -> Option<&str> {
+        match self {
+            Self::Type(params) => params.named_target.window.as_deref(),
+            Self::Scroll(params) => params.named_target.window.as_deref(),
+            Self::InvokeElement(params) => params.window.as_deref(),
+            Self::Menu { window, .. } => Some(window),
+            Self::WaitFor(params) => params.window_name.as_deref(),
+            Self::Snapshot(params) => params.window.as_deref(),
+            Self::Screenshot(params) => params.window.as_deref(),
+            _ => None,
         }
     }
 
@@ -358,7 +376,9 @@ pub struct StepSpec {
     /// opens, so the next step does not type before it is there. Defaults to
     /// false. The batch stops when none comes within 3 s, and a dialog it
     /// waited for does not stop the batch. For another process, specify
-    /// its expected title with until (window_open or active_window).
+    /// its expected title with until (window_open or active_window). Later
+    /// steps pass `@opened` as `window` to act on it without its title; their
+    /// find and role wait up to 3 s for a control that is not there yet.
     pub opens_window: Option<bool>,
 }
 
@@ -369,7 +389,13 @@ impl StepSpec {
         } else {
             0.0
         };
+        let control = if opened::is_reference(self.step.window()) {
+            opened::CONTROL_TIMEOUT.as_secs_f64()
+        } else {
+            0.0
+        };
         opens
+            + control
             + self
                 .verify
                 .as_ref()
@@ -382,14 +408,62 @@ impl StepSpec {
     }
 }
 
+/// Why the batch cannot run: a step names the opened window before any step
+/// opens one. Found before the first step, so that nothing is done.
+fn check_references(steps: &[StepSpec]) -> Result<(), String> {
+    let mut opens = false;
+    for (index, spec) in steps.iter().enumerate() {
+        let named = opened::is_reference(spec.step.window());
+        let here = opens;
+        opens |= spec.opens_window == Some(true);
+        // `until` is looked at after the window has opened.
+        let awaited = spec
+            .until
+            .as_ref()
+            .is_some_and(|until| opened::is_reference(until.window_name.as_deref()));
+        let waits = spec.until.iter().chain(match &spec.step {
+            Step::WaitFor(params) => Some(params),
+            _ => None,
+        });
+        for wait in waits {
+            if opened::is_reference(wait.window_name.as_deref()) && waits_for_window(wait) {
+                return Err(format!(
+                    "Step {} waits for {} by title; opens_window has waited for it already. {}",
+                    index + 1,
+                    opened::REFERENCE,
+                    crate::semantic::NOT_SENT
+                ));
+            }
+        }
+        // So is `verify`.
+        let verified = spec
+            .verify
+            .as_ref()
+            .is_some_and(|check| opened::is_reference(Some(&check.window)));
+        if named && !here || (awaited || verified) && !opens {
+            return Err(format!(
+                "Step {} names window {}, but no step before it has opens_window=true. {}",
+                index + 1,
+                opened::REFERENCE,
+                crate::semantic::NOT_SENT
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `wait` is for a window with a title, rather than for what one shows.
+fn waits_for_window(wait: &WaitForParams) -> bool {
+    matches!(
+        wait.condition.trim().to_lowercase().as_str(),
+        "window_open" | "open" | "active_window" | "window"
+    )
+}
+
 /// The title, lowercased, of the window `until` waits for, if it waits for one.
 fn awaited_window(until: Option<&WaitForParams>) -> Option<String> {
     let until = until?;
-    let waits_for_window = matches!(
-        until.condition.trim().to_lowercase().as_str(),
-        "window_open" | "open" | "active_window" | "window"
-    );
-    waits_for_window
+    waits_for_window(until)
         .then(|| {
             until
                 .window_name
@@ -586,6 +660,8 @@ pub(crate) fn run_steps(
             check.validate()?;
         }
     }
+    check_references(&params.steps)?;
+    let _batch = opened::Batch::begin();
     let mut lines = Vec::with_capacity(total + 1);
     // Windows a step waited for. An application can hide and show the same
     // input box again for each entry, and one the caller expected is no
@@ -672,6 +748,9 @@ pub(crate) fn run_steps(
             }
         };
         if let Some((shown_before, process)) = opening {
+            // Until found: a step after this one must not act on an earlier
+            // window in its place.
+            opened::forget();
             match wait_for_new_window(&shown_before, process, awaited.as_deref()) {
                 Some(new) => {
                     report.push_str(&format!(
@@ -680,6 +759,7 @@ opened window {}.",
                         describe(new)
                     ));
                     known.insert(new);
+                    opened::set(new, shown_before);
                     let title =
                         window::window_title(windows::Win32::Foundation::HWND(new as *mut _));
                     if let Some(key) =
@@ -953,6 +1033,37 @@ mod tests {
         }))
         .expect("parses");
         assert_eq!(awaited_window(Some(&until)), None);
+    }
+
+    #[test]
+    fn the_opened_window_is_named_only_after_a_step_that_opens_one() {
+        let check = |steps| check_references(&parse(serde_json::json!({"steps": steps})).steps);
+        let find = serde_json::json!({"tool": "InvokeElement", "find": "OK", "window": "@opened"});
+        let open =
+            serde_json::json!({"tool": "InvokeElement", "find": "Open", "opens_window": true});
+        assert!(check(serde_json::json!([open, find])).is_ok());
+        let error = check(serde_json::json!([{"tool": "Pause", "ms": 0}, find, open])).unwrap_err();
+        assert!(error.starts_with("Step 2 names window @opened"), "{error}");
+        assert!(error.ends_with(crate::semantic::NOT_SENT), "{error}");
+        // A step that opens one names the window opened before it.
+        let mut itself = find.clone();
+        itself["opens_window"] = true.into();
+        assert!(check(serde_json::json!([itself])).is_err());
+        // Its `until` is looked at after the window has opened.
+        let mut waits = open.clone();
+        waits["until"] =
+            serde_json::json!({"condition": "text", "text": "x", "window_name": "@opened"});
+        assert!(check(serde_json::json!([waits])).is_ok());
+        waits["until"]["condition"] = "window_open".into();
+        assert!(check(serde_json::json!([waits])).is_err());
+    }
+
+    #[test]
+    fn looking_for_a_control_of_the_opened_window_takes_its_own_time() {
+        let params = parse(serde_json::json!({
+            "steps": [{"tool": "Scroll", "role": "list", "window": "@opened"}]
+        }));
+        assert!((params.extra_seconds() - 3.0).abs() < 1e-9);
     }
 
     #[test]

@@ -28,6 +28,8 @@ public class FocusFreeForm : Form {
         Press("Press", delegate { status.Text = "pressed " + (++presses); });
         Press("Ask", delegate { Ask(); });
         Press("Ask later", delegate { After(400, Ask); });
+        Press("Open box", delegate { OpenBox(); });
+        Press("Message", delegate { status.Text = "message " + MessageBox.Show(this, "Go on?", "Question", MessageBoxButtons.OKCancel); });
         Press("Slow", delegate { After(700, delegate { status.Text = "slow done"; }); });
         Button late = Press("Late target", delegate { status.Text = "late pressed"; });
         late.Enabled = false;
@@ -154,6 +156,25 @@ public class FocusFreeForm : Form {
         Timer timer = new Timer { Interval = milliseconds };
         timer.Tick += delegate { timer.Stop(); timer.Dispose(); action(); };
         timer.Start();
+    }
+
+    // A box without a title, whose controls come after it is shown. Its button
+    // has the name of one in the window that opens it.
+    void OpenBox() {
+        Form box = new Form { FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, Size = new Size(260, 120), StartPosition = FormStartPosition.CenterParent };
+        box.Shown += delegate {
+            After(1800, delegate {
+                TextBox name = new TextBox { AccessibleName = "Box name", Width = 140 };
+                Button press = new Button { Text = "Press", Top = 40 };
+                press.Click += delegate { status.Text = "box " + name.Text; box.Close(); };
+                Button ask = new Button { Text = "Ask box", Top = 70 };
+                ask.Click += delegate { status.Text = "asked " + MessageBox.Show(box, "Sure?", "Box question", MessageBoxButtons.OKCancel); };
+                box.Controls.Add(ask);
+                box.Controls.Add(name);
+                box.Controls.Add(press);
+            });
+        };
+        box.Show();
     }
 
     void Ask() {

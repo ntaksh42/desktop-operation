@@ -249,6 +249,20 @@ What a step can wait for before the next one runs:
 - `opens_window: true` waits up to 3 s for a window that was not shown before the step, titled or not (an input box, drop-down or dialog it opens), visible for 120 ms in the target process. To match by title instead (including another process), supply an `until` window_open or active_window condition.
 - `until: {...WaitFor parameters}` waits for a window or text, as WaitFor does.
 
+After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (also in Menu and `verify`, and as `window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
+
+```json
+{"steps": [
+  {"tool": "InvokeElement", "window": "Notepad", "find": "Open", "opens_window": true},
+  {"tool": "Type", "window": "@opened", "role": "edit", "text": "a.txt"},
+  {"tool": "InvokeElement", "window": "@opened", "find": "OK"}
+]}
+```
+
+- `find` / `role` look only in that window and popups shown since, and wait up to 3 s for a control that is not there yet. Several that fit are listed and nothing is done, as usual.
+- Nothing runs when no earlier step has `opens_window`. The batch stops when the window has closed.
+- Click, Move and Keys take no `window`; WaitFor's `window_open` and `active_window` do not take `@opened`.
+
 The batch stops at the first step that fails or whose wait does not hold, before a mouse or keyboard step whose window waits on a dialog (nothing is sent), and after a step that brings up a dialog nobody waited for. A window the batch waited for, or one with the same title, does not count as such a dialog.
 
 The text lists `n. <tool> (<ms> ms): <that step's report>` per step; at a stop it says which steps were not run and ends with the reason. `Screenshot` steps attach their pictures to the answer, with their coordinate lines in the text. Coordinates are not re-read between steps: end the batch after a step that moves the layout, or end it with `Screenshot` or `Snapshot` to see the result in the same answer.
