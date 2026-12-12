@@ -633,6 +633,17 @@ fn begin(identity: &ElementNode) {
 
 /// Performs `action` on a Snapshot element.
 pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performed, String> {
+    perform_measured(identity, action, &mut |_| {})
+}
+
+/// Performs `action` as [`perform`] does. A double-click calls `before_post`
+/// with where its row is once it is selected, just before the double-click
+/// is posted, so that what the double-click alone changes can be measured.
+pub fn perform_measured(
+    identity: &ElementNode,
+    action: ElementAction,
+    before_post: &mut dyn FnMut(ScreenRect),
+) -> Result<Performed, String> {
     begin(identity);
     if action == ElementAction::ContextMenu {
         return context_menu(identity);
@@ -654,7 +665,7 @@ pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performe
         return Ok(sent.done("invoke", None));
     }
     if action == ElementAction::DoubleClick {
-        return double_click(identity);
+        return double_click(identity, before_post);
     }
     if let Some((list, row)) = list_row(identity) {
         return perform_list_row(identity, list, row, action);
@@ -857,7 +868,7 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
 /// anything else so that what the selection alone changes on screen can be
 /// told apart from what the double-click does. Selecting what is already
 /// selected does nothing.
-pub fn select_before_double_click(identity: &ElementNode) -> Result<(), String> {
+fn select_before_double_click(identity: &ElementNode) -> Result<(), String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     match identity.native_window {
         Some(_) if let Some((tree, item)) = tree_item(identity) => {
@@ -907,11 +918,16 @@ fn select_item_before_double_click(
 /// Double-clicks an element by posting mouse messages to the window under its
 /// center. UI Automation has no pattern for it, and some applications act
 /// only on a double-click, such as adding a part to a layout from a list.
-fn double_click(identity: &ElementNode) -> Result<Performed, String> {
+fn double_click(
+    identity: &ElementNode,
+    before_post: &mut dyn FnMut(ScreenRect),
+) -> Result<Performed, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let id = identity.element_id;
     let name = &identity.name;
-    let (host, (x, y)) = match identity.native_window {
+    // The row is selected first, which can scroll it: where it is is read
+    // after that, not taken from the Snapshot.
+    let (host, rect) = match identity.native_window {
         Some(window) if let Some((tree, item)) = tree_item(identity) => {
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name:?}) is gone")));
@@ -919,28 +935,22 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
             select_before_double_click(identity)?;
             let rect = crate::tree_view::item_rect(tree, item).ok_or_else(|| {
                 refuse(format!(
-                    "Element {id} ({name:?}) is not in the tree any more"
+                    "Element {id} ({name:?}) is not in the tree any more{SELECTED_FIRST}"
                 ))
             })?;
-            (
-                window,
-                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
-            )
+            (window, (rect.left, rect.top, rect.right, rect.bottom))
         }
         Some(window) if let Some((list, row)) = list_row(identity) => {
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name:?}) is gone")));
             }
+            select_before_double_click(identity)?;
             let rect = crate::list_view::row_rect(list, row).ok_or_else(|| {
                 refuse(format!(
-                    "Element {id} ({name:?}) is not in the list any more"
+                    "Element {id} ({name:?}) is not in the list any more{SELECTED_FIRST}"
                 ))
             })?;
-            select_before_double_click(identity)?;
-            (
-                window,
-                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
-            )
+            (window, (rect.left, rect.top, rect.right, rect.bottom))
         }
         Some(window) => {
             if !identity.owner_is_same() || !window::exists(window) {
@@ -948,25 +958,27 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
             }
             let (left, top, width, height) = window::get_window_rect(window)
                 .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is gone")))?;
-            (window, (left + width / 2, top + height / 2))
+            (window, (left, top, left + width, top + height))
         }
         None => {
             let automation = client().map_err(refuse)?;
             let element = ready_element(&automation, identity)?;
-            let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|error| {
-                refuse(format!("Element {id} ({name:?}) has no place: {error}"))
-            })?;
-            if rect.right <= rect.left || rect.bottom <= rect.top {
-                return Err(refuse(format!(
-                    "Element {id} ({name:?}) is not shown, so there is nothing to double-click"
-                )));
-            }
             let host = hosting_window(&automation, &element)
                 .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is in no window")))?;
             select_item_before_double_click(&element, identity)?;
+            let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|error| {
+                refuse(format!(
+                    "Element {id} ({name:?}) has no place: {error}{SELECTED_FIRST}"
+                ))
+            })?;
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return Err(refuse(format!(
+                    "Element {id} ({name:?}) is not shown, so there is nothing to double-click{SELECTED_FIRST}"
+                )));
+            }
             // A row reaches as far as its columns do, past what its window
             // shows: its middle is taken in the part that shows.
-            let (left, top, right, bottom) = window::get_window_rect(host)
+            let shown = window::get_window_rect(host)
                 .map(|(left, top, width, height)| {
                     (
                         rect.left.max(left),
@@ -976,20 +988,22 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
                     )
                 })
                 .unwrap_or((rect.left, rect.top, rect.right, rect.bottom));
-            if right <= left || bottom <= top {
+            if shown.2 <= shown.0 || shown.3 <= shown.1 {
                 return Err(refuse(format!(
-                    "Element {id} ({name:?}) is scrolled out of view, so there is nothing to double-click"
+                    "Element {id} ({name:?}) is scrolled out of view, so there is nothing to double-click{SELECTED_FIRST}"
                 )));
             }
-            (host, ((left + right) / 2, (top + bottom) / 2))
+            (host, shown)
         }
     };
+    let (x, y) = ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2);
     let root = window::root_window(identity.owner_handle);
     if !window::is_enabled(root) {
         return Err(refuse(format!(
-            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog first"
+            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog first{SELECTED_FIRST}"
         )));
     }
+    before_post(rect);
     let watch = OpenedWindows::since_now(root);
     crate::native::post_double_click(host, x, y)?;
     let mut sent = Sent::default();
@@ -1003,6 +1017,13 @@ fn double_click(identity: &ElementNode) -> Result<Performed, String> {
     }
     Ok(sent.done("double_click", None))
 }
+
+/// Said when a double-click stops after its row was selected: the selection
+/// stays, though the double-click was not sent.
+const SELECTED_FIRST: &str = " (the row was selected for it first)";
+
+/// A screen rectangle, `(left, top, right, bottom)`.
+pub type ScreenRect = (i32, i32, i32, i32);
 
 /// The window of the element itself, or of the nearest element above it that
 /// has one. A list's rows have none of their own.

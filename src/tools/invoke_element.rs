@@ -625,29 +625,36 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                 watches.push(OpenedWindows::since_now(owner));
             }
         }
-        if element.control_type == "menuitem" && !menu_owners.contains(&owner) {
+        let closure_before = ClosureWatch::before(owner, &element);
+        // Kept per window: in a batch, the last element's window being a
+        // menu says nothing about the windows acted on before it.
+        if (element.control_type == "menuitem"
+            || matches!(closure_before, Some(ClosureWatch::Menu)))
+            && !menu_owners.contains(&owner)
+        {
             menu_owners.push(owner);
         }
-        let closure_before = ClosureWatch::before(owner, &element);
         // Taken once, of the first window acted on, when no menu, dialog or
         // wait will say whether the action did anything.
-        if index == 0
+        let measure = index == 0
             && text_poll_budget.is_some()
             && waits.is_empty()
             && closure_before.is_none()
-            && reads_back_nothing(action, &element)
-        {
-            // A double-click first selects the row, which changes the picture
-            // whether or not the double-click does anything: select it before
-            // the picture is taken, so only the double-click is measured. When
-            // selecting fails, the double-click refuses the same way below.
-            if action == ElementAction::DoubleClick {
-                let _ = semantic::select_before_double_click(&element);
-            }
-            let own_area = (action == ElementAction::DoubleClick).then_some(element.bounding_box);
-            picture_before = Picture::of(owner).map(|picture| (owner, picture, own_area));
+            && reads_back_nothing(action, &element);
+        if measure && action != ElementAction::DoubleClick {
+            picture_before = Picture::of(owner, None).map(|picture| (owner, picture, None));
         }
-        let mut outcome = invoke_reported(&element, action, fallback_to_click);
+        // A double-click first selects its row, which repaints it and what
+        // shows the selection whether or not the double-click does anything:
+        // the picture is taken once the row is selected, with where the row
+        // then is, so only the double-click is measured.
+        let mut before_post = |row: ScreenRect| {
+            if measure {
+                picture_before =
+                    Picture::of(owner, Some(row)).map(|picture| (owner, picture, Some(row)));
+            }
+        };
+        let mut outcome = invoke_reported(&element, action, fallback_to_click, &mut before_post);
         if quick
             && let Err(error) = &outcome
             && Delivery::of_error(error) == Delivery::No
@@ -655,7 +662,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             quick = false;
             elements = resolve(&[named()?])?;
             element = elements[0].clone();
-            outcome = invoke_reported(&element, action, fallback_to_click);
+            outcome = invoke_reported(&element, action, fallback_to_click, &mut before_post);
         }
         let element = &element;
         match outcome {
@@ -805,7 +812,11 @@ impl Acted {
                     continue;
                 }
                 let read = read.take_if(|_| *window == owner && window::process_id(owner) == pid);
-                let report = text_change_report(*window, self.before.as_ref(), patience, read);
+                let mut report = text_change_report(*window, self.before.as_ref(), patience, read);
+                // The window can close while it is being read.
+                if report.text == WINDOW_CLOSED {
+                    report.text = self.closed_message(*window);
+                }
                 self.messages.push(report.text);
                 // Controls that were not there before (a menu's items, a
                 // panel that opened) are the application's answer, even
@@ -885,12 +896,10 @@ impl Acted {
             .unwrap_or_default();
         if !title.is_empty() {
             format!("The window {title:?} closed.")
-        } else if matches!(self.closure, Some(ClosureWatch::Menu))
-            || self.menu_owners.contains(&window)
-        {
+        } else if self.menu_owners.contains(&window) {
             "The menu closed.".to_string()
         } else {
-            "The window closed.".to_string()
+            WINDOW_CLOSED.to_string()
         }
     }
 
@@ -908,16 +917,17 @@ impl Acted {
         if window != owner || !unconfirmed {
             return;
         }
-        let Some(after) = Picture::of(owner) else {
+        let Some(after) = Picture::of(owner, own_area) else {
             return;
         };
         let changed = after.changed_since(&before);
         // A row repaints itself when double-clicked (its focus frame, its
         // highlight) whether or not the application does anything with it.
-        let elsewhere = own_area.map_or(changed, |area| after.changed_outside(&before, area));
+        let elsewhere = after.changed_outside(&before);
         if changed >= PICTURE_CHANGE_SHARE && elsewhere < PICTURE_CHANGE_SHARE {
             self.messages.push(
-                "Only the element itself was repainted, which does not show the action took                  effect; Screenshot the window to see whether it did."
+                "Only the element itself was repainted, which does not show the action took \
+                 effect; Screenshot the window to see whether it did."
                     .to_string(),
             );
         } else if changed >= PICTURE_CHANGE_SHARE {
@@ -927,7 +937,7 @@ impl Acted {
             self.messages.push(format!(
                 "The window's picture changed ({:.0}% of it), so the action took effect \
                  where text is not exposed; Screenshot it to see.",
-                (changed * 100.0).max(1.0)
+                (elsewhere * 100.0).max(1.0)
             ));
         } else {
             self.messages
@@ -1293,7 +1303,7 @@ fn text_change_report(
     // `None` while a dialog blocks the window: its text is not the answer.
     let new_text = loop {
         if !window::exists(owner) {
-            return WindowReport::text("The window closed.");
+            return WindowReport::text(WINDOW_CLOSED);
         }
         if blocked() {
             break None;
@@ -1306,7 +1316,7 @@ fn text_change_report(
         let capture = read.take().map_or_else(capture_with_ids, Ok);
         let result = match capture {
             Ok(result) => result,
-            Err(_) if !window::is_shown(owner) => return WindowReport::text("The window closed."),
+            Err(_) if !window::is_shown(owner) => return WindowReport::text(WINDOW_CLOSED),
             Err(error) => {
                 return WindowReport::text(format!(
                     "Window text: could not be read after the action: {error}"
@@ -1443,8 +1453,7 @@ fn reads_back_nothing(action: ElementAction, element: &ElementNode) -> bool {
     }
 }
 
-/// A screen rectangle, `(left, top, right, bottom)`.
-type ScreenRect = (i32, i32, i32, i32);
+use crate::semantic::ScreenRect;
 
 /// Side of the square cells a window's picture is compared in, in pixels.
 const PICTURE_CELL: u32 = 16;
@@ -1460,100 +1469,111 @@ const PICTURE_TOLERANCE: u32 = 6;
 struct Picture {
     size: (u32, u32),
     cells: Vec<[u32; 3]>,
-    /// Where the picture sits on the screen, `(left, top, right, bottom)`.
-    screen: (i32, i32, i32, i32),
+    /// The same cells, from only the pixels outside the area left out, when
+    /// one was: a row's own repainting is not counted, while a neighbour
+    /// sharing a cell with it still is.
+    outside: Option<Vec<[u32; 3]>>,
 }
 
 impl Picture {
-    fn of(handle: isize) -> Option<Self> {
+    /// The picture of `handle`'s window, also measured without the screen
+    /// area `leave_out` when given.
+    fn of(handle: isize, leave_out: Option<ScreenRect>) -> Option<Self> {
         let (image, rect, _) = crate::capture::capture_window_bounded(handle).ok()?;
-        Some(Self {
-            screen: (rect.left, rect.top, rect.right, rect.bottom),
-            ..Self::from_image(&image)
-        })
+        let screen = (rect.left, rect.top, rect.right, rect.bottom);
+        Some(Self::measure(&image, screen, leave_out))
     }
 
+    #[cfg(test)]
     fn from_image(image: &image::RgbaImage) -> Self {
+        let (width, height) = image.dimensions();
+        Self::measure(image, (0, 0, width as i32, height as i32), None)
+    }
+
+    /// Measures `image`, which shows the screen area `screen`.
+    fn measure(
+        image: &image::RgbaImage,
+        screen: ScreenRect,
+        leave_out: Option<ScreenRect>,
+    ) -> Self {
         let (width, height) = image.dimensions();
         let columns = width.div_ceil(PICTURE_CELL);
         let rows = height.div_ceil(PICTURE_CELL);
+        // The area in the picture's pixels: the picture can be scaled from
+        // the screen.
+        let scale_x = f64::from(width) / f64::from((screen.2 - screen.0).max(1));
+        let scale_y = f64::from(height) / f64::from((screen.3 - screen.1).max(1));
+        let left_out = leave_out.map(|(left, top, right, bottom)| {
+            let to_x = |x: i32| (f64::from(x - screen.0) * scale_x).floor() as i64;
+            let to_y = |y: i32| (f64::from(y - screen.1) * scale_y).floor() as i64;
+            (to_x(left), to_y(top), to_x(right), to_y(bottom))
+        });
         let mut sums = vec![[0u64; 4]; (columns * rows) as usize];
+        let mut outside_sums = left_out.map(|_| vec![[0u64; 4]; (columns * rows) as usize]);
         for (x, y, pixel) in image.enumerate_pixels() {
-            let cell = &mut sums[((y / PICTURE_CELL) * columns + x / PICTURE_CELL) as usize];
-            for channel in 0..3 {
-                cell[channel] += u64::from(pixel[channel]);
+            let index = ((y / PICTURE_CELL) * columns + x / PICTURE_CELL) as usize;
+            let add = |cell: &mut [u64; 4]| {
+                for channel in 0..3 {
+                    cell[channel] += u64::from(pixel[channel]);
+                }
+                cell[3] += 1;
+            };
+            add(&mut sums[index]);
+            if let (Some(outside), Some((left, top, right, bottom))) = (&mut outside_sums, left_out)
+            {
+                let (x, y) = (i64::from(x), i64::from(y));
+                if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                    add(&mut outside[index]);
+                }
             }
-            cell[3] += 1;
         }
-        let cells = sums
-            .iter()
-            .map(|sum| {
-                let count = sum[3].max(1);
-                [0, 1, 2].map(|channel| (sum[channel] / count) as u32)
-            })
-            .collect();
+        let means = |sums: &[[u64; 4]]| -> Vec<[u32; 3]> {
+            sums.iter()
+                .map(|sum| {
+                    let count = sum[3].max(1);
+                    [0, 1, 2].map(|channel| (sum[channel] / count) as u32)
+                })
+                .collect()
+        };
         Self {
             size: (width, height),
-            cells,
-            screen: (0, 0, width as i32, height as i32),
+            cells: means(&sums),
+            outside: outside_sums.as_deref().map(means),
         }
     }
 
     /// The share of cells that differ from `before`, or all of them when the
     /// window changed size.
     fn changed_since(&self, before: &Self) -> f64 {
-        if self.size != before.size || self.cells.is_empty() {
+        Self::share_changed(self.size, &self.cells, before.size, &before.cells)
+    }
+
+    /// As [`Self::changed_since`], from only the pixels outside the area both
+    /// pictures left out; all of them when either left none out.
+    fn changed_outside(&self, before: &Self) -> f64 {
+        match (&self.outside, &before.outside) {
+            (Some(now), Some(then)) => Self::share_changed(self.size, now, before.size, then),
+            _ => self.changed_since(before),
+        }
+    }
+
+    fn share_changed(
+        size: (u32, u32),
+        cells: &[[u32; 3]],
+        size_before: (u32, u32),
+        before: &[[u32; 3]],
+    ) -> f64 {
+        if size != size_before || cells.is_empty() {
             return 1.0;
         }
-        let changed = self
-            .cells
+        let changed = cells
             .iter()
-            .zip(&before.cells)
+            .zip(before)
             .filter(|(now, then)| {
                 (0..3).any(|channel| now[channel].abs_diff(then[channel]) > PICTURE_TOLERANCE)
             })
             .count();
-        changed as f64 / self.cells.len() as f64
-    }
-
-    /// The share of cells that differ from `before`, leaving out the cells
-    /// that touch `area` (screen coordinates, `(left, top, right, bottom)`).
-    fn changed_outside(&self, before: &Self, area: (i32, i32, i32, i32)) -> f64 {
-        if self.size != before.size || self.cells.is_empty() {
-            return 1.0;
-        }
-        let (width, height) = self.size;
-        let (left, top, right, bottom) = self.screen;
-        // Screen to picture: the picture can be scaled from the screen.
-        let scale_x = f64::from(width) / f64::from((right - left).max(1));
-        let scale_y = f64::from(height) / f64::from((bottom - top).max(1));
-        let to_cell = |value: i32, origin: i32, scale: f64| {
-            (f64::from(value - origin) * scale / f64::from(PICTURE_CELL)).floor() as i64
-        };
-        let (first_column, last_column) = (
-            to_cell(area.0, left, scale_x),
-            to_cell(area.2 - 1, left, scale_x),
-        );
-        let (first_row, last_row) = (
-            to_cell(area.1, top, scale_y),
-            to_cell(area.3 - 1, top, scale_y),
-        );
-        let columns = width.div_ceil(PICTURE_CELL) as usize;
-        let changed = self
-            .cells
-            .iter()
-            .zip(&before.cells)
-            .enumerate()
-            .filter(|(index, _)| {
-                let (column, row) = ((index % columns) as i64, (index / columns) as i64);
-                !((first_column..=last_column).contains(&column)
-                    && (first_row..=last_row).contains(&row))
-            })
-            .filter(|(_, (now, then))| {
-                (0..3).any(|channel| now[channel].abs_diff(then[channel]) > PICTURE_TOLERANCE)
-            })
-            .count();
-        changed as f64 / self.cells.len() as f64
+        changed as f64 / cells.len() as f64
     }
 }
 
@@ -1624,6 +1644,9 @@ fn describe_new_controls(controls: &[ElementNode], titles: &WindowTitles) -> Opt
     Some(report)
 }
 
+/// Said of a window acted on that closed, when nothing names it better.
+const WINDOW_CLOSED: &str = "The window closed.";
+
 const NO_TEXT_CHANGE: &str = "Window text: no change since the last Snapshot.";
 
 /// Says which text appeared.
@@ -1654,6 +1677,7 @@ fn invoke_reported(
     element: &ElementNode,
     action: ElementAction,
     fallback_to_click: bool,
+    before_post: &mut dyn FnMut(ScreenRect),
 ) -> Result<(String, Step), String> {
     if !crate::deadline::may_send() {
         return Err(format!(
@@ -1661,7 +1685,7 @@ fn invoke_reported(
             element.element_id
         ));
     }
-    let outcome = invoke_one(element, action, fallback_to_click);
+    let outcome = invoke_one(element, action, fallback_to_click, before_post);
     let sent = match &outcome {
         Ok((_, step)) => step.sent,
         Err(error) => Delivery::of_error(error),
@@ -1679,10 +1703,11 @@ fn invoke_one(
     element: &ElementNode,
     action: ElementAction,
     fallback_to_click: bool,
+    before_post: &mut dyn FnMut(ScreenRect),
 ) -> Result<(String, Step), String> {
     let has_action = SupportedAction::highest_priority(&element.supported_actions).is_some();
     if has_action || action != ElementAction::Auto || !fallback_to_click {
-        let performed = semantic::perform(element, action)?;
+        let performed = semantic::perform_measured(element, action, before_post)?;
         return Ok((
             format!(
                 "{} element {} ({:?}).{}",
@@ -1760,6 +1785,38 @@ mod tests {
         // Another page: a dark half.
         let page = picture(320, 240, |x, _| if x < 160 { 30 } else { 255 });
         assert!(page.changed_since(&before) >= PICTURE_CHANGE_SHARE);
+    }
+
+    #[test]
+    fn a_rows_own_repainting_is_left_out_but_a_neighbour_in_its_cells_is_not() {
+        let measure = |paint: &dyn Fn(u32, u32) -> u8| {
+            let image = image::RgbaImage::from_fn(320, 320, |x, y| {
+                let value = paint(x, y);
+                image::Rgba([value, value, value, 255])
+            });
+            // The row: x 10..300, y 100..110, cutting through cells.
+            Picture::measure(&image, (0, 0, 320, 320), Some((10, 100, 300, 110)))
+        };
+        let before = measure(&|_, _| 255);
+        // The row highlighted.
+        let highlighted = measure(&|x, y| {
+            if (10..300).contains(&x) && (100..110).contains(&y) {
+                0
+            } else {
+                255
+            }
+        });
+        assert!(highlighted.changed_since(&before) >= PICTURE_CHANGE_SHARE);
+        assert!(highlighted.changed_outside(&before) < PICTURE_CHANGE_SHARE);
+        // A control just below the row, sharing its cells, changed.
+        let neighbour = measure(&|x, y| {
+            if (10..300).contains(&x) && (110..112).contains(&y) {
+                0
+            } else {
+                255
+            }
+        });
+        assert!(neighbour.changed_outside(&before) >= PICTURE_CHANGE_SHARE);
     }
 
     #[test]
