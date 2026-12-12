@@ -115,6 +115,11 @@ pub fn app(params: AppParams) -> Result<String, String> {
         None => crate::tools::snapshot::snapshot(&SnapshotParams::default()),
     };
     let captured = match captured {
+        // The window this call acted on is named; the rest of the desktop is
+        // not what the caller asked about.
+        Ok(output) if handle.is_some() => {
+            crate::tools::snapshot::tree_section(&output.text).to_string()
+        }
         Ok(output) => output.text,
         Err(error) => error,
     };
