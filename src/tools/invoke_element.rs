@@ -1008,6 +1008,17 @@ impl Acted {
             });
             let Some(dialog) = found else {
                 self.messages.push(format!("Timed out waiting for a new window containing {title:?} in pid {pid}. The action was sent. Check the application before retrying."));
+                if self.text_poll_budget.is_some() {
+                    let candidates: Vec<_> = watch
+                        .windows()
+                        .into_iter()
+                        .filter(|w| window::is_shown(w.handle) && !w.title.trim().is_empty())
+                        .collect();
+                    if let [candidate] = candidates.as_slice() {
+                        self.messages.push(format!("Unmatched new window {:?} in pid {pid}. Inspect its controls before acting.", candidate.title));
+                        self.read_opened_window(candidate.handle);
+                    }
+                }
                 return self.failed("wait_timed_out");
             };
             self.matched_window = Some(dialog.handle);
@@ -1244,22 +1255,25 @@ impl Acted {
             .take(MAX_OPENED_READS)
             .collect();
         for opened in windows {
-            let Ok(capture) = snapshot::capture_window_with_ids(opened.handle) else {
-                continue;
-            };
-            let controls: Vec<ElementNode> = capture
+            self.read_opened_window(opened.handle);
+        }
+    }
+
+    fn read_opened_window(&mut self, handle: isize) {
+        let Ok(capture) = snapshot::capture_window_with_ids(handle) else {
+            return;
+        };
+        self.opened_controls.extend(
+            capture
                 .interactive_nodes
                 .iter()
-                .filter(|node| window::root_window(node.owner_handle) == opened.handle)
+                .filter(|node| window::root_window(node.owner_handle) == handle)
                 .filter(|node| {
                     !node.name.trim().is_empty() || !node.automation_id.trim().is_empty()
                 })
-                .cloned()
-                .collect();
-            snapshot::retain_observation(capture);
-            // Listed first: they belong to the window now in front.
-            self.opened_controls.extend(controls);
-        }
+                .cloned(),
+        );
+        snapshot::retain_observation(capture);
     }
 
     fn opened(&self) -> Vec<String> {
