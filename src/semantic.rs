@@ -1852,6 +1852,7 @@ fn set_value_native(
         field.edit_text(text, edit)?;
         return Ok(WrittenValue::Hidden);
     }
+    let _hint = field.withdraw_hint();
     let before = field.text().unwrap_or_default();
     let wanted = match edit {
         ValueEdit::Replace => text.to_string(),
@@ -1962,6 +1963,9 @@ pub fn set_value(
         Kind::ComboBox => control.combo_field(),
         _ => None,
     });
+    let _hint = native
+        .filter(|_| !secret)
+        .and_then(|field| field.withdraw_hint());
     let wanted = if edit == ValueEdit::Replace {
         Some(text.to_string())
     } else if secret {

@@ -25,11 +25,13 @@ use desktop_operation::tools::snapshot::{self, SnapshotParams};
 use desktop_operation::tools::typing::{self, TypeParams};
 use desktop_operation::tools::wait_for::{self, WaitForParams};
 use desktop_operation::{background, input_sim, window};
-use harness::desktop_lock;
 use harness::mcp::{McpServer, result_text};
+use harness::{TestApp, desktop_lock};
 use serde_json::{Value, json};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SetWindowPos};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -304,6 +306,78 @@ fn text_is_entered_as_an_edit_and_read_back() {
         "the Snapshot shows a password: {text}"
     );
     app.assert_stayed_behind(Duration::ZERO);
+}
+
+/// A field that shows its hint as text withdraws it when it gets the focus.
+/// Text written without that reads back, and the application ignores it.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn text_written_over_a_hint_reaches_the_application() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Hint");
+    app.snapshot();
+    let hinted = app.id("combobox", "Hinted");
+    let read = app.id("button", "Read hinted");
+
+    let message = type_text(hinted, "first", true).unwrap();
+    assert!(message.contains("now holds \"first\""), "{message}");
+    press(read).unwrap();
+    app.wait("hinted [first]");
+
+    // Emptied, the field shows its hint again, which is not text to add to.
+    type_text(hinted, "", true).unwrap();
+    press(read).unwrap();
+    app.wait("hinted []");
+    let message = type_text(hinted, "second", false).unwrap();
+    assert!(message.contains("now holds \"second\""), "{message}");
+    press(read).unwrap();
+    app.wait("hinted [second]");
+
+    app.assert_stayed_behind(Duration::ZERO);
+}
+
+/// A dialog is also listed inside the window that owns it. With another
+/// application's window over it, reading the owner still keeps the dialog's own
+/// controls, and with them the ids already given out.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_dialogs_ids_outlive_a_snapshot_of_its_owner() {
+    let _desktop = desktop_lock();
+    let app = App::launch("Focus Free Dialog Ids");
+    app.snapshot();
+    invoke_element::invoke_element(InvokeElementParams {
+        element_id: Some(app.id("button", "Message")),
+        wait_for_window: Some("Question".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    snapshot::snapshot(&SnapshotParams {
+        window: Some(format!("pid:{} Question", app.child.id())),
+        ..Default::default()
+    })
+    .unwrap();
+    let ok = app.node("button", "OK");
+    let (x, y, width, height) = window::get_window_rect(ok.owner_handle).unwrap();
+    let cover = TestApp::launch_behind("Focus Free Cover");
+    unsafe {
+        SetWindowPos(
+            HWND(cover.hwnd() as *mut _),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        )
+    }
+    .unwrap();
+    assert!(cover.wait_until(Duration::from_secs(3), || {
+        window::root_window_at(ok.center.0, ok.center.1) == Some(cover.hwnd())
+    }));
+    let text = app.snapshot();
+    assert!(text.contains("button \"OK\""), "{text}");
+    press(ok.element_id).unwrap();
+    app.wait("message OK");
 }
 
 #[test]

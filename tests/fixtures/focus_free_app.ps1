@@ -76,6 +76,16 @@ public class FocusFreeForm : Form {
         path.TextUpdate += delegate { status.Text = "path edited " + path.Text; };
         panel.Controls.Add(path);
 
+        // A combo box that shows its hint as ordinary text while it is empty and
+        // without the focus, and takes what it holds then for the hint.
+        ComboBox hinted = new ComboBox { AccessibleName = "Hinted", DropDownStyle = ComboBoxStyle.DropDown, Width = 140 };
+        bool hint = true;
+        hinted.Text = "Search";
+        hinted.GotFocus += delegate { if (hint) { hint = false; hinted.Text = ""; } };
+        hinted.LostFocus += delegate { if (hinted.Text == "") { hint = true; hinted.Text = "Search"; } };
+        panel.Controls.Add(hinted);
+        Press("Read hinted", delegate { status.Text = "hinted [" + (hint ? "" : hinted.Text) + "]"; });
+
         TreeView tree = new TreeView { Size = new Size(140, 90) };
         tree.Nodes.Add("parent").Nodes.Add("child");
         tree.AfterSelect += delegate(object sender, TreeViewEventArgs e) { status.Text = "tree " + e.Node.Text; };

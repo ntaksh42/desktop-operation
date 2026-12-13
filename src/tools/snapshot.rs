@@ -1112,6 +1112,16 @@ fn is_covered(
     })
 }
 
+/// Whether one of the windows `listing` an element is in front of `handle`.
+/// `windows` are in the order `EnumWindows` gives, front to back.
+fn listed_in_front(listing: &[isize], handle: isize, windows: &[window::SnapshotWindow]) -> bool {
+    windows
+        .iter()
+        .map(|window| window.handle)
+        .take_while(|other| *other != handle)
+        .any(|other| listing.contains(&other))
+}
+
 /// Whether a name carries something to read. Icon fonts (Segoe Fluent Icons,
 /// MDL2 Assets) draw glyphs from the Private Use Area, and a text element
 /// holding only such a glyph reads as `text ""`.
@@ -2849,11 +2859,14 @@ fn capture_inner_with_format(
             let owner_root = window::root_window(win.handle);
             let covered =
                 |node: &state::ElementNode| is_covered(node, win, owner_root, &walk_windows);
-            // Covered here and listed by the window in front: listed once.
+            // Covered here and listed by the window in front: listed once. What
+            // covers it can be another application, so the window in front is
+            // told by its place: a dialog's controls are also listed by the
+            // window behind it that owns it, and they are the dialog's to keep.
             let twin_in_front = |node: &state::ElementNode| {
                 listed_in
                     .get(&(node.name.clone(), node.bounding_box))
-                    .is_some_and(|windows| windows.iter().any(|other| *other != win.handle))
+                    .is_some_and(|twins| listed_in_front(twins, win.handle, &walk_windows))
                     && covered(node)
             };
             local_interactive.retain(|node| !twin_in_front(node));
@@ -3489,6 +3502,16 @@ mod tests {
         assert!(filter.matches(&row));
         row.control_type = "edit".into();
         assert!(!filter.matches(&row));
+    }
+
+    #[test]
+    fn only_a_window_in_front_takes_over_a_listed_element() {
+        let windows: Vec<_> = [3, 2, 1]
+            .map(|handle| window::SnapshotWindow::new(handle, String::new(), String::new(), 1))
+            .into();
+        // A dialog (2) and its owner behind it (1) list the same button.
+        assert!(listed_in_front(&[1, 2], 1, &windows));
+        assert!(!listed_in_front(&[1, 2], 2, &windows));
     }
 
     #[test]

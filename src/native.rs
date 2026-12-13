@@ -22,8 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GCL_STYLE,
-    GetClassLongPtrW, GetClientRect, GetWindowThreadProcessId, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP,
+    GetClassLongPtrW, GetClientRect, GetWindowThreadProcessId, WM_CONTEXTMENU, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_SETFOCUS,
 };
 use windows::core::PCWSTR;
 
@@ -66,6 +66,15 @@ fn kind_of_class(class: &str) -> Option<Kind> {
 pub(crate) struct Control {
     pub kind: Kind,
     window: HWND,
+}
+
+/// A field told that it has the focus. See [`Control::withdraw_hint`].
+pub(crate) struct WithdrawnHint(Control);
+
+impl Drop for WithdrawnHint {
+    fn drop(&mut self) {
+        let _ = self.0.send(WM_KILLFOCUS, 0, 0);
+    }
 }
 
 impl Control {
@@ -237,6 +246,28 @@ impl Control {
     pub fn click(self) -> Result<(), String> {
         unsafe { PostMessageW(Some(self.window), BM_CLICK, WPARAM(0), LPARAM(0)) }
             .map_err(|error| format!("The click was refused: {}. {NOT_SENT}", error.message()))
+    }
+
+    /// Makes a field that shows its hint as ordinary text take it back, as it
+    /// does when it gets the focus. The application takes what such a field
+    /// holds for the hint until then, and ignores text written over it.
+    ///
+    /// The field is only told that it has the focus, which stays where it is:
+    /// the person may be typing elsewhere. `None` when there was no hint, or
+    /// the field has the focus. The field is told it lost the focus when the
+    /// returned guard is dropped.
+    pub fn withdraw_hint(self) -> Option<WithdrawnHint> {
+        // A multi-line field holds a document, whose text is no hint.
+        if self.kind != Kind::Edit
+            || self.style() & ES_MULTILINE != 0
+            || thread_focus(self.window) == Some(self.window)
+        {
+            return None;
+        }
+        let shown = self.text().filter(|text| !text.is_empty())?;
+        let told = WithdrawnHint(self);
+        self.send(WM_SETFOCUS, 0, 0).ok()?;
+        (self.text()? != shown).then_some(told)
     }
 
     /// Edits an edit control's text the way typing does.
