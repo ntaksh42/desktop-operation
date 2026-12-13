@@ -98,9 +98,13 @@ UI accessibility tree with element ids and semantic actions.
 | width_reference_line / height_reference_line | int? | null | |
 | summary | bool | false | only element counts per window and control type; requires use_ui_tree=true |
 | find | string? | null | only elements with this text in their name or automation id; requires use_ui_tree=true |
+| find_value | bool | false | include list item descriptions in `find`, including offscreen ListView rows. Use the returned model name or visible id to act |
+| full_value | bool | false | read one matched edit in full, JSON-escaped. Use find or role without summary. Passwords are excluded. Native fields over 65,536 UTF-16 units report unavailable |
 | role | string? | null | only elements of this control type, such as `button`; combines with `find`; requires use_ui_tree=true |
 
 UI Tree lines look like `(x,y) controltype "name" [action: click]` with element ids. The server retains up to 16 active Snapshots plus up to 16 superseded ones. When a new scan overlaps an earlier Snapshot's windows, the older Snapshot moves to superseded retention and its ids hand over to the matching control in the newer scan (matched by owner window/process, control type, automation id, and name, plus runtime id or uniqueness). Only controls not found again, evicted past the 16-entry retention cap, or belonging to a closed window (even if another process later received the same HWND) become stale and are rejected.
+
+Owner-drawn rows with no accessible label can show `name-unavailable`. A blank label alone cannot establish a heading. On the window-message path, XTPGrid tables show cells in column order, with numbered columns where labels are missing. Inspect the reported screen bounds in Screenshot if rows are unavailable.
 
 ### DisplayInventory
 
@@ -132,7 +136,7 @@ For a single delivered action, `status="processing"` means a new progress dialog
 | wait_for | string? | null | then wait until the application shows this text |
 | wait_for_gone | string? | null | then wait until it no longer does |
 | wait_for_window | string? | null | wait for a new window in the target process by case-insensitive title substring (one action only). Existing windows do not count. Check the dialog text for success or failure. |
-| wait_timeout | float | 10.0 | `0 < wait_timeout ≤ 120`; shared by `wait_for_window`, `wait_for` and `wait_for_gone`, in that order |
+| wait_timeout | float | 10.0 | `0 < wait_timeout ≤ 120`; shared by `wait_for_window`, `wait_for` and `wait_for_gone`, in that order. For double_click the tool deadline includes this allowance. Setting it explicitly without other waits extends text observation when enabled |
 | find | string? | null | instead of an id: the control whose name or automation id contains this text; an exact match wins. Refused with the candidates' ids when several fit |
 | role | string? | null | control type for find, or alone |
 | window | string? | null | fuzzy title for find and role; defaults to the latest Snapshot's window |
@@ -158,6 +162,8 @@ The result also comes as structured content:
 
 `confirmed` is true when the state was read back, a window opened, a wait was met by text that had not been there before, a modal dialog blocked the window, or pressing a window's Close button (`automation_id="close"`) hid/closed the window. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.
 
+If a window wait times out and there is one visible, titled candidate in the target process, inspect its controls in the result. The wait is still unmet and the candidate does not become `@opened`. Double-click timing separates lookup/reveal, delivery and observation. Verify the resulting row count before considering any repeat.
+
 ### Click
 
 | param | type | default | notes |
@@ -179,6 +185,7 @@ Without `headed`, the control at the point in the last Snapshot's windows is pre
 | clear | bool | false | replace the content |
 | caret_position | start \| idle \| end | idle | without `headed`, start prepends and the others append |
 | press_enter | bool | false | needs `headed` |
+| report_text | bool | false | with background combo box selection and no Enter, report newly visible text in the same window |
 
 Without `headed`, the value is set and read back: `Field now holds "..."`, or `Input warning` when the field holds something else. Non-Win32 UIA password fields require `clear=true`, and passwords are never read back. Sliders (`RangeValuePattern`) move to the numeric value in `text`. UIA combo boxes (including XAML combo boxes and web `<select>`) pick the item matching `text` when **`clear=true`** (native Win32 fixed-list combo boxes also pick with `clear=false`), or error listing available items.
 
@@ -307,7 +314,7 @@ Polls without screenshots; returns as soon as the condition holds. Timeout retur
 | param | type | default | notes |
 |---|---|---|---|
 | mode | launch \| launch_executable \| resize \| switch | launch | |
-| name | string? | | launch/switch (required) and resize (optional, defaults to foreground window): fuzzy match on Start Menu name or window title |
+| name | string? | | launch/switch (required) and resize (optional, defaults to foreground window): fuzzy match on Start Menu name or window title. For absolute paths use mode=launch_executable and executable instead |
 | executable | string? | | launch_executable: path to exe (expands `~` and resolves relative paths), must exist |
 | args | [string]? | | launch_executable only; separated argv, no shell |
 | cwd | string? | | launch_executable only; expands `~` and relative paths, must be an existing dir |
