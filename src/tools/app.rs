@@ -183,6 +183,10 @@ fn launch(name: Option<&str>) -> Outcome {
     let Some(name) = name else {
         return Err(r#"name is required for mode="launch""#.to_string());
     };
+    let path = name.trim().trim_matches('"');
+    if std::path::Path::new(path).has_root() {
+        return Err(r#"App launch expects a Start Menu name. Use mode="launch_executable" with executable set to the path. Nothing was sent."#.into());
+    }
     let existing: Vec<isize> = window::list_windows().iter().map(|w| w.handle).collect();
     let guard = FrontGuard::for_launch();
     let (response, status, pid, matched_name) = apps::launch_app(name);
@@ -397,6 +401,21 @@ fn resolve_cwd(cwd: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_paths_never_reach_fuzzy_launch() {
+        for path in [
+            r"C:\Program Files\Example\Files.exe",
+            r"\\host\dir\tool.exe",
+            r#""C:\bin\a.exe""#,
+        ] {
+            assert!(
+                launch(Some(path))
+                    .unwrap_err()
+                    .contains("launch_executable")
+            );
+        }
+    }
 
     #[test]
     fn rejects_resize_parameters_in_launch_mode() {
