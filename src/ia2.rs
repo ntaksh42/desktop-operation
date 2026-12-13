@@ -290,6 +290,95 @@ pub(crate) fn walk_firefox_with_deadline(
     }
 }
 
+/// XTPGrid exposes column headers and rows as dispatch children. Cells
+/// are simple, one-based MSAA children, not HWNDs or actionable elements.
+pub(crate) fn grid_rows(hwnd: HWND) -> Option<Vec<String>> {
+    use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_COLUMNHEADER, ROLE_SYSTEM_ROW};
+    use windows::Win32::UI::WindowsAndMessaging::STATE_SYSTEM_PROTECTED;
+    crate::uia::ensure_com_initialized().ok()?;
+    let root = accessible_root(hwnd).ok()?;
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let mut headers = Vec::new();
+    let mut rows = Vec::new();
+    unsafe {
+        let n = usize::try_from(root.accChildCount().ok()?).ok()?;
+        if n > 128 {
+            return None;
+        }
+        if n == 0 {
+            return Some(rows);
+        }
+        let mut children = vec![VARIANT::default(); n];
+        let mut got = 0;
+        AccessibleChildren(&root, 0, &mut children, &mut got).ok()?;
+        if got as usize != n {
+            return None;
+        }
+        for child in &children {
+            let item = dispatch_from_variant(child)?.cast::<IAccessible>().ok()?;
+            let role = VariantToUInt32(&item.get_accRole(&variant_i4(0)).ok()?).ok()?;
+            if role != ROLE_SYSTEM_COLUMNHEADER && role != ROLE_SYSTEM_ROW {
+                return None;
+            }
+            let count = item.accChildCount().ok()?;
+            if !(1..=32).contains(&count) {
+                return None;
+            }
+            let mut cells = Vec::new();
+            for i in 1..=count {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let id = variant_i4(i);
+                if let Ok(state) = item.get_accState(&id)
+                    && VariantToUInt32(&state).ok()? & STATE_SYSTEM_PROTECTED != 0
+                {
+                    return None;
+                }
+                let cell = item
+                    .get_accName(&id)
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                cells.push(cell);
+            }
+            if role == ROLE_SYSTEM_COLUMNHEADER {
+                headers = cells;
+            } else {
+                if cells.iter().all(String::is_empty) {
+                    return None;
+                }
+                rows.push(grid_line(&headers, &cells));
+            }
+        }
+    }
+    Some(rows)
+}
+
+fn grid_line(headers: &[String], cells: &[String]) -> String {
+    cells
+        .iter()
+        .enumerate()
+        .map(
+            |(i, cell)| match headers.get(i).filter(|s| !s.trim().is_empty()) {
+                Some(label) => format!("{label}={cell}"),
+                None => format!("col{}={cell}", i + 1),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[test]
+fn grid_columns_do_not_shift_when_headers_or_cells_are_missing() {
+    assert_eq!(
+        grid_line(
+            &["Item".into(), "".into()],
+            &["A".into(), "".into(), "0.7".into()]
+        ),
+        "Item=A | col2= | col3=0.7"
+    );
+}
+
 fn accessible_root(hwnd: HWND) -> windows::core::Result<IAccessible> {
     unsafe {
         let mut raw = std::ptr::null_mut();

@@ -380,7 +380,49 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
             continue;
         }
         let style = style(child);
-        let Some(mut role) = role_of(&class_name(child), style) else {
+        let class = class_name(child);
+        if class.eq_ignore_ascii_case("XTPGrid") {
+            let bounds = rect_of(child);
+            let rows = crate::ia2::grid_rows(child);
+            unlisted |= rows.is_none();
+            let status = match &rows {
+                None => "rows unavailable; inspect Screenshot",
+                Some(r) if r.is_empty() => "no rows reported",
+                Some(_) => "rows in column order",
+            };
+            let caption = format!(
+                "Grid ({status}) screen bounds [{},{},{},{}]",
+                bounds.left, bounds.top, bounds.right, bounds.bottom
+            );
+            for (index, name) in std::iter::once(caption)
+                .chain(rows.unwrap_or_default())
+                .enumerate()
+            {
+                elements.push(RawElement {
+                    parent_index: index_of.get(&(parent.0 as isize)).copied(),
+                    runtime_id: vec![RUNTIME_ID_MARK, child.0 as isize as i32, index as i32],
+                    supported_actions: Vec::new(),
+                    control_type: UIA_TextControlTypeId.0,
+                    name,
+                    automation_id: String::new(),
+                    rect: bounds,
+                    is_enabled: true,
+                    is_offscreen: false,
+                    has_keyboard_focus: false,
+                    is_modal: false,
+                    clickable_point: None,
+                    is_scrollable: false,
+                    scroll_position: Default::default(),
+                    value: String::new(),
+                    states: Vec::new(),
+                    native_window: None,
+                    list_view: None,
+                });
+            }
+            has_control = true;
+            continue;
+        }
+        let Some(mut role) = role_of(&class, style) else {
             // A container is read through the controls inside it.
             unlisted |= !has_visible_child(child);
             continue;
