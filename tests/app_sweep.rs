@@ -34,24 +34,37 @@ fn desktop_lock() -> std::sync::MutexGuard<'static, ()> {
 struct App {
     pid: u32,
     handle: isize,
+    title: String,
 }
 
 impl App {
-    /// Starts `command` and waits for a visible window whose title contains
-    /// `title_fragment`. Returns `None` when the app never appears, so a test
-    /// can skip rather than fail on a machine without it.
-    fn launch(command: &str, args: &[&str], title_fragment: &str) -> Option<Self> {
+    /// Starts `command` and waits for the window it brings up, whatever the
+    /// language its title is in. Returns `None` when none appears, so a test
+    /// can skip rather than fail on a machine without it, or where the app
+    /// only has the one window the user already opened.
+    fn launch(command: &str, args: &[&str]) -> Option<Self> {
+        let open: Vec<isize> = window::list_current_windows()
+            .iter()
+            .map(|window| window.handle)
+            .collect();
         let child = Command::new(command).args(args).spawn().ok()?;
         let spawned_pid = child.id();
 
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             // The launcher process often is not the one that owns the window
-            // (a shell stub hands off to a packaged app), so match on the
-            // title and take whatever process owns it.
-            if let Some(found) = window::list_current_windows()
+            // (a shell stub hands off to a packaged app), so take the window
+            // that was not there before, the process's own if it has one.
+            let new: Vec<_> = window::list_current_windows()
                 .into_iter()
-                .find(|candidate| candidate.title.contains(title_fragment))
+                .filter(|candidate| {
+                    !open.contains(&candidate.handle) && !candidate.title.trim().is_empty()
+                })
+                .collect();
+            if let Some(found) = new
+                .iter()
+                .find(|candidate| candidate.pid == spawned_pid)
+                .or_else(|| new.first())
             {
                 // An app that ends up running elevated cannot be terminated
                 // from this unelevated process, and an elevated window left
@@ -72,12 +85,16 @@ impl App {
                 // the title is not yet the one hosting the controls, and a
                 // capture taken in that gap finds the frame and nothing in
                 // it. Wait until the handle behind the title stops changing.
-                let handle = settle_window(title_fragment, found.handle);
+                let handle = settle_window(&found.title, found.handle);
                 let pid = window::list_current_windows()
                     .into_iter()
                     .find(|candidate| candidate.handle == handle)
                     .map_or(found.pid, |candidate| candidate.pid);
-                return Some(Self { pid, handle });
+                return Some(Self {
+                    pid,
+                    handle,
+                    title: found.title.clone(),
+                });
             }
             if Instant::now() >= deadline {
                 let _ = Command::new("taskkill")
@@ -90,21 +107,21 @@ impl App {
     }
 }
 
-/// Waits until the window behind `title_fragment` stops changing identity and
+/// Waits until the window behind `title` stops changing identity and
 /// actually reports controls, returning the handle that settled.
-fn settle_window(title_fragment: &str, initial: isize) -> isize {
+fn settle_window(title: &str, initial: isize) -> isize {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut handle = initial;
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let current = window::list_current_windows()
             .into_iter()
-            .find(|candidate| candidate.title.contains(title_fragment))
+            .find(|candidate| candidate.title == title)
             .map(|candidate| candidate.handle);
         if let Some(current) = current {
             handle = current;
             let has_controls = capture(&SnapshotParams {
-                window: Some(title_fragment.to_string()),
+                window: Some(title.to_string()),
                 use_vision: Some(BoolOrString::Bool(false)),
                 timeout_ms: Some(5_000),
                 ..Default::default()
@@ -226,11 +243,11 @@ fn assert_capture_is_usable(app: &App, label: &str, result: &SnapshotResult) {
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn notepad_is_capturable() {
     let _desktop = desktop_lock();
-    let Some(app) = App::launch("notepad.exe", &[], "メモ帳") else {
+    let Some(app) = App::launch("notepad.exe", &[]) else {
         not_checked("Notepad did not appear");
         return;
     };
-    let result = capture_window("メモ帳");
+    let result = capture_window(&app.title);
     assert_capture_is_usable(&app, "notepad", &result);
 }
 
@@ -242,11 +259,11 @@ fn notepad_is_capturable() {
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn a_packaged_app_is_reachable_by_its_title() {
     let _desktop = desktop_lock();
-    let Some(app) = App::launch("cmd", &["/c", "start", "", "ms-settings:"], "設定") else {
+    let Some(app) = App::launch("cmd", &["/c", "start", "", "ms-settings:"]) else {
         not_checked("Settings did not appear");
         return;
     };
-    let result = capture_window("設定");
+    let result = capture_window(&app.title);
     assert_capture_is_usable(&app, "settings", &result);
 
     // The controls live in the core window, not the frame the title belongs
@@ -267,11 +284,11 @@ fn a_packaged_app_is_reachable_by_its_title() {
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn calculator_exposes_its_buttons_and_its_readout() {
     let _desktop = desktop_lock();
-    let Some(app) = App::launch("calc.exe", &[], "電卓") else {
+    let Some(app) = App::launch("calc.exe", &[]) else {
         not_checked("Calculator did not appear");
         return;
     };
-    let result = capture_window("電卓");
+    let result = capture_window(&app.title);
     assert_capture_is_usable(&app, "calculator", &result);
 
     // The digit keys are what makes it drivable at all.
@@ -291,11 +308,11 @@ fn calculator_exposes_its_buttons_and_its_readout() {
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn registry_editor_is_capturable() {
     let _desktop = desktop_lock();
-    let Some(app) = App::launch("regedit.exe", &[], "レジストリ エディター") else {
+    let Some(app) = App::launch("regedit.exe", &[]) else {
         not_checked("Registry Editor did not appear (it may need elevation)");
         return;
     };
-    let result = capture_window("レジストリ エディター");
+    let result = capture_window(&app.title);
     assert_capture_is_usable(&app, "regedit", &result);
 }
 
@@ -347,10 +364,10 @@ fn an_elevated_window_is_reported_as_blocked_not_empty() {
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn paint_is_capturable() {
     let _desktop = desktop_lock();
-    let Some(app) = App::launch("mspaint.exe", &[], "ペイント") else {
+    let Some(app) = App::launch("mspaint.exe", &[]) else {
         not_checked("Paint did not appear");
         return;
     };
-    let result = capture_window("ペイント");
+    let result = capture_window(&app.title);
     assert_capture_is_usable(&app, "paint", &result);
 }

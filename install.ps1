@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Installs desktop-operation for Claude Code.
+Installs desktop-operation for Claude Code, and for Codex when asked.
 
 .DESCRIPTION
 Copies the release binary to a per-user install directory, installs the bundled
@@ -9,7 +9,7 @@ Claude Code skill to %USERPROFILE%\.claude\skills so it is available in every
 project, and registers the MCP server in Claude Code's user-scope configuration
 via `claude mcp add --scope user`.
 If the Codex CLI is available, warn when its desktop-operation registration
-points to another executable. The installer does not modify Codex settings.
+points to another executable. Codex settings are changed only with -Codex.
 
 The binary comes from one of three places, in order of preference:
   -FromRelease  downloads a prebuilt archive from GitHub Releases (no Rust needed)
@@ -31,9 +31,21 @@ Rust toolchain. Implies -SkipBuild.
 .PARAMETER Version
 Release tag to download with -FromRelease. Defaults to `latest`.
 
+.PARAMETER AgentSkills
+Also install the skill to %USERPROFILE%\.agents\skills, the folder Codex and
+other agents share.
+
+.PARAMETER Codex
+Also register the MCP server in Codex via `codex mcp add`, replacing an existing
+desktop-operation registration. Implies -AgentSkills.
+
 .EXAMPLE
 ./install.ps1 -FromRelease
 Installs the latest prebuilt release without a Rust toolchain.
+
+.EXAMPLE
+./install.ps1 -FromRelease -Codex
+Installs the latest release for both Claude Code and Codex.
 #>
 # Every parameter is named-only. Callers that forward arguments as an array
 # (dotfiles' Install-DevTools does: `& $installer @($tool.Args)`) would
@@ -44,17 +56,42 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\desktop-operation'),
     [switch]$SkipBuild,
     [switch]$FromRelease,
-    [string]$Version = 'latest'
+    [string]$Version = 'latest',
+    [switch]$AgentSkills,
+    [switch]$Codex
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Get-CodexCli {
+    Get-Command -Name codex.exe, codex.cmd -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+}
+
+function Register-CodexDesktopOperation {
+    param([string]$InstalledPath)
+
+    $cli = Get-CodexCli
+    if (-not $cli) {
+        Write-Warning 'codex CLI not found. Register the server manually:'
+        Write-Host "  codex mcp add desktop-operation -- `"$InstalledPath`""
+        return
+    }
+    # Removing an entry that does not exist fails, and that is fine.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $cli.Source mcp remove desktop-operation *> $null
+    $ErrorActionPreference = $prevEap
+    & $cli.Source mcp add desktop-operation -- $InstalledPath
+    if ($LASTEXITCODE -ne 0) { throw 'codex mcp add failed.' }
+    Write-Host 'Registered MCP server "desktop-operation" in Codex.'
+}
 
 function Test-CodexDesktopRegistration {
     param([string]$InstalledPath)
 
     # Use the CLI's effective configuration, including CODEX_HOME and overrides.
-    $cli = Get-Command -Name codex.exe, codex.cmd -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
+    $cli = Get-CodexCli
     if (-not $cli) { return }
     try {
         $json = & $cli.Source mcp get desktop-operation --json 2>$null
@@ -180,7 +217,11 @@ try {
     $exePath = Join-Path $InstallDir 'desktop-operation.exe'
     Copy-Item $exeSource $exePath -Force
     Write-Host "Installed binary: $exePath"
-    Test-CodexDesktopRegistration -InstalledPath $exePath
+    if ($Codex) {
+        Register-CodexDesktopOperation -InstalledPath $exePath
+    } else {
+        Test-CodexDesktopRegistration -InstalledPath $exePath
+    }
 
     # 3. Install the skill user-wide. The repo copy under .claude\skills only
     #    loads when working inside this repository; copying it to the user skills
@@ -192,10 +233,14 @@ try {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
     if ($skillSource) {
-        $skillDest = Join-Path $env:USERPROFILE '.claude\skills\desktop-operation'
-        New-Item -ItemType Directory -Force -Path $skillDest | Out-Null
-        Copy-Item (Join-Path $skillSource '*') $skillDest -Recurse -Force
-        Write-Host "Installed skill: $skillDest"
+        $skillFolders = @('.claude\skills')
+        if ($AgentSkills -or $Codex) { $skillFolders += '.agents\skills' }
+        foreach ($folder in $skillFolders) {
+            $skillDest = Join-Path $env:USERPROFILE "$folder\desktop-operation"
+            New-Item -ItemType Directory -Force -Path $skillDest | Out-Null
+            Copy-Item (Join-Path $skillSource '*') $skillDest -Recurse -Force
+            Write-Host "Installed skill: $skillDest"
+        }
     } else {
         Write-Warning 'Skill files not found; skipping skill installation.'
     }
@@ -230,4 +275,4 @@ try {
     }
 }
 
-Write-Host 'Done. Restart Claude Code sessions to pick up the server and skill.'
+Write-Host 'Done. Restart agent sessions to pick up the server and skill.'

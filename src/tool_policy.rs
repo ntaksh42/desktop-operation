@@ -116,6 +116,7 @@ pub fn wait_for_observers(process: Option<u32>) {
 #[derive(Debug)]
 pub struct ToolCall {
     name: &'static str,
+    started: std::time::Instant,
     finished: bool,
     _badge: crate::badge::BadgeGuard,
 }
@@ -123,18 +124,19 @@ pub struct ToolCall {
 impl ToolCall {
     pub fn begin(name: &'static str) -> Result<Self, String> {
         if tool_is_disabled(name) {
-            write_audit(name, false);
+            write_audit(name, false, None);
             return Err(format!("Tool '{name}' is disabled by configuration."));
         }
         Ok(Self {
             name,
+            started: std::time::Instant::now(),
             finished: false,
             _badge: crate::badge::begin(name),
         })
     }
 
     pub fn finish(mut self, ok: bool) {
-        write_audit(self.name, ok);
+        write_audit(self.name, ok, Some(self.started.elapsed()));
         self.finished = true;
     }
 }
@@ -142,7 +144,7 @@ impl ToolCall {
 impl Drop for ToolCall {
     fn drop(&mut self) {
         if !self.finished {
-            write_audit(self.name, false);
+            write_audit(self.name, false, Some(self.started.elapsed()));
         }
     }
 }
@@ -158,7 +160,8 @@ pub fn tool_is_disabled(name: &str) -> bool {
         })
 }
 
-fn write_audit(tool: &str, ok: bool) {
+/// `took` is missing for a call that was refused before it began.
+fn write_audit(tool: &str, ok: bool, took: Option<std::time::Duration>) {
     let Ok(path) = std::env::var("WINDOWS_MCP_AUDIT_LOG") else {
         return;
     };
@@ -170,6 +173,7 @@ fn write_audit(tool: &str, ok: bool) {
         "session": crate::badge::session_label(),
         "tool": tool,
         "ok": ok,
+        "duration_ms": took.map(|took| took.as_millis() as u64),
     });
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{record}");
@@ -250,7 +254,8 @@ mod tests {
         assert_eq!(record["ok"], true);
         assert!(record["ts"].is_string());
         assert!(record["session"].is_string());
-        assert_eq!(record.as_object().unwrap().len(), 4);
+        assert!(record["duration_ms"].is_u64());
+        assert_eq!(record.as_object().unwrap().len(), 5);
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -17,8 +17,11 @@ $rows = foreach ($line in [System.IO.File]::ReadLines($auditPath)) {
     $record = $line | ConvertFrom-Json
     $ts = [System.Net.WebUtility]::HtmlEncode([string]$record.ts)
     $tool = [System.Net.WebUtility]::HtmlEncode([string]$record.tool)
+    $session = [System.Net.WebUtility]::HtmlEncode([string]$record.session)
+    # Records of earlier versions have no duration.
+    $took = if ($null -ne $record.duration_ms) { '{0:N0}' -f $record.duration_ms } else { '' }
     $ok = if ($record.ok) { 'Success' } else { 'Failure' }
-    "<tr><td>$ts</td><td>$tool</td><td>$ok</td></tr>"
+    "<tr><td>$ts</td><td>$session</td><td>$tool</td><td class=`"number`">$took</td><td>$ok</td></tr>"
 }
 
 $html = @"
@@ -32,12 +35,13 @@ $html = @"
     table { border-collapse: collapse; width: 100%; }
     th, td { border: 1px solid #ccc; padding: .5rem; text-align: left; }
     th { background: #f3f3f3; }
+    td.number { text-align: right; }
   </style>
 </head>
 <body>
   <h1>Windows MCP Audit Trace</h1>
   <table>
-    <thead><tr><th>Time</th><th>Tool</th><th>Result</th></tr></thead>
+    <thead><tr><th>Time</th><th>Session</th><th>Tool</th><th>Duration (ms)</th><th>Result</th></tr></thead>
     <tbody>
 $($rows -join "`n")
     </tbody>
