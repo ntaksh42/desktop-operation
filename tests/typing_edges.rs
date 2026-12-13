@@ -253,6 +253,7 @@ fn a_field_with_its_middle_covered_is_typed_into_by_id() {
         label: Some(field as i64),
         clear: Some(BoolOrString::Bool(true)),
         caret_position: None,
+        report_text: None,
         press_enter: None,
     })
     .expect("typing failed");

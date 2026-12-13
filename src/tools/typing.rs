@@ -77,6 +77,8 @@ pub struct TypeParams {
     pub caret_position: Option<CaretPosition>,
     /// Press Enter after typing. Defaults to false.
     pub press_enter: Option<BoolOrString>,
+    /// In background combo selection, also report newly visible text in the same window.
+    pub report_text: Option<bool>,
 }
 
 /// Types `text` at the resolved location and returns the confirmation
@@ -182,15 +184,29 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
     let press_enter = opt_bool(&params.press_enter, false)?;
     let clear = opt_bool(&params.clear, false)?;
     let edit = background_edit(clear, params.caret_position.unwrap_or(CaretPosition::Idle));
+    let mut baseline = None;
     let written = resolve_node_required(params.loc.clone(), params.label, PointTarget::Text)
-        .and_then(|node| set_value_report(&node, &params.text, edit).map(|value| (node, value)));
+        .and_then(|node| {
+            if params.report_text == Some(true) && node.control_type == "combobox" && !press_enter {
+                baseline = Some(super::invoke_element::combo_text(window::root_window(
+                    node.owner_handle,
+                )));
+            }
+            set_value_report(&node, &params.text, edit).map(|value| (node, value))
+        });
     match written {
         Ok((node, value)) => {
             if !press_enter {
-                return Ok(format!(
+                let mut message = format!(
                     "Typed into {} (background mode). {value}",
                     describe_node(&node)
-                ));
+                );
+                if let Some(before) = baseline {
+                    let after =
+                        super::invoke_element::combo_text(window::root_window(node.owner_handle));
+                    message.push_str(&super::invoke_element::combo_change(before, after));
+                }
+                return Ok(message);
             }
             let point = resolve_point_required(params.loc, params.label)?;
             posted_enter(point).map_err(|error| {

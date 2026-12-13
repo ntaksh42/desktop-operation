@@ -60,6 +60,7 @@ fn type_params(label: u64, text: &str, clear: bool, caret: CaretPosition) -> Typ
         label: Some(label as i64),
         clear: Some(BoolOrString::Bool(clear)),
         caret_position: Some(caret),
+        report_text: None,
         press_enter: None,
     }
 }

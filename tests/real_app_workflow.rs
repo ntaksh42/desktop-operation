@@ -143,6 +143,7 @@ fn text_typed_into_notepad_registers_as_an_edit() {
         label: Some(surface.element_id as i64),
         clear: Some(BoolOrString::Bool(false)),
         caret_position: None,
+        report_text: None,
         press_enter: None,
     })
     .expect("typing failed");
@@ -197,6 +198,7 @@ fn long_text_arrives_whole_in_a_real_editor() {
         label: Some(surface.element_id as i64),
         clear: Some(BoolOrString::Bool(true)),
         caret_position: None,
+        report_text: None,
         press_enter: None,
     })
     .expect("typing failed");

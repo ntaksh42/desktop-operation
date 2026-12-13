@@ -206,6 +206,7 @@ fn type_text(id: u64, text: &str, clear: bool) -> Result<String, String> {
         label: Some(id as i64),
         clear: Some(BoolOrString::Bool(clear)),
         caret_position: None,
+        report_text: None,
         press_enter: None,
     })
 }

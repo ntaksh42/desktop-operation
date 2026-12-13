@@ -73,6 +73,7 @@ fn a_capture_then_act_loop_holds_together() {
         label: Some(edit.element_id as i64),
         clear: Some(BoolOrString::Bool(true)),
         caret_position: None,
+        report_text: None,
         press_enter: None,
     })
     .expect("typing failed");
@@ -210,6 +211,7 @@ fn typing_into_two_fields_in_turn_keeps_them_separate() {
             label: None,
             clear: Some(BoolOrString::Bool(true)),
             caret_position: None,
+            report_text: None,
             press_enter: None,
         })
         .expect("typing failed");

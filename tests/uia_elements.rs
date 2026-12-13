@@ -214,6 +214,7 @@ fn type_delivers_short_text_verbatim_character_by_character() {
         label: None,
         clear: None,
         caret_position: Some(CaretPosition::End),
+        report_text: None,
         press_enter: None,
     })
     .expect("Type failed");
@@ -242,6 +243,7 @@ fn type_delivers_long_text_verbatim_through_the_clipboard() {
         label: None,
         clear: None,
         caret_position: Some(CaretPosition::End),
+        report_text: None,
         press_enter: None,
     })
     .expect("Type failed");
@@ -275,6 +277,7 @@ fn type_with_clear_replaces_the_existing_content() {
         label: None,
         clear: None,
         caret_position: Some(CaretPosition::End),
+        report_text: None,
         press_enter: None,
     })
     .expect("Type failed");
@@ -287,6 +290,7 @@ fn type_with_clear_replaces_the_existing_content() {
         label: None,
         clear: Some(desktop_operation::params::BoolOrString::Bool(true)),
         caret_position: Some(CaretPosition::End),
+        report_text: None,
         press_enter: None,
     })
     .expect("Type failed");

@@ -1956,6 +1956,26 @@ const WINDOW_CLOSED: &str = "The window closed.";
 const NO_TEXT_CHANGE: &str = "Window text: no change since the last Snapshot.";
 
 /// Says which text appeared.
+pub(super) fn combo_text(owner: isize) -> Option<Vec<String>> {
+    let capture = snapshot::capture_window_with_ids(owner).ok()?;
+    Some(window_text(capture.informative_nodes.iter(), &[], owner))
+}
+
+pub(super) fn combo_change(before: Option<Vec<String>>, after: Option<Vec<String>>) -> String {
+    let (Some(before), Some(after)) = (before, after) else {
+        return "\nCould not compare the surrounding window text.".into();
+    };
+    let added: Vec<_> = after
+        .into_iter()
+        .filter(|line| !before.contains(line))
+        .collect();
+    if added.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", describe_new_text(&added))
+    }
+}
+
 fn describe_new_text(new_text: &[String]) -> String {
     if new_text.is_empty() {
         return NO_TEXT_CHANGE.to_string();
@@ -2381,6 +2401,17 @@ mod tests {
             validate_fallback(&node, (21, 21, 100, 100)).unwrap_err(),
             "Element center is outside the current owner window"
         );
+    }
+
+    #[test]
+    fn combo_changes_only_report_new_lines() {
+        let old = Some(vec!["Model".to_string()]);
+        assert_eq!(combo_change(old.clone(), old.clone()), "");
+        let message = combo_change(
+            old,
+            Some(vec!["Model".into(), "Launch another editor".into()]),
+        );
+        assert!(message.contains("Launch another editor") && !message.contains("Model"));
     }
 
     #[test]

@@ -173,6 +173,7 @@ fn typing_into_a_closed_window_is_refused() {
         label: Some(edit.element_id as i64),
         clear: Some(BoolOrString::Bool(false)),
         caret_position: None,
+        report_text: None,
         press_enter: None,
     })
     .expect_err("typing into a closed window should fail");
