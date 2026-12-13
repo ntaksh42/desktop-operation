@@ -992,7 +992,26 @@ fn walk_window_with_retry(
             },
         );
         let error = match walked {
-            Some(Ok(Some((read, true)))) => return WalkWindowResult::Success(read),
+            Some(Ok(Some((read, true)))) => {
+                // Inspect the raw tree before any caller-supplied name/role filter.
+                // Some modal providers return only empty layout containers.
+                if !dom
+                    && in_dialog
+                    && window::is_enabled(handle)
+                    && read.1.iter().all(|e| {
+                        e.is_offscreen
+                            || (e.name.trim().is_empty()
+                                && e.value.is_empty()
+                                && e.supported_actions.is_empty())
+                    })
+                {
+                    return match crate::win32_tree::walk_window(hwnd, false) {
+                        Some(native) if !native.elements.is_empty() => WalkWindowResult::Win32(native),
+                        _ => WalkWindowResult::Failed("UI Automation returned no visible controls and window messages found no readable standard controls".into()),
+                    };
+                }
+                return WalkWindowResult::Success(read);
+            }
             Some(Ok(Some((read, false)))) => return WalkWindowResult::Partial(read),
             Some(Ok(None)) => return WalkWindowResult::DeadlineExceeded,
             Some(Err(error)) => error,
