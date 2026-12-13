@@ -9,8 +9,23 @@
 //! is where the resulting `interactive_nodes`/`scrollable_nodes` end up so
 //! Click/Type/Scroll/Move/MultiSelect/MultiEdit can resolve a `label`.
 
+mod annotate;
+mod narrowing;
+mod render;
+mod unread;
+mod walk;
+
+use annotate::draw_annotations;
+use narrowing::Narrowing;
+pub(crate) use narrowing::branch_note;
+pub(super) use narrowing::{count_matches, hidden_list_matches};
+use render::*;
+pub(crate) use render::{control_line, display_name};
+use unread::*;
+use walk::{SINGLE_WINDOW_GRACE, WalkWindowResult, Walker, walk_scan_targets};
+
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rmcp::schemars;
@@ -19,7 +34,6 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::UIA_E_TIMEOUT;
 
 use crate::params::{BoolOrString, ListOrString, opt_bool};
-use crate::tools::opened;
 use crate::tools::screenshot;
 use crate::{capture, display, ia2, state, uia, vdm, window};
 
@@ -49,6 +63,8 @@ struct ScanOptions {
     handle: Option<isize>,
     /// Only the window `handle`, without the rest of its application.
     alone: bool,
+    /// Only this element of the window `handle` and what is inside it.
+    part: Option<Arc<state::ElementNode>>,
     timeout: Duration,
 }
 
@@ -84,40 +100,10 @@ impl ScanOptions {
             window,
             handle: None,
             alone: false,
+            part: None,
             timeout: Duration::from_millis(timeout_ms),
         })
     }
-}
-
-/// Whether two same-titled windows are two views of one application rather
-/// than two applications.
-///
-/// The same process is the simple case, unless the two are windows of one
-/// kind with titles of their own that differ: Windows 11 Notepad and File
-/// Explorer show each document or folder in its own window of one process,
-/// and naming one of them means that one. A popup or a dialog is of another
-/// kind and still belongs to its window.
-///
-/// The other case is a packaged (UWP) app:
-/// Windows shows it through an `ApplicationFrameWindow` owned by
-/// `ApplicationFrameHost.exe` with the app's own `CoreWindow` hosted inside,
-/// so the pair carries one title across two processes.
-fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> bool {
-    if a.pid == b.pid {
-        // ApplicationFrameHost frames every packaged app in one process.
-        if a.class_name == "ApplicationFrameWindow" && b.class_name == "ApplicationFrameWindow" {
-            return a.title == b.title;
-        }
-        let separate_documents = a.class_name == b.class_name
-            && !a.title.is_empty()
-            && !b.title.is_empty()
-            && a.title != b.title;
-        return !separate_documents;
-    }
-    let frame_and_core = |x: &window::SnapshotWindow, y: &window::SnapshotWindow| {
-        x.class_name == "ApplicationFrameWindow" && y.class_name.starts_with("Windows.UI.Core")
-    };
-    !a.title.is_empty() && a.title == b.title && (frame_and_core(a, b) || frame_and_core(b, a))
 }
 
 /// Whether `candidate` is read along with the window a caller named.
@@ -128,148 +114,8 @@ fn same_application(a: &window::SnapshotWindow, b: &window::SnapshotWindow) -> b
 /// UI Automation one request at a time, so reading the owner as well can
 /// leave the named window unread when the time is up.
 fn related(named: &window::SnapshotWindow, candidate: &window::SnapshotWindow) -> bool {
-    same_application(named, candidate) && !window::owned_by(named.handle, candidate.handle)
-}
-
-/// Most window titles a failed lookup suggests.
-const MAX_SUGGESTED_TITLES: usize = 5;
-
-/// Finds the one window whose title best matches `query`, or else the menu
-/// popup Snapshot showed under that name. Within a Sequence, `@opened` is the
-/// window an earlier step opened.
-pub(crate) fn find_window<'a>(
-    query: &str,
-    windows: &'a [window::SnapshotWindow],
-) -> Result<&'a window::SnapshotWindow, String> {
-    if opened::is_reference(Some(query)) {
-        let handle = opened::resolve()?;
-        let found = windows
-            .iter()
-            .find(|candidate| candidate.handle == handle)
-            .ok_or_else(|| format!("The window that {} names is not listed", opened::REFERENCE))?;
-        crate::deadline::involve(found.pid);
-        return Ok(found);
-    }
-    if let Some((pid, title)) = window::pid_query(query)? {
-        let target = window::pid_target(
-            pid,
-            title,
-            windows.iter().map(|w| (w, w.pid, w.title.as_str())),
-        )?
-        .ok_or_else(|| format!("Window not found: {query}"))?;
-        crate::deadline::involve(pid);
-        return Ok(target);
-    }
-    find_titled_window(query, windows).or_else(|error| {
-        find_menu_popup(query, windows, |handle| {
-            window::is_captionless_popup(handle)
-                .then(|| crate::uia::window_root_name(handle))
-                .flatten()
-        })
-        .ok_or(error)
-    })
-}
-
-/// A menu's popup has no title; Snapshot names it by what UI Automation calls
-/// it, the name of its menu ("File"), so a caller passes that name back.
-/// `name_of` gives that name, or `None` for a window that is not a popup.
-fn find_menu_popup<'a>(
-    query: &str,
-    windows: &'a [window::SnapshotWindow],
-    name_of: impl Fn(isize) -> Option<String>,
-) -> Option<&'a window::SnapshotWindow> {
-    let query = query.to_lowercase();
-    windows
-        .iter()
-        .filter(|candidate| candidate.title.is_empty())
-        .find(|candidate| {
-            name_of(candidate.handle).is_some_and(|name| {
-                let name = name.to_lowercase();
-                name == query || crate::fuzzy::ratio(&query, &name) >= 90.0
-            })
-        })
-}
-
-fn find_titled_window<'a>(
-    query: &str,
-    windows: &'a [window::SnapshotWindow],
-) -> Result<&'a window::SnapshotWindow, String> {
-    let query = query.to_lowercase();
-    // Window titles carry document names, counts, and the application
-    // name ("repo and 6 more pages - Personal - Microsoft Edge"), so a
-    // caller names the part they know. Whole-string `ratio` scores such a
-    // query by how much of the title it fails to cover, which put even a
-    // verbatim prefix of a long title under the cutoff. Score by the best
-    // matching window of the title instead, keeping `ratio` so a query
-    // that does span the whole title still wins over a partial hit.
-    let mut scored: Vec<_> = windows
-        .iter()
-        .map(|candidate| {
-            let title = candidate.title.to_lowercase();
-            let mut score = crate::fuzzy::ratio(&query, &title);
-            // `partial_ratio` slides the shorter string across the longer
-            // one, so a title shorter than the query scores 100 whenever
-            // the title appears anywhere in it — "Claude" would beat
-            // "Claude Settings" for the query "Claude Settings". Trust it
-            // only when the query is the shorter side, which is the case
-            // it exists for: naming part of a long title.
-            if query.chars().count() <= title.chars().count() {
-                score = score.max(crate::fuzzy::partial_ratio(&query, &title));
-            }
-            (candidate, score)
-        })
-        .collect();
-    let (mut scored, mut misses): (Vec<_>, Vec<_>) =
-        scored.drain(..).partition(|(_, score)| *score >= 70.0);
-    // Partial matching scores every title containing the query at 100, so
-    // ties are now common ("GitHub" against two open tabs). Prefer the
-    // shortest title among equals: it is the one the query covers most of,
-    // and therefore the closest thing to what was asked for. Only a tie on
-    // both score and length is genuinely ambiguous.
-    scored.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| a.0.title.chars().count().cmp(&b.0.title.chars().count()))
-    });
-    let Some((best, best_score)) = scored.first() else {
-        // A title changes with what the window shows ("*draft - Notepad"
-        // once edited), so name the windows that are there.
-        misses.retain(|(candidate, _)| !candidate.title.trim().is_empty());
-        misses.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut titles: Vec<String> = Vec::new();
-        for (candidate, _) in misses {
-            let title = format!("{:?}", candidate.title);
-            if !titles.contains(&title) {
-                titles.push(title);
-            }
-        }
-        if titles.is_empty() {
-            return Err(format!("Window not found: {query}"));
-        }
-        titles.truncate(MAX_SUGGESTED_TITLES);
-        return Err(format!(
-            "Window not found: {query}. Closest open windows: {}",
-            titles.join(", ")
-        ));
-    };
-    let best_len = best.title.chars().count();
-    // Two equally good matches are not always two answers. A packaged
-    // (UWP) app is shown through a pair: `ApplicationFrameHost.exe` owns
-    // the `ApplicationFrameWindow` that carries the title, and the app's
-    // own process owns the `CoreWindow` inside it. They share a title and
-    // have *different* pids, so treating that as ambiguous made every
-    // packaged app unreachable by name. Only a rival that is neither half
-    // of such a pair is a real choice for the caller.
-    if scored.iter().skip(1).any(|(candidate, score)| {
-        (*score - *best_score).abs() < f64::EPSILON
-            && candidate.title.chars().count() == best_len
-            && !same_application(best, candidate)
-    }) {
-        return Err(format!("Window query is ambiguous: {query}"));
-    }
-    // Known from here on, so that a dialog of the application ends a wait
-    // that stops anywhere in reading it.
-    crate::deadline::involve(best.pid);
-    Ok(best)
+    crate::window_search::same_application(named, candidate)
+        && !window::owned_by(named.handle, candidate.handle)
 }
 
 fn select_scan_targets<'a>(
@@ -295,7 +141,7 @@ fn select_scan_targets<'a>(
         return Ok(application_windows);
     }
     if let Some(query) = options.window.as_deref() {
-        let best = find_window(query, windows)?;
+        let best = crate::window_search::find(query, windows)?;
         let scoped = window::pid_query(query)?.is_some();
         // Scan the matched window plus everything belonging to the same
         // application: its other windows, and — for a packaged app — the other
@@ -321,7 +167,7 @@ fn select_scan_targets<'a>(
             let mut application_windows = vec![foreground_window];
             application_windows.extend(windows.iter().filter(|candidate| {
                 candidate.handle != foreground_window.handle
-                    && same_application(foreground_window, candidate)
+                    && crate::window_search::same_application(foreground_window, candidate)
             }));
             Ok(application_windows)
         }
@@ -352,6 +198,11 @@ pub struct SnapshotParams {
         description = "Window title or pid:<id> followed by an optional title. A PID restricts the search to that process."
     )]
     pub window: Option<String>,
+    /// Read only the element an earlier answer gave this id (or named as the
+    /// `parent` of others: a list, tree, table, pane) and what is inside it.
+    /// Faster and shorter than the whole window; ids given before stay
+    /// usable. Takes the place of window.
+    pub root_id: Option<u64>,
     #[schemars(
         description = "Total UIA scan deadline in milliseconds (100-30000). Defaults to 2000 for a single window, 8000 for scope=all."
     )]
@@ -390,7 +241,8 @@ pub struct SnapshotParams {
     pub find: Option<String>,
     /// Read one matched edit in full. Requires find or role, without summary. Passwords stay hidden.
     pub full_value: Option<bool>,
-    /// Include list item values (descriptions) in find, including offscreen native rows.
+    /// Let find also match what a control holds: a field's text, a choice, or
+    /// a list row's other columns, offscreen native rows included.
     pub find_value: Option<bool>,
     #[schemars(
         description = "Return only elements of this control type, such as button or edit (case-insensitive), instead of the full report. Combines with find."
@@ -426,6 +278,8 @@ pub struct SnapshotResult {
     pub interactive_nodes: Vec<state::ElementNode>,
     pub scrollable_nodes: Vec<state::ElementNode>,
     pub informative_nodes: Vec<state::ElementNode>,
+    /// What holds listed elements and is not listed for itself.
+    pub containers: Vec<state::ElementNode>,
     /// Top-level windows targeted by the UI tree scan.
     pub scanned_windows: Vec<isize>,
     /// Whether the scan swept the whole desktop (`scope=all`).
@@ -455,6 +309,7 @@ pub fn snapshot(params: &SnapshotParams) -> Result<SnapshotOutput, String> {
     // While locked the foreground window is the lock screen and the desktop
     // cannot be captured; one named window is still reachable.
     if params.window.is_none()
+        && params.root_id.is_none()
         && params.scope.unwrap_or(SnapshotScope::Foreground) == SnapshotScope::Foreground
     {
         crate::background::ensure_desktop_visible("A Snapshot of the foreground window")?;
@@ -464,11 +319,61 @@ pub fn snapshot(params: &SnapshotParams) -> Result<SnapshotOutput, String> {
             "use_vision=true (use Screenshot with window for an image)",
         )?;
     }
-    let mut output = publish(capture(params))?;
+    let mut result = capture(params);
+    if let (Ok(result), Some(id)) = (&mut result, params.root_id) {
+        keep_rest(result, &state::resolve_container(id)?);
+    }
+    let mut output = publish(result)?;
     if let Some(note) = crate::background::locked_note() {
         output.text = format!("{note}\n{}", output.text);
     }
     Ok(output)
+}
+
+/// Adds to a read of the element `part` what the kept Snapshot of its window
+/// knows outside it, so that the ids given for the rest stay usable.
+fn keep_rest(result: &mut SnapshotResult, part: &state::ElementNode) {
+    result.actionable_complete = false;
+    let Some(kept) = state::kept_state_of(window::root_window(part.owner_handle)) else {
+        return;
+    };
+    let (left, top, right, bottom) = part.bounding_box;
+    let read: Vec<_> = result
+        .interactive_nodes
+        .iter()
+        .chain(&result.scrollable_nodes)
+        .chain(&result.informative_nodes)
+        .map(|node| node.runtime_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let outside = |node: &state::ElementNode| {
+        let (x, y) = node.center;
+        !(node.owner_handle == part.owner_handle
+            && (x >= left && x < right && y >= top && y < bottom
+                || read.contains(&node.runtime_id)))
+    };
+    result
+        .interactive_nodes
+        .extend(kept.interactive_nodes.into_iter().filter(outside));
+    result
+        .scrollable_nodes
+        .extend(kept.scrollable_nodes.into_iter().filter(outside));
+    result
+        .informative_nodes
+        .extend(kept.informative_nodes.into_iter().filter(outside));
+    result
+        .containers
+        .extend(kept.containers.into_iter().filter(outside));
+    for value in kept.value_text {
+        if !result.value_text.contains(&value) {
+            result.value_text.push(value);
+        }
+    }
+    for window in kept.windows {
+        if !result.scanned_windows.contains(&window) {
+            result.scanned_windows.push(window);
+        }
+    }
 }
 
 /// A Snapshot of the application owning the top-level window `handle`, for a
@@ -494,8 +399,12 @@ pub(crate) fn tree_section(text: &str) -> &str {
 
 /// Publishes a capture's element ids as the current desktop state.
 fn publish(result: Result<SnapshotResult, String>) -> Result<SnapshotOutput, String> {
-    let result =
-        result.map_err(|e| format!("Error capturing desktop state: {e}. Please try again."))?;
+    let result = result.map_err(|e| {
+        format!(
+            "Error capturing desktop state: {}. Please try again.",
+            e.trim_end_matches('.')
+        )
+    })?;
     Ok(retain(result, state::set_state))
 }
 
@@ -556,7 +465,7 @@ const RECENT_READ: Duration = Duration::from_secs(3);
 pub(crate) fn recent_read_of(query: Option<&str>) -> Option<state::DesktopState> {
     let handle = match query {
         Some(query) => {
-            find_window(query, &window::list_snapshot_windows())
+            crate::window_search::find(query, &window::list_snapshot_windows())
                 .ok()?
                 .handle
         }
@@ -669,6 +578,7 @@ fn retain(result: SnapshotResult, publish_state: fn(state::DesktopState)) -> Sna
         interactive_nodes: result.interactive_nodes,
         scrollable_nodes: result.scrollable_nodes,
         informative_nodes: result.informative_nodes,
+        containers: result.containers,
         value_text: result.value_text,
         use_dom: result.use_dom,
     });
@@ -678,67 +588,8 @@ fn retain(result: SnapshotResult, publish_state: fn(state::DesktopState)) -> Sna
     }
 }
 
-/// One window's UI-tree children, pre-formatted for the `UI Tree:` section.
-struct WindowTree {
-    name: String,
-    children: Vec<String>,
-}
-
 /// The element Chromium puts around a page. It stays when the page is hidden.
 const CHROMIUM_PAGE_HOST: &str = "Chrome Legacy Window";
-
-/// What became of one window's walk.
-#[allow(clippy::large_enum_variant)] // short-lived result; avoid an allocation on each window walk
-enum WalkWindowResult {
-    Success((uia::RawElement, Vec<uia::RawElement>)),
-    /// UI Automation read the window until the scan's time ran out.
-    Partial((uia::RawElement, Vec<uia::RawElement>)),
-    /// UI Automation could not read the window, and its standard controls
-    /// were read through their window messages instead.
-    Win32(crate::win32_tree::Win32Read),
-    /// The provider answered with an error, every time it was asked.
-    Failed(String),
-    /// The window's thread is not taking messages. A walk would only wait for
-    /// its timeout.
-    Unresponsive,
-    DeadlineExceeded,
-}
-
-/// Least time one window's walk is allowed when a capture is about a single
-/// application. A slow provider's complete tree a little late beats none: it
-/// is reported as an overrun instead of being cut off. A provider that takes
-/// longer than this is stuck, and the window is read through its window
-/// messages instead.
-const SINGLE_WINDOW_GRACE: Duration = Duration::from_millis(2500);
-
-/// Maximum time a window gets to answer the responsiveness probe.
-const MAX_RESPONSE_WAIT: Duration = Duration::from_millis(500);
-const STALLED_RESPONSE_WAIT: Duration = Duration::from_millis(300);
-
-/// How long a dialog, or a window one blocks, gets to answer UI Automation
-/// before its controls are read through their window messages instead.
-const MODAL_PROBE_WAIT: Duration = Duration::from_millis(600);
-
-/// The share of what is left of the scan that UI Automation gets for such a
-/// window once it answered the probe; the rest is for its window messages.
-const MODAL_UIA_SHARE: f32 = 0.6;
-
-/// The share of what is left of the scan that UI Automation gets for any
-/// other window; the rest is for its window messages when it takes longer.
-const UIA_SHARE: f32 = 0.9;
-
-/// Most time a walk may run past the scan's deadline when the capture is
-/// about one application (see [`SINGLE_WINDOW_GRACE`]), so that the call
-/// still answers within three seconds.
-const GRACE_PAST_DEADLINE: Duration = Duration::from_millis(400);
-
-/// The share of a walk's wait after which a window read one level at a time
-/// stops asking, so that what it read arrives before the wait ends.
-const LEVEL_WALK_SHARE: f32 = 0.9;
-
-/// How long an application whose walk did not come back gets to answer
-/// another request, before its windows are read through their messages.
-const UNANSWERED_PROBE: Duration = Duration::from_millis(300);
 
 /// How long to keep re-enumerating while the foreground window is missing
 /// from the scan list, and how long to wait between attempts.
@@ -776,336 +627,6 @@ fn enumerate_scan_windows(
     }
 }
 
-/// How a capture walks its windows. Each walk builds its own UIA objects on a
-/// thread of its own (see [`walk_window_with_retry`]).
-struct Walker {
-    mode: uia::ReadMode,
-    allow_native_fallback: bool,
-    collect_text: bool,
-    /// Whether a browser's window is walked through its whole DOM subtree.
-    use_dom: bool,
-}
-
-impl Walker {
-    fn new(
-        use_dom: bool,
-        collect_text: bool,
-        (mode, allow_native_fallback): (uia::ReadMode, bool),
-    ) -> Self {
-        Self {
-            mode,
-            allow_native_fallback: allow_native_fallback
-                && collect_text
-                && mode == uia::ReadMode::Snapshot,
-            collect_text,
-            use_dom,
-        }
-    }
-
-    /// Walks the window `handle` — through the DOM condition when `browser`
-    /// and the capture asked for it — and says whether the walk finished past
-    /// `deadline`.
-    fn walk(
-        &self,
-        (handle, browser): (isize, bool),
-        deadline: Instant,
-        grace: Duration,
-        max_retries: u32,
-    ) -> (WalkWindowResult, bool) {
-        let result = walk_window_with_retry(
-            self,
-            self.use_dom && browser,
-            HWND(handle as *mut _),
-            deadline,
-            grace,
-            max_retries,
-        );
-        (result, Instant::now() > deadline)
-    }
-}
-
-/// Most threads a capture walks windows on.
-const MAX_WALK_THREADS: usize = 8;
-
-/// Walks every window in `ordered`, returning the results in the same order.
-///
-/// Each window's walk is one cross-process cache build answered by that
-/// window's own UI thread, so walking them one after another left every other
-/// provider idle: a foreground application's three windows took three
-/// providers' time back to back, and a `scope=all` sweep the sum of every
-/// window on the desktop. The windows are walked on several threads instead,
-/// each with its own UIA objects in its own apartment.
-fn walk_scan_targets(
-    ordered: &[&window::SnapshotWindow],
-    use_dom: bool,
-    collect_text: bool,
-    deadline: Instant,
-    grace: Duration,
-    max_retries: u32,
-    read: (uia::ReadMode, bool),
-) -> Result<Vec<(WalkWindowResult, bool)>, String> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(1, MAX_WALK_THREADS)
-        .min(ordered.len());
-    let targets: Vec<(isize, bool)> = ordered
-        .iter()
-        .map(|win| {
-            // The watchdog's call context is on this thread, even when UIA
-            // walks the window on a scoped worker thread.
-            crate::deadline::involve(win.pid);
-            (win.handle, win.is_browser())
-        })
-        .collect();
-    let walker = Walker::new(use_dom, collect_text, read);
-    if threads <= 1 {
-        return Ok(targets
-            .into_iter()
-            .map(|target| walker.walk(target, deadline, grace, max_retries))
-            .collect());
-    }
-
-    let next = AtomicUsize::new(0);
-    let results: Vec<Mutex<Option<(WalkWindowResult, bool)>>> =
-        targets.iter().map(|_| Mutex::new(None)).collect();
-    let errors: Vec<String> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| -> Result<(), String> {
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&target) = targets.get(index) else {
-                            return Ok(());
-                        };
-                        let walked = walker.walk(target, deadline, grace, max_retries);
-                        *results[index]
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = Some(walked);
-                    }
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .filter_map(|worker| match worker.join() {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(_) => Some("a window walk panicked".to_string()),
-            })
-            .collect()
-    });
-    // A worker that could not set up UIA leaves its windows to the others; only
-    // a capture where no worker could is an error.
-    if errors.len() == threads {
-        return Err(errors.into_iter().next().unwrap_or_default());
-    }
-    Ok(results
-        .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| {
-                    let error = "its reader stopped".to_string();
-                    (WalkWindowResult::Failed(error), false)
-                })
-        })
-        .collect())
-}
-
-fn bounded_retry_delay(now: Instant, deadline: Instant, requested: Duration) -> Option<Duration> {
-    deadline
-        .checked_duration_since(now)
-        .filter(|remaining| !remaining.is_zero())
-        .map(|remaining| remaining.min(requested))
-}
-
-/// Runs `uia::walk_window` with up to `max_retries` retries and exponential
-/// backoff (0.5s, 1s, 2s — docs/SPEC.md "Snapshot 性能設計").
-fn walk_window_with_retry(
-    walker: &Walker,
-    dom: bool,
-    hwnd: HWND,
-    deadline: Instant,
-    grace: Duration,
-    max_retries: u32,
-) -> WalkWindowResult {
-    let mut attempt = 0;
-    let mut last_error = None;
-    // A UI Automation request would wait for the call before it, which is
-    // waiting for a dialog to be answered. That call can be another
-    // program's, so a dialog, and a window one blocks, is asked first.
-    let handle = hwnd.0 as isize;
-    let modal = !window::is_enabled(handle) || crate::win32_tree::is_dialog(hwnd);
-    // While a dialog of the application is up, its other windows (a
-    // drop-down's list, a shadow) wait on the same request.
-    let pid = window::process_id(handle);
-    let in_dialog = modal
-        || window::titled_windows_of(pid)
-            .iter()
-            .any(|other| !window::is_enabled(other.handle));
-    if crate::semantic::has_unfinished_call(pid)
-        || in_dialog
-            && deadline
-                .checked_duration_since(Instant::now())
-                .is_some_and(|remaining| {
-                    !crate::semantic::answers_ui_automation(handle, remaining.min(MODAL_PROBE_WAIT))
-                })
-    {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return WalkWindowResult::DeadlineExceeded;
-        };
-        if !window::is_responding(hwnd.0 as isize, remaining.min(STALLED_RESPONSE_WAIT)) {
-            return WalkWindowResult::Unresponsive;
-        }
-        // A window the dialog blocks has nothing to act on, so one without
-        // standard controls is read in full when it is read as empty.
-        let blocked = !window::is_enabled(hwnd.0 as isize);
-        return crate::win32_tree::walk_window(hwnd, blocked).map_or_else(
-            || {
-                WalkWindowResult::Failed(
-                    "it is still carrying out an earlier action, and answers no UI Automation \
-                     request until that ends"
-                        .to_string(),
-                )
-            },
-            WalkWindowResult::Win32,
-        );
-    }
-    loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return last_error.map_or(WalkWindowResult::DeadlineExceeded, WalkWindowResult::Failed);
-        };
-        if !window::is_responding(hwnd.0 as isize, remaining.min(MAX_RESPONSE_WAIT)) {
-            return WalkWindowResult::Unresponsive;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return last_error.map_or(WalkWindowResult::DeadlineExceeded, WalkWindowResult::Failed);
-        };
-        // UI Automation's own timeouts bound each request to the window, not
-        // a walk made of many: a provider can take every one of them in time
-        // and still spend many seconds on a large window, and a request of
-        // another program, or of an earlier run of this one, can hold the
-        // application past them. The walk goes out on a thread of its own,
-        // and the window is read through its window messages when it does
-        // not come back in time.
-        let (mode, collect_text) = (walker.mode, walker.collect_text);
-        let wait = remaining.mul_f32(if modal { MODAL_UIA_SHARE } else { UIA_SHARE })
-            + grace.min(GRACE_PAST_DEADLINE);
-        let progress = std::sync::Arc::new(uia::LevelWalk::default());
-        let shared = std::sync::Arc::clone(&progress);
-        // A window read one level at a time can be held up by one element
-        // whose provider runs in this process; the application still answers
-        // other requests then, and is asked whether it does (below).
-        let walked = crate::semantic::ask_within_counting(
-            handle,
-            wait,
-            dom || modal,
-            move |automation| -> windows::core::Result<_> {
-                uia::set_scan_timeouts(automation, wait, Duration::ZERO)?;
-                let window = HWND(handle as *mut core::ffi::c_void);
-                if !dom {
-                    // Stops early enough for the answer to arrive in time.
-                    let stop = Instant::now() + wait.mul_f32(LEVEL_WALK_SHARE);
-                    let complete = uia::walk_window_by_level(
-                        automation,
-                        window,
-                        mode,
-                        collect_text,
-                        stop,
-                        &shared,
-                    )?;
-                    return Ok(shared.read().map(|read| (read, complete)));
-                }
-                // A page's DOM is many small nodes a browser answers quickly
-                // in one piece, and slowly one request at a time.
-                let cache_request = uia::build_cache_request(automation, mode)?;
-                uia::walk_window(automation, &cache_request, window, mode)
-                    .map(|read| Some((read, true)))
-            },
-        );
-        let error = match walked {
-            Some(Ok(Some((read, true)))) => {
-                // Inspect the raw tree before any caller-supplied name/role filter.
-                // Some modal providers return only empty layout containers.
-                if !dom
-                    && in_dialog
-                    && window::is_enabled(handle)
-                    && read.1.iter().all(|e| {
-                        e.is_offscreen
-                            || (e.name.trim().is_empty()
-                                && e.value.is_empty()
-                                && e.supported_actions.is_empty())
-                    })
-                {
-                    return match crate::win32_tree::walk_window(hwnd, false) {
-                        Some(native) if !native.elements.is_empty() => WalkWindowResult::Win32(native),
-                        _ => WalkWindowResult::Failed("UI Automation returned no visible controls and window messages found no readable standard controls".into()),
-                    };
-                }
-                return WalkWindowResult::Success(read);
-            }
-            Some(Ok(Some((read, false)))) => return WalkWindowResult::Partial(read),
-            Some(Ok(None)) => return WalkWindowResult::DeadlineExceeded,
-            Some(Err(error)) => error,
-            None => {
-                let pid = window::process_id(handle);
-                if let Some(element) = progress.asking() {
-                    uia::mark_unanswered(pid, element);
-                }
-                let left = deadline
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or_default()
-                    + grace.min(GRACE_PAST_DEADLINE);
-                // The walk did not come back: when the application still
-                // answers, what was read is kept; otherwise its controls are
-                // read through their window messages.
-                if !dom
-                    && !modal
-                    && crate::semantic::answers_ui_automation(handle, left.min(UNANSWERED_PROBE))
-                    && let Some(read) = progress.read()
-                {
-                    return WalkWindowResult::Partial(read);
-                }
-                if walker.allow_native_fallback || modal {
-                    return crate::win32_tree::walk_window(hwnd, !window::is_enabled(handle))
-                        .map_or_else(
-                            || {
-                                WalkWindowResult::Failed(
-                                    "it does not answer UI Automation".to_string(),
-                                )
-                            },
-                            WalkWindowResult::Win32,
-                        );
-                }
-                return WalkWindowResult::DeadlineExceeded;
-            }
-        };
-        if error.code().0 as u32 == UIA_E_TIMEOUT {
-            return if walker.allow_native_fallback
-                && (!grace.is_zero() || Instant::now() < deadline)
-            {
-                crate::win32_tree::walk_window(hwnd, false).map_or_else(
-                    || WalkWindowResult::Failed("it does not answer UI Automation".to_string()),
-                    WalkWindowResult::Win32,
-                )
-            } else {
-                WalkWindowResult::DeadlineExceeded
-            };
-        }
-        let delay = bounded_retry_delay(
-            Instant::now(),
-            deadline,
-            Duration::from_millis(500 * (1u64 << attempt)),
-        );
-        match delay {
-            Some(delay) if attempt < max_retries => std::thread::sleep(delay),
-            _ => return WalkWindowResult::Failed(error.message()),
-        }
-        last_error = Some(error.message());
-        attempt += 1;
-    }
-}
-
 /// The action verb for a control behind another window: InvokeElement's
 /// patterns still reach it, a coordinate click would hit the window in front.
 const COVERED_ACTION: &str = "covered by another window";
@@ -1138,7 +659,9 @@ fn is_covered(
         return false;
     }
     !windows.iter().any(|candidate| {
-        candidate.handle == hit && candidate.pid != owner.pid && same_application(owner, candidate)
+        candidate.handle == hit
+            && candidate.pid != owner.pid
+            && crate::window_search::same_application(owner, candidate)
     })
 }
 
@@ -1150,95 +673,6 @@ fn listed_in_front(listing: &[isize], handle: isize, windows: &[window::Snapshot
         .map(|window| window.handle)
         .take_while(|other| *other != handle)
         .any(|other| listing.contains(&other))
-}
-
-/// Whether a name carries something to read. Icon fonts (Segoe Fluent Icons,
-/// MDL2 Assets) draw glyphs from the Private Use Area, and a text element
-/// holding only such a glyph reads as `text ""`.
-fn has_readable_text(name: &str) -> bool {
-    name.chars()
-        .any(|c| !c.is_whitespace() && !('\u{E000}'..='\u{F8FF}').contains(&c))
-}
-
-/// A name on one line: a multi-line name ("Ln 1,\n Col 5") would otherwise
-/// break the tree it is printed in.
-pub(crate) fn display_name(name: &str) -> String {
-    name.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Longest field value printed on an element line.
-const MAX_SHOWN_VALUE_CHARS: usize = 60;
-
-fn setting(node: &state::ElementNode) -> String {
-    setting_with_value(node, false)
-}
-
-fn setting_with_value(node: &state::ElementNode, full: bool) -> String {
-    let mut text = String::new();
-    if !node.states.is_empty() {
-        text += &format!(", state={}", node.states.join("+"));
-    }
-    if let Some(percent) = node.scroll_position.vertical {
-        text += &format!(", scroll={percent:.0}%");
-    }
-    if let Some(percent) = node.scroll_position.horizontal {
-        text += &format!(", scroll_x={percent:.0}%");
-    }
-    if full {
-        match crate::semantic::full_edit_value(node) {
-            Some(value) => text += &format!(", value={}", serde_json::Value::String(value)),
-            None => text += ", full value unavailable or protected",
-        }
-    } else {
-        text += &shown_value(&node.name, &node.value);
-    }
-    text
-}
-
-fn shown_value(name: &str, value: &str) -> String {
-    let mut text = String::new();
-    let value = display_name(value);
-    // Many controls repeat their name as their value.
-    if !value.is_empty() && value != display_name(name) {
-        let shown: String = value.chars().take(MAX_SHOWN_VALUE_CHARS).collect();
-        let more = if shown.len() < value.len() { "…" } else { "" };
-        text += &format!(", value=\"{shown}{more}\"");
-    }
-    text
-}
-
-fn format_tree_line(node: &state::ElementNode, action: &str) -> String {
-    let actions = node
-        .supported_actions
-        .iter()
-        .map(|action| action.name())
-        .collect::<Vec<_>>()
-        .join(",");
-    let parent = node
-        .parent_id
-        .map_or_else(|| "none".to_string(), |id| id.to_string());
-    // A control with no accessible name is reported as an anonymous button or
-    // checkbox, which tells the caller nothing about which one it is — a file
-    // list shows a column of identical `checkbox ""` rows. Its AutomationId
-    // usually does say ("SelectionCheckbox", "CloseButton"), so fall back to
-    // that. Only when the name is empty: for a named control the id is
-    // redundant, and every line is one the caller has to read.
-    let identity = if node.name.trim().is_empty() && !node.automation_id.trim().is_empty() {
-        format!(", automation_id={}", node.automation_id)
-    } else {
-        String::new()
-    };
-    let identity = format!("{identity}{}", setting(node));
-    format!(
-        "({},{}) {} \"{}\"  [id={}, parent={}, actions={}{identity}, action: {action}]",
-        node.center.0,
-        node.center.1,
-        node.control_type,
-        display_name(&node.name),
-        node.element_id,
-        parent,
-        actions
-    )
 }
 
 /// How far apart two same-named controls can sit and still be the same thing
@@ -1339,348 +773,6 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
     nodes.retain(|_| flags.next().unwrap_or(true));
 }
 
-/// The short report `find`, `role` and `summary` return instead of the desktop
-/// tables and the full tree. Every element line costs the caller reading, so it
-/// carries only what choosing an id needs.
-#[derive(Default)]
-struct Narrowing {
-    full_value: bool,
-    find_value: bool,
-    find: Option<String>,
-    role: Option<String>,
-    summary: bool,
-}
-
-/// A row outside the viewport has no actionable element id.
-struct HiddenRow {
-    owner: isize,
-    row: usize,
-    name: String,
-    value: String,
-}
-
-/// The rows that `find` names and no view shows, of the lists among the
-/// controls that `meant` lets through.
-pub(super) fn hidden_list_matches(
-    result: &SnapshotResult,
-    find: &str,
-    exact: bool,
-    meant: impl Fn(&&state::ElementNode) -> bool,
-) -> (Vec<String>, bool) {
-    let needle = display_name(find).to_lowercase();
-    let filter = Narrowing {
-        find: Some(needle.clone()),
-        role: Some("listitem".into()),
-        summary: true,
-        ..Default::default()
-    };
-    let nodes = result
-        .interactive_nodes
-        .iter()
-        .chain(&result.informative_nodes)
-        .filter(meant)
-        .map(|node| (node, false))
-        .collect::<Vec<_>>();
-    let (rows, complete) = filter.offscreen(&nodes);
-    let candidates = rows
-        .into_iter()
-        .filter(|r| {
-            !exact
-                || r.name.to_lowercase() == needle
-                || crate::list_view::row_id(r.row).to_lowercase() == needle
-        })
-        .map(|r| format!("{:?} #{}", r.name, crate::list_view::row_id(r.row)))
-        .collect();
-    (candidates, complete)
-}
-
-/// Verification uses the same name, role and offscreen rules as Snapshot.
-/// An unread window or an interrupted native scan cannot prove an exact count.
-pub(super) fn count_matches(
-    result: &SnapshotResult,
-    find: &str,
-    role: Option<&str>,
-) -> Result<usize, String> {
-    if !result.complete {
-        let reason = result.text.lines().find(|line| {
-            line.starts_with("UI Tree Scan: truncated")
-                || line.starts_with("Not responding")
-                || line.starts_with("Could not be read")
-                || line.starts_with(READ_BY_MESSAGES)
-                || line.contains(TAKES_NO_INPUT)
-        });
-        return Err(match reason {
-            Some(line) => format!("Window read incomplete: {line}"),
-            None => "Window read incomplete".into(),
-        });
-    }
-    let filter = Narrowing {
-        find: Some(display_name(find).to_lowercase()),
-        role: role.map(str::to_lowercase),
-        summary: true,
-        ..Default::default()
-    };
-    let nodes = result
-        .interactive_nodes
-        .iter()
-        .chain(&result.scrollable_nodes)
-        .chain(&result.informative_nodes)
-        .map(|node| (node, false))
-        .collect::<Vec<_>>();
-    let (extra, complete) = filter.offscreen(&nodes);
-    if !complete {
-        return Err("List read incomplete".into());
-    }
-    Ok(nodes
-        .iter()
-        .filter(|(node, _)| filter.matches(node))
-        .count()
-        + extra.len())
-}
-
-impl Narrowing {
-    fn from_params(params: &SnapshotParams) -> Result<Option<Self>, String> {
-        let summary = opt_bool(&params.summary, false)?;
-        // Spaces run together as names are printed, so a printed name fits.
-        let lowered =
-            |value: &Option<String>| value.as_ref().map(|v| display_name(v).to_lowercase());
-        let (find, role) = (lowered(&params.find), lowered(&params.role));
-        let full_value = params.full_value.unwrap_or_default();
-        if full_value && (summary || (find.is_none() && role.is_none())) {
-            return Err("full_value requires find or role and no summary".into());
-        }
-        Ok(
-            (summary || find.is_some() || role.is_some()).then_some(Self {
-                full_value,
-                find_value: params.find_value.unwrap_or(false),
-                find,
-                role,
-                summary,
-            }),
-        )
-    }
-
-    fn matches(&self, node: &state::ElementNode) -> bool {
-        self.role
-            .as_ref()
-            .is_none_or(|role| node.control_type.to_lowercase() == *role)
-            && self.find.as_ref().is_none_or(|text| {
-                display_name(&node.name).to_lowercase().contains(text)
-                    || node.automation_id.to_lowercase().contains(text)
-                    || (self.find_value
-                        && node.control_type == "listitem"
-                        && display_name(&node.value).to_lowercase().contains(text))
-            })
-    }
-
-    /// Read native rows without scrolling or creating ids for invisible items.
-    fn offscreen(&self, elements: &[(&state::ElementNode, bool)]) -> (Vec<HiddenRow>, bool) {
-        let Some(find) = self.find.as_deref().filter(|name| !name.is_empty()) else {
-            return (vec![], true);
-        };
-        if self.role.as_deref().is_some_and(|r| r != "listitem") {
-            return (vec![], true);
-        }
-        let mut owners = std::collections::BTreeMap::new();
-        let mut visible = std::collections::HashSet::new();
-        for (node, _) in elements {
-            if let Some(list) = node.list_view
-                && let Some(row) = crate::list_view::row_of(&node.automation_id)
-            {
-                owners.insert(list, node.owner_handle);
-                visible.insert((list, row));
-            }
-        }
-        let mut rows = Vec::new();
-        let lists = owners.keys().copied().collect::<Vec<_>>();
-        let complete = crate::list_view::visit_names(&lists, |list, row, name, read_value| {
-            if visible.contains(&(list, row)) {
-                return true;
-            }
-            let named = display_name(name).to_lowercase().contains(find)
-                || crate::list_view::row_id(row).to_lowercase().contains(find);
-            if named || self.find_value {
-                let value = if self.summary && named {
-                    String::new()
-                } else if let Some(value) = read_value() {
-                    value
-                } else {
-                    return false;
-                };
-                if !named && !display_name(&value).to_lowercase().contains(find) {
-                    return true;
-                }
-                rows.push(HiddenRow {
-                    owner: owners[&list],
-                    row,
-                    name: display_name(name),
-                    value,
-                });
-            }
-            true
-        })
-        .is_some();
-        (rows, complete)
-    }
-
-    /// `elements` pairs each node with whether another window covers it, and
-    /// `windows` names the owner handles. Text has no id: it cannot be acted on.
-    fn render(
-        &self,
-        windows: &[(isize, String)],
-        elements: &[(&state::ElementNode, bool)],
-        scan_complete: bool,
-        max_elements: Option<usize>,
-    ) -> String {
-        let mut matched: Vec<_> = elements
-            .iter()
-            .filter(|(node, _)| self.matches(node))
-            .collect();
-        matched.sort_unstable_by_key(|(node, _)| node.element_id);
-        let (mut hidden, complete) = self.offscreen(elements);
-        let count = matched.len() + hidden.len();
-        let mut lines = vec![if scan_complete && complete {
-            format!("Matches: {count}")
-        } else if count == 0 {
-            "Matches: unknown (incomplete read). Wait for the target element before retrying."
-                .into()
-        } else {
-            format!("Matches: at least {count} (incomplete read)")
-        }];
-        if self.full_value && count != 1 {
-            lines.push("Full value requires a single matching edit.".into());
-        }
-        if !complete {
-            lines.push(
-                "Offscreen list search incomplete (unreadable list, row limit or time limit)."
-                    .into(),
-            );
-        }
-        let limit = if self.summary {
-            usize::MAX
-        } else {
-            max_elements.unwrap_or(usize::MAX)
-        };
-        let omitted = count.saturating_sub(limit);
-        matched.truncate(limit);
-        hidden.truncate(limit - matched.len());
-        for (handle, name) in windows {
-            let owned: Vec<_> = matched
-                .iter()
-                .filter(|(node, _)| node.owner_handle == *handle)
-                .collect();
-            let extra = hidden
-                .iter()
-                .filter(|r| &r.owner == handle)
-                .collect::<Vec<_>>();
-            if owned.is_empty() && extra.is_empty() {
-                continue;
-            }
-            lines.push(format!("window \"{name}\""));
-            if self.summary {
-                let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-                if !extra.is_empty() {
-                    counts.insert("listitem", extra.len());
-                }
-                for (node, _) in &owned {
-                    *counts.entry(node.control_type.as_str()).or_default() += 1;
-                }
-                lines.extend(
-                    counts
-                        .iter()
-                        .map(|(control_type, count)| format!("  {control_type}: {count}")),
-                );
-                continue;
-            }
-            lines.extend(owned.iter().map(|(node, covered)| {
-                let identity = if node.automation_id.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" #{}", node.automation_id)
-                };
-                let covered = format!(
-                    "{}{}",
-                    disabled_mark(node),
-                    if *covered { " [covered]" } else { "" }
-                );
-                let id = if node.informative {
-                    String::new()
-                } else {
-                    format!("id={} ", node.element_id)
-                };
-                let identity = format!(
-                    "{identity}{}",
-                    setting_with_value(node, self.full_value && count == 1)
-                );
-                format!(
-                    "  {id}{} \"{}\"{identity} ({},{}){covered}",
-                    node.control_type,
-                    display_name(&node.name),
-                    node.center.0,
-                    node.center.1
-                )
-            }));
-            for HiddenRow {
-                row, name, value, ..
-            } in extra
-            {
-                lines.push(format!(
-                    "  listitem {name:?} #{}{} [offscreen]",
-                    crate::list_view::row_id(*row),
-                    shown_value(name, value)
-                ));
-            }
-        }
-        let mut text = lines.join("\n");
-        append_element_limit_note(&mut text, omitted, max_elements);
-        text
-    }
-}
-
-/// A control on one line with what acting on it needs: its id, type, name and
-/// setting.
-pub(crate) fn control_line(node: &state::ElementNode) -> String {
-    let identity = if node.name.trim().is_empty() && !node.automation_id.trim().is_empty() {
-        format!(" #{}", node.automation_id)
-    } else {
-        String::new()
-    };
-    format!(
-        "id={} {} \"{}\"{identity}{}",
-        node.element_id,
-        node.control_type,
-        display_name(&node.name),
-        setting(node)
-    )
-}
-
-fn format_informative_line(node: &state::ElementNode) -> String {
-    format!(
-        "({},{}) {} \"{}\"{}",
-        node.center.0,
-        node.center.1,
-        node.control_type,
-        display_name(&node.name),
-        disabled_mark(node)
-    )
-}
-
-fn append_element_limit_note(text: &mut String, omitted: usize, max_elements: Option<usize>) {
-    if let Some(max) = max_elements
-        && omitted > 0
-    {
-        text.push_str(&format!(
-            "\nUI Tree Output: omitted {omitted} element(s) at max_elements={max}."
-        ));
-    }
-}
-
-/// Why a control is listed without an id when it is one that is acted on: it
-/// is greyed out, so nothing can act on it until the application enables it.
-fn disabled_mark(node: &state::ElementNode) -> &'static str {
-    if node.disabled { " [disabled]" } else { "" }
-}
-
 /// For each element, whether no other of its window has the same type,
 /// automation id and name — which is what lets it be recognized again after
 /// the application rebuilt its tree.
@@ -1774,6 +866,11 @@ fn rects_intersect(
     a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
 }
 
+fn contains_bounds(outer: &windows::Win32::Foundation::RECT, inner: Bounds) -> bool {
+    let (left, top, right, bottom) = inner;
+    left >= outer.left && top >= outer.top && right <= outer.right && bottom <= outer.bottom
+}
+
 fn clip_node_to_rect(
     mut node: state::ElementNode,
     region: Option<&windows::Win32::Foundation::RECT>,
@@ -1794,480 +891,7 @@ fn clip_node_to_rect(
     Some(node)
 }
 
-/// Renders the `UI Tree:` box-drawing text: `desktop` root, one `window
-/// "..."` child per window that contributed elements, each followed by its
-/// interactive/scrollable element lines.
-fn render_tree(window_trees: &[WindowTree]) -> String {
-    if window_trees.is_empty() {
-        return "No elements found.".to_string();
-    }
-    let mut lines = vec!["desktop".to_string()];
-    let window_count = window_trees.len();
-    for (i, tree) in window_trees.iter().enumerate() {
-        let is_last_window = i == window_count - 1;
-        let connector = if is_last_window {
-            "\u{2514}\u{2500}\u{2500} "
-        } else {
-            "\u{251c}\u{2500}\u{2500} "
-        };
-        lines.push(format!("{connector}window \"{}\"", tree.name));
-        let prefix = if is_last_window {
-            "    "
-        } else {
-            "\u{2502}   "
-        };
-        let child_count = tree.children.len();
-        for (j, child) in tree.children.iter().enumerate() {
-            let child_connector = if j == child_count - 1 {
-                "\u{2514}\u{2500}\u{2500} "
-            } else {
-                "\u{251c}\u{2500}\u{2500} "
-            };
-            lines.push(format!("{prefix}{child_connector}{child}"));
-        }
-    }
-    lines.join("\n")
-}
-
-/// Renders a simple space-padded table (header, dashed rule, rows) —
-/// structurally equivalent to the Python reference's `tabulate(tablefmt=
-/// "simple")` output without pulling in a table-formatting dependency.
-fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i < widths.len() {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
-    }
-    let mut lines = Vec::with_capacity(rows.len() + 2);
-    lines.push(
-        headers
-            .iter()
-            .enumerate()
-            .map(|(i, h)| format!("{:<width$}", h, width = widths[i]))
-            .collect::<Vec<_>>()
-            .join("  ")
-            .trim_end()
-            .to_string(),
-    );
-    lines.push(
-        widths
-            .iter()
-            .map(|w| "-".repeat(*w))
-            .collect::<Vec<_>>()
-            .join("  "),
-    );
-    for row in rows {
-        lines.push(
-            row.iter()
-                .enumerate()
-                .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
-                .collect::<Vec<_>>()
-                .join("  ")
-                .trim_end()
-                .to_string(),
-        );
-    }
-    lines.join("\n")
-}
-
-fn window_status(handle: isize) -> String {
-    if window::is_minimized(handle) {
-        "Minimized".to_string()
-    } else if window::is_maximized(handle) {
-        "Maximized".to_string()
-    } else {
-        "Normal".to_string()
-    }
-}
-
-const WINDOW_TABLE_HEADERS: &[&str] = &[
-    "Name", "Depth", "Status", "Width", "Height", "Handle", "PID",
-];
-
-fn window_table_row(window: &window::WindowInfo, depth: usize) -> Vec<String> {
-    let status = window_status(window.handle);
-    let (_, _, width, height) = window::get_window_rect(window.handle).unwrap_or((0, 0, 0, 0));
-    vec![
-        window.title.clone(),
-        depth.to_string(),
-        status,
-        width.to_string(),
-        height.to_string(),
-        window.handle.to_string(),
-        window.pid.to_string(),
-    ]
-}
-
-/// Most areas without exposed content to list.
-const MAX_UNREAD_AREAS: usize = 4;
-/// Side of the cells a window is divided into to find such areas, in pixels.
-const UNREAD_CELL: i32 = 24;
-/// Smallest such area worth listing, in cells on each side.
-const MIN_UNREAD_CELLS: (usize, usize) = (5, 4);
-/// Smallest share of the window such an area must cover.
-const MIN_UNREAD_SHARE: f64 = 0.03;
-
-/// The largest rectangles of a window that UI Automation exposes no control
-/// or text in, largest first, as `(area, line)`. A grid, canvas or tree the
-/// application draws itself shows up here, and so does an empty panel; either
-/// way only a picture of the window tells what is there.
-fn unread_areas_of(
-    window_label: &str,
-    handle: isize,
-    elements: &[uia::RawElement],
-) -> Vec<(i64, String)> {
-    let Some((left, top, width, height)) = window::get_window_rect(handle) else {
-        return Vec::new();
-    };
-    let columns = (width / UNREAD_CELL).max(0) as usize;
-    let rows = (height / UNREAD_CELL).max(0) as usize;
-    if columns < MIN_UNREAD_CELLS.0 || rows < MIN_UNREAD_CELLS.1 {
-        return Vec::new();
-    }
-    let mut taken = vec![false; columns * rows];
-    let inside = |outer: &windows::Win32::Foundation::RECT,
-                  inner: &windows::Win32::Foundation::RECT| {
-        let (x, y) = (
-            inner.left + (inner.right - inner.left) / 2,
-            inner.top + (inner.bottom - inner.top) / 2,
-        );
-        (outer.left..outer.right).contains(&x) && (outer.top..outer.bottom).contains(&y)
-    };
-    // Scroll bars, their buttons along the edge, and column headings frame
-    // what a container shows rather than show it.
-    let frame_part = |container: &uia::RawElement, part: &uia::RawElement| {
-        use windows::Win32::UI::Accessibility::{
-            UIA_ButtonControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
-            UIA_ScrollBarControlTypeId, UIA_ThumbControlTypeId,
-        };
-        const EDGE: i32 = 24;
-        let (outer, inner) = (container.rect, part.rect);
-        let at_edge = inner.left - outer.left < EDGE
-            || outer.right - inner.right < EDGE
-            || inner.top - outer.top < EDGE
-            || outer.bottom - inner.bottom < EDGE;
-        [
-            UIA_ScrollBarControlTypeId,
-            UIA_ThumbControlTypeId,
-            UIA_HeaderControlTypeId,
-            UIA_HeaderItemControlTypeId,
-        ]
-        .iter()
-        .any(|kind| kind.0 == part.control_type)
-            || part.control_type == UIA_ButtonControlTypeId.0 && at_edge
-    };
-    // A container (a pane, a grid, a list) that shows UI Automation nothing
-    // inside it is where an application draws what it shows itself.
-    let empty_container = |element: &uia::RawElement| {
-        use windows::Win32::UI::Accessibility::{
-            UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_GroupControlTypeId,
-            UIA_ListControlTypeId, UIA_PaneControlTypeId, UIA_TableControlTypeId,
-            UIA_TreeControlTypeId,
-        };
-        [
-            UIA_PaneControlTypeId,
-            UIA_TableControlTypeId,
-            UIA_DataGridControlTypeId,
-            UIA_ListControlTypeId,
-            UIA_TreeControlTypeId,
-            UIA_GroupControlTypeId,
-            UIA_CustomControlTypeId,
-        ]
-        .iter()
-        .any(|kind| kind.0 == element.control_type)
-            && !elements.iter().any(|other| {
-                !std::ptr::eq(other, element)
-                    && !other.is_offscreen
-                    && !frame_part(element, other)
-                    && other.control_type != uia::WINDOW_CONTROL_TYPE
-                    && (other.rect.right - other.rect.left) * (other.rect.bottom - other.rect.top)
-                        < (element.rect.right - element.rect.left)
-                            * (element.rect.bottom - element.rect.top)
-                    && inside(&element.rect, &other.rect)
-            })
-    };
-    for element in elements {
-        let rect = element.rect;
-        if element.is_offscreen
-            || empty_container(element)
-            || element.control_type == uia::WINDOW_CONTROL_TYPE
-            || rect.right <= rect.left
-            || rect.bottom <= rect.top
-            || rect.right <= left
-            || rect.bottom <= top
-            || rect.left >= left + width
-            || rect.top >= top + height
-        {
-            continue;
-        }
-        let cell = |value: i32, origin: i32, count: usize| {
-            (((value - origin) / UNREAD_CELL).max(0) as usize).min(count)
-        };
-        let (first_column, last_column) = (
-            cell(rect.left, left, columns),
-            cell(rect.right - 1, left, columns - 1),
-        );
-        let (first_row, last_row) = (
-            cell(rect.top, top, rows),
-            cell(rect.bottom - 1, top, rows - 1),
-        );
-        for row in first_row..=last_row.min(rows - 1) {
-            for column in first_column..=last_column.min(columns - 1) {
-                taken[row * columns + column] = true;
-            }
-        }
-    }
-    let window_cells = (columns * rows) as f64;
-    let mut areas = Vec::new();
-    while areas.len() < MAX_UNREAD_AREAS {
-        let Some((column, row, wide, high)) = largest_free_rectangle(&taken, columns, rows) else {
-            break;
-        };
-        if wide < MIN_UNREAD_CELLS.0
-            || high < MIN_UNREAD_CELLS.1
-            || (wide * high) as f64 / window_cells < MIN_UNREAD_SHARE
-        {
-            break;
-        }
-        for r in row..row + high {
-            for c in column..column + wide {
-                taken[r * columns + c] = true;
-            }
-        }
-        let (x, y) = (
-            left + column as i32 * UNREAD_CELL,
-            top + row as i32 * UNREAD_CELL,
-        );
-        let (w, h) = (wide as i32 * UNREAD_CELL, high as i32 * UNREAD_CELL);
-        areas.push((
-            i64::from(w) * i64::from(h),
-            format!("({x},{y}) size {w}x{h} in {window_label:?}"),
-        ));
-    }
-    areas
-}
-
-/// The largest all-free rectangle of a grid, as `(column, row, width,
-/// height)` in cells, found row by row from the heights of free columns.
-fn largest_free_rectangle(
-    taken: &[bool],
-    columns: usize,
-    rows: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let mut heights = vec![0usize; columns];
-    let mut best: Option<(usize, usize, usize, usize)> = None;
-    for row in 0..rows {
-        for column in 0..columns {
-            heights[column] = if taken[row * columns + column] {
-                0
-            } else {
-                heights[column] + 1
-            };
-        }
-        // Largest rectangle under the histogram of `heights`.
-        let mut stack: Vec<usize> = Vec::new();
-        for column in 0..=columns {
-            let height = if column < columns { heights[column] } else { 0 };
-            while let Some(&top) = stack.last() {
-                if heights[top] <= height {
-                    break;
-                }
-                stack.pop();
-                let start = stack.last().map_or(0, |&below| below + 1);
-                let (wide, high) = (column - start, heights[top]);
-                if best.is_none_or(|(_, _, w, h)| wide * high > w * h) {
-                    best = Some((start, row + 1 - high, wide, high));
-                }
-            }
-            stack.push(column);
-        }
-    }
-    best.filter(|(_, _, wide, high)| wide * high > 0)
-}
-
-fn focused_window_text(foreground: &Option<window::WindowInfo>) -> String {
-    match foreground {
-        None => "No active window found".to_string(),
-        Some(w) => format_table(WINDOW_TABLE_HEADERS, &[window_table_row(w, 0)]),
-    }
-}
-
-fn desktop_table(desktops: &[vdm::VirtualDesktop]) -> String {
-    format_table(
-        &["Name"],
-        &desktops
-            .iter()
-            .map(|desktop| vec![desktop.name.clone()])
-            .collect::<Vec<_>>(),
-    )
-}
-
 // --- Annotated-screenshot drawing -----------------------------------------
-
-fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> image::Rgba<u8> {
-    let c = value * saturation;
-    let hh = (hue / 60.0) % 6.0;
-    let x = c * (1.0 - (hh % 2.0 - 1.0).abs());
-    let (r1, g1, b1) = match hh as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = value - c;
-    image::Rgba([
-        ((r1 + m) * 255.0).round() as u8,
-        ((g1 + m) * 255.0).round() as u8,
-        ((b1 + m) * 255.0).round() as u8,
-        255,
-    ])
-}
-
-/// A distinct, deterministic color per element index (golden-angle hue
-/// spacing keeps adjacent indices visually distinguishable).
-fn index_color(index: usize) -> image::Rgba<u8> {
-    let hue = (index as f64 * 137.508) % 360.0;
-    hsv_to_rgb(hue, 0.65, 0.95)
-}
-
-fn put_pixel_checked(image: &mut image::RgbaImage, x: i32, y: i32, color: image::Rgba<u8>) {
-    if x >= 0 && y >= 0 && (x as u32) < image.width() && (y as u32) < image.height() {
-        image.put_pixel(x as u32, y as u32, color);
-    }
-}
-
-fn draw_rect_outline(
-    image: &mut image::RgbaImage,
-    x1: i32,
-    y1: i32,
-    x2: i32,
-    y2: i32,
-    color: image::Rgba<u8>,
-    thickness: i32,
-) {
-    for t in 0..thickness {
-        for x in x1..x2 {
-            put_pixel_checked(image, x, y1 + t, color);
-            put_pixel_checked(image, x, y2 - 1 - t, color);
-        }
-        for y in y1..y2 {
-            put_pixel_checked(image, x1 + t, y, color);
-            put_pixel_checked(image, x2 - 1 - t, y, color);
-        }
-    }
-}
-
-/// 3x5 bitmap digits (no embedded font needed — SPEC allows a simple
-/// bitmap/box readout for element numbers). Each row's low 3 bits are
-/// pixels, MSB-first (left column = bit 2).
-const DIGIT_FONT: [[u8; 5]; 10] = [
-    [0b111, 0b101, 0b101, 0b101, 0b111], // 0
-    [0b010, 0b110, 0b010, 0b010, 0b111], // 1
-    [0b111, 0b001, 0b111, 0b100, 0b111], // 2
-    [0b111, 0b001, 0b111, 0b001, 0b111], // 3
-    [0b101, 0b101, 0b111, 0b001, 0b001], // 4
-    [0b111, 0b100, 0b111, 0b001, 0b111], // 5
-    [0b111, 0b100, 0b111, 0b101, 0b111], // 6
-    [0b111, 0b001, 0b001, 0b001, 0b001], // 7
-    [0b111, 0b101, 0b111, 0b101, 0b111], // 8
-    [0b111, 0b101, 0b111, 0b001, 0b111], // 9
-];
-
-const DIGIT_SCALE: i32 = 2;
-
-fn digit_width() -> i32 {
-    3 * DIGIT_SCALE + 1
-}
-
-fn digit_height() -> i32 {
-    5 * DIGIT_SCALE
-}
-
-fn draw_digit(image: &mut image::RgbaImage, x: i32, y: i32, digit: usize, color: image::Rgba<u8>) {
-    for (row_idx, row) in DIGIT_FONT[digit].iter().enumerate() {
-        for col in 0..3 {
-            if row & (1 << (2 - col)) != 0 {
-                for dy in 0..DIGIT_SCALE {
-                    for dx in 0..DIGIT_SCALE {
-                        put_pixel_checked(
-                            image,
-                            x + col * DIGIT_SCALE + dx,
-                            y + row_idx as i32 * DIGIT_SCALE + dy,
-                            color,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Draws a filled label rectangle with `index`'s digits in white at `(x, y)`
-/// (top-left corner).
-fn draw_label(image: &mut image::RgbaImage, x: i32, y: i32, index: usize, color: image::Rgba<u8>) {
-    let digits: Vec<usize> = index
-        .to_string()
-        .chars()
-        .filter_map(|c| c.to_digit(10))
-        .map(|d| d as usize)
-        .collect();
-    let width = digit_width() * digits.len() as i32 + 2;
-    let height = digit_height() + 2;
-    for dy in 0..height {
-        for dx in 0..width {
-            put_pixel_checked(image, x + dx, y + dy, color);
-        }
-    }
-    let white = image::Rgba([255, 255, 255, 255]);
-    for (i, digit) in digits.iter().enumerate() {
-        draw_digit(
-            image,
-            x + 1 + i as i32 * digit_width(),
-            y + 1,
-            *digit,
-            white,
-        );
-    }
-}
-
-/// Draws a numbered bounding box for each `interactive_nodes` entry
-/// (scrollable nodes are not drawn — they have no visual box in the Python
-/// reference either, only `label` addressability).
-fn draw_annotations(
-    image: &mut image::RgbaImage,
-    nodes: &[state::ElementNode],
-    skips: &[bool],
-    capture_left: i32,
-    capture_top: i32,
-    scale: f64,
-) {
-    for (index, node) in nodes.iter().enumerate() {
-        if skips.get(index).copied().unwrap_or(false) {
-            continue;
-        }
-        let (left, top, right, bottom) = node.bounding_box;
-        let x1 = (((left - capture_left) as f64) * scale).round() as i32;
-        let y1 = (((top - capture_top) as f64) * scale).round() as i32;
-        let x2 = (((right - capture_left) as f64) * scale).round() as i32;
-        let y2 = (((bottom - capture_top) as f64) * scale).round() as i32;
-        if x2 <= x1 || y2 <= y1 {
-            continue;
-        }
-        let color = index_color(index);
-        draw_rect_outline(image, x1, y1, x2, y2, color, 2);
-        let label_y = if y1 - digit_height() - 3 >= 0 {
-            y1 - digit_height() - 3
-        } else {
-            y2 + 2
-        };
-        draw_label(image, x1, label_y, index, color);
-    }
-}
 
 // --- Capture ---------------------------------------------------------------
 
@@ -2293,6 +917,18 @@ pub fn validate_params(params: &SnapshotParams) -> Result<(), String> {
         opt_bool(&params.summary, false)? || params.find.is_some() || params.role.is_some();
     if narrowed && !opt_bool(&params.use_ui_tree, true)? {
         return Err("find, role and summary require use_ui_tree=true".to_string());
+    }
+    if params.root_id.is_some()
+        && (params.window.is_some()
+            || params.scope.is_some()
+            || params.display.is_some()
+            || !opt_bool(&params.use_ui_tree, true)?)
+    {
+        return Err(
+            "root_id names its window itself: leave out window, scope and display, and keep \
+             use_ui_tree"
+                .to_string(),
+        );
     }
     let use_dom = opt_bool(&params.use_dom, false)?;
     let use_ui_tree = opt_bool(&params.use_ui_tree, true)?;
@@ -2415,8 +1051,15 @@ fn capture_inner_with_format(
         ScanOptions::resolve(params.scope, params.window.clone(), params.timeout_ms)?;
     scan_options.handle = handle;
     scan_options.alone = params.alone;
+    if let Some(id) = params.root_id {
+        let part = state::resolve_container(id)?;
+        scan_options.handle = Some(part.owner_handle);
+        scan_options.alone = true;
+        scan_options.part = Some(Arc::new(part));
+    }
+    let part = scan_options.part.clone();
     let use_vision = opt_bool(&params.use_vision, false)?;
-    let use_dom = opt_bool(&params.use_dom, false)?;
+    let use_dom = opt_bool(&params.use_dom, false)? && part.is_none();
     let use_annotation = opt_bool(&params.use_annotation, true)?;
     let use_ui_tree = opt_bool(&params.use_ui_tree, true)?;
     let narrowing = Narrowing::from_params(params)?;
@@ -2463,11 +1106,15 @@ fn capture_inner_with_format(
         }
     }
     let table_windows = window::windows_for_table(&walk_windows);
-    let vision_window = if use_vision && display_indices.is_none() {
+    let vision_window = if let (true, Some(part)) = (use_vision, &part) {
+        walk_windows
+            .iter()
+            .find(|window| window.handle == part.owner_handle)
+    } else if use_vision && display_indices.is_none() {
         params
             .window
             .as_deref()
-            .map(|query| find_window(query, &walk_windows))
+            .map(|query| crate::window_search::find(query, &walk_windows))
             .transpose()?
     } else {
         None
@@ -2482,6 +1129,7 @@ fn capture_inner_with_format(
     let mut annotation_skips: Vec<bool> = Vec::new();
     let mut scrollable_nodes: Vec<state::ElementNode> = Vec::new();
     let mut informative_nodes: Vec<state::ElementNode> = Vec::new();
+    let mut containers: Vec<state::ElementNode> = Vec::new();
     let mut value_text: Vec<(isize, String)> = Vec::new();
     let mut scanned_windows: Vec<isize> = Vec::new();
     let mut dom_found = false;
@@ -2509,6 +1157,8 @@ fn capture_inner_with_format(
     let mut unread_areas: Vec<(i64, String)> = Vec::new();
     // Windows read through messages that show controls this cannot read.
     let mut win32_partial = false;
+    // Where those are, largest first.
+    let mut unlisted: Vec<(i64, String)> = Vec::new();
 
     if use_ui_tree && !walk_windows.is_empty() {
         // A whole-desktop sweep locates windows. Skip text-only nodes here;
@@ -2523,10 +1173,6 @@ fn capture_inner_with_format(
             roots.extend(ordered.iter().map(|window| window.handle));
             roots.sort_unstable();
         }
-        // Informative nodes help decide whether a sibling window is covered.
-        // A single window has no siblings to check, and element waits only
-        // consume the actionable and scrollable lists.
-        let keep_informative = mode != uia::ReadMode::ElementPoll || ordered.len() > 1;
 
         let deadline = Instant::now() + scan_options.timeout;
         let max_retries = if scan_options.scope == SnapshotScope::All {
@@ -2538,13 +1184,17 @@ fn capture_inner_with_format(
         // different text from UIA and change when a wait is satisfied.
         let walks = walk_scan_targets(
             &ordered,
-            use_dom,
-            collect_text,
+            &Walker {
+                part: part.clone(),
+                ..Walker::new(use_dom, collect_text, (mode, needs_text))
+            },
             deadline,
             grace,
             max_retries,
-            (mode, needs_text),
         )?;
+        if let (Some(_), [(WalkWindowResult::Failed(error), _)]) = (&part, &walks[..]) {
+            return Err(error.clone());
+        }
         // Each named element with the windows it is listed in. A popup (an
         // open menu) is often listed both as a window of its own and in the
         // window it belongs to, at the same place.
@@ -2577,7 +1227,12 @@ fn capture_inner_with_format(
             ordered.into_iter().zip(walks).enumerate()
         {
             let hwnd = HWND(win.handle as *mut _);
-            let (root_raw, elements) = match walk {
+            // Window messages give the whole window, whatever part was asked for.
+            let within = part
+                .as_ref()
+                .filter(|_| matches!(walk, WalkWindowResult::Win32(_)))
+                .map(|part| part.bounding_box);
+            let (root_raw, mut elements) = match walk {
                 WalkWindowResult::Success(result) => result,
                 WalkWindowResult::Partial(result) => {
                     uia_truncated = true;
@@ -2587,7 +1242,14 @@ fn capture_inner_with_format(
                     if !read.elements.is_empty() {
                         win32_windows.push(window_name(win));
                     }
-                    win32_partial |= read.unlisted && window::is_enabled(win.handle);
+                    if window::is_enabled(win.handle) && !read.unlisted.is_empty() {
+                        win32_partial = true;
+                        unlisted.extend(
+                            read.unlisted
+                                .iter()
+                                .map(|(rect, class)| unlisted_area(rect, class)),
+                        );
+                    }
                     (read.root, read.elements)
                 }
                 // A window can close while it is being read.
@@ -2624,13 +1286,28 @@ fn capture_inner_with_format(
             } else if !root_raw.name.is_empty() {
                 root_raw.name.clone()
             } else {
-                win.class_name.clone()
+                window::popup_name(win.handle).unwrap_or_else(|| win.class_name.clone())
             };
             if window_label.trim().contains("Overlay") {
                 continue;
             }
-            if render_tree_text || narrowing.is_some() {
+            if scan_options.scope != SnapshotScope::All {
+                let area = part.as_ref().map(|part| {
+                    let (left, top, right, bottom) = part.bounding_box;
+                    windows::Win32::Foundation::RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    }
+                });
+                crate::win32_tree::complete_controls(hwnd, area, &mut elements);
+            }
+            if part.is_none() && (render_tree_text || narrowing.is_some()) {
                 unread_areas.extend(unread_areas_of(&window_label, win.handle, &elements));
+            }
+            if scan_options.scope != SnapshotScope::All && part.is_none() {
+                elements.extend(crate::win32_tree::document_tabs(hwnd, &elements));
             }
             // An elevated window looks much like an empty one through UI
             // Automation: the provider answers, and reports its title bar and
@@ -2668,6 +1345,7 @@ fn capture_inner_with_format(
             let mut local_interactive: Vec<state::ElementNode> = Vec::new();
             let mut local_scrollable: Vec<state::ElementNode> = Vec::new();
             let mut local_informative: Vec<state::ElementNode> = Vec::new();
+            let mut local_containers: Vec<state::ElementNode> = Vec::new();
             let mut local_values: Vec<(isize, String)> = Vec::new();
 
             // A provider can report bounds that extend past its own window
@@ -2688,7 +1366,9 @@ fn capture_inner_with_format(
                 && !elements
                     .iter()
                     .any(|el| el.control_type == uia::DOCUMENT_CONTROL_TYPE);
-            let unique = action_identities.then(|| unique_identities(&elements));
+            // A part cannot tell whether the rest holds a look-alike.
+            let unique =
+                (action_identities && part.is_none()).then(|| unique_identities(&elements));
             // Every Chromium-family renderer (Chrome, Edge, and the Electron
             // shells built on them) and Firefox expose the page as a Document
             // element. An earlier `automation_id == "RootWebArea"` probe never
@@ -2745,6 +1425,20 @@ fn capture_inner_with_format(
             }
 
             for (element_index, el) in elements.into_iter().enumerate() {
+                if within.is_some_and(|(left, top, right, bottom)| {
+                    let outer = windows::Win32::Foundation::RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    !contains_bounds(
+                        &outer,
+                        (el.rect.left, el.rect.top, el.rect.right, el.rect.bottom),
+                    )
+                }) {
+                    continue;
+                }
                 if let (Some(root_index), Some(bounds)) = (dom_root, dom_bounds) {
                     if element_index < root_index || !inside_rect(&el, &bounds) {
                         continue;
@@ -2768,7 +1462,24 @@ fn capture_inner_with_format(
                     local_values.push((win.handle, el.value.clone()));
                 }
                 let interactive = el.is_interactive();
-                if !keep_informative && !interactive && !el.is_scrollable {
+                // An item of a submenu is also listed by the menu it opened
+                // from, outside that menu's own window: the submenu's to keep.
+                let place = (el.rect.left, el.rect.top, el.rect.right, el.rect.bottom);
+                if owner_bounds
+                    .as_ref()
+                    .is_some_and(|bounds| !contains_bounds(bounds, place))
+                    && listed_in
+                        .get(&(el.name.clone(), place))
+                        .is_some_and(|windows| {
+                            windows.iter().any(|&other| {
+                                other != win.handle
+                                    && contains_bounds(
+                                        &crate::win32_tree::rect_of(HWND(other as *mut _)),
+                                        place,
+                                    )
+                            })
+                        })
+                {
                     continue;
                 }
                 let Some(node) = raw_to_node(
@@ -2792,8 +1503,7 @@ fn capture_inner_with_format(
                     local_interactive.push(node);
                 } else if el.is_scrollable && actionable {
                     local_scrollable.push(node);
-                } else if keep_informative
-                    && (collect_text || dom_root.is_some())
+                } else if (collect_text || dom_root.is_some())
                     && !el.is_offscreen
                     && !el.name.trim().is_empty()
                 {
@@ -2808,6 +1518,8 @@ fn capture_inner_with_format(
                     // applied to browser pages — every ordinary desktop app
                     // reported its buttons and none of its readable state.
                     local_informative.push(node);
+                } else if action_identities && !el.is_offscreen {
+                    local_containers.push(node);
                 }
             }
 
@@ -2980,6 +1692,13 @@ fn capture_inner_with_format(
             scrollable_nodes.extend(local_scrollable);
             informative_nodes.extend(local_informative);
             value_text.extend(local_values);
+            let parents: std::collections::HashSet<u64> = interactive_nodes
+                .iter()
+                .chain(&informative_nodes)
+                .filter_map(|node| node.parent_id)
+                .collect();
+            local_containers.retain(|node| parents.contains(&node.element_id));
+            containers.extend(local_containers);
             window_element_base += element_count;
         }
     }
@@ -3042,11 +1761,20 @@ fn capture_inner_with_format(
              selected and typed into as usual.{}",
             win32_windows.join(", "),
             if win32_partial {
-                " They also show controls of other kinds, which are not listed."
+                " They also show controls of other kinds, which are not listed"
             } else {
                 ""
             }
         );
+        if win32_partial {
+            unlisted.sort_by_key(|area| std::cmp::Reverse(area.0));
+            scan_notes += ". Whether these hold anything is not known; Screenshot the window to \
+                           see:";
+            for (_, line) in unlisted.iter().take(MAX_UNREAD_AREAS) {
+                scan_notes += "\n  ";
+                scan_notes += line;
+            }
+        }
     }
     if !unread_areas.is_empty() {
         unread_areas.sort_by_key(|area| std::cmp::Reverse(area.0));
@@ -3242,6 +1970,7 @@ fn capture_inner_with_format(
             informative_nodes,
             scanned_windows,
             whole_desktop: scan_options.scope == SnapshotScope::All,
+            containers,
             value_text,
             use_dom,
             dom_found,
@@ -3292,6 +2021,7 @@ fn capture_inner_with_format(
             informative_nodes,
             scanned_windows,
             whole_desktop: scan_options.scope == SnapshotScope::All,
+            containers,
             value_text,
             use_dom,
             dom_found,
@@ -3412,6 +2142,7 @@ fn capture_inner_with_format(
         informative_nodes,
         scanned_windows,
         whole_desktop: scan_options.scope == SnapshotScope::All,
+        containers,
         value_text,
         use_dom,
         dom_found,
@@ -3465,8 +2196,18 @@ mod tests {
             snapshot_window(3, "Dialog"),
         ];
         windows[2].pid = 2;
-        assert_eq!(find_window("pid:2 editor", &windows).unwrap().handle, 2);
-        assert_eq!(find_window("pid:1", &windows).unwrap().handle, 1);
+        assert_eq!(
+            crate::window_search::find("pid:2 editor", &windows)
+                .unwrap()
+                .handle,
+            2
+        );
+        assert_eq!(
+            crate::window_search::find("pid:1", &windows)
+                .unwrap()
+                .handle,
+            1
+        );
         for query in [
             "pid:0 Editor",
             "pid:bad Editor",
@@ -3474,7 +2215,10 @@ mod tests {
             "pid:9 Editor",
             "pid:1 Dialog",
         ] {
-            assert!(find_window(query, &windows).is_err(), "{query}");
+            assert!(
+                crate::window_search::find(query, &windows).is_err(),
+                "{query}"
+            );
         }
     }
 
@@ -3496,20 +2240,6 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_popup_is_found_by_the_name_snapshot_shows() {
-        let windows = vec![
-            window::SnapshotWindow::new(1, "Editor".to_string(), "Main".to_string(), 7),
-            window::SnapshotWindow::new(2, String::new(), "#32768".to_string(), 7),
-        ];
-        let name_of = |handle| (handle == 2).then(|| "Tools(T)".to_string());
-        assert_eq!(
-            find_menu_popup("tools(t)", &windows, name_of).map(|window| window.handle),
-            Some(2)
-        );
-        assert!(find_menu_popup("Editor", &windows, name_of).is_none());
-    }
-
-    #[test]
     fn full_value_requires_a_narrow_query() {
         let params = SnapshotParams {
             full_value: Some(true),
@@ -3521,7 +2251,7 @@ mod tests {
     }
 
     #[test]
-    fn value_search_is_opt_in_and_limited_to_list_items() {
+    fn value_search_is_opt_in() {
         let mut row = named_node("KV-B8RC", "listitem", (1, 2));
         row.value = "8点リレー出力ユニット".into();
         let mut filter = Narrowing {
@@ -3531,8 +2261,9 @@ mod tests {
         assert!(!filter.matches(&row));
         filter.find_value = true;
         assert!(filter.matches(&row));
+        // A field's content is found the same way.
         row.control_type = "edit".into();
-        assert!(!filter.matches(&row));
+        assert!(filter.matches(&row));
     }
 
     #[test]
@@ -3836,7 +2567,7 @@ window \"Calc\"
         let windows = vec![frame, core, snapshot_window(3, "Settings")];
 
         assert!(
-            find_window("Settings", &windows)
+            crate::window_search::find("Settings", &windows)
                 .unwrap_err()
                 .contains("ambiguous")
         );
@@ -3856,12 +2587,10 @@ window \"Calc\"
             let second = snapshot_window(2, "Second");
             let _ = walk_scan_targets(
                 &[&first, &second],
-                false,
-                false,
+                &Walker::new(false, false, (uia::ReadMode::Snapshot, true)),
                 Instant::now(),
                 Duration::ZERO,
                 0,
-                (uia::ReadMode::Snapshot, true),
             );
             let call = crate::deadline::current().unwrap();
             assert!(call.involves(first.pid));
@@ -3913,11 +2642,11 @@ window \"Calc\"
         let now = Instant::now();
         let deadline = now + Duration::from_millis(100);
         assert_eq!(
-            bounded_retry_delay(now, deadline, Duration::from_millis(500)),
+            walk::bounded_retry_delay(now, deadline, Duration::from_millis(500)),
             Some(Duration::from_millis(100))
         );
         assert_eq!(
-            bounded_retry_delay(deadline, deadline, Duration::from_millis(1)),
+            walk::bounded_retry_delay(deadline, deadline, Duration::from_millis(1)),
             None
         );
     }
@@ -4059,13 +2788,16 @@ window \"Calc\"
             snapshot_window(2, ""),
             snapshot_window(3, "Calculator"),
         ];
-        let error = find_window("Save As", &windows).unwrap_err();
-        assert!(error.starts_with("Window not found: save as."), "{error}");
+        let error = crate::window_search::find("Save As", &windows).unwrap_err();
+        assert!(error.starts_with("Window not found: Save As."), "{error}");
         assert!(
-            error.ends_with(r#"Closest open windows: "*edited - Notepad", "Calculator""#),
+            error.contains(r#"Closest open windows: "*edited - Notepad", "Calculator""#),
             "{error}"
         );
-        assert_eq!(find_window("x", &[]).unwrap_err(), "Window not found: x");
+        assert_eq!(
+            crate::window_search::find("no such window 4711", &[]).unwrap_err(),
+            "Window not found: no such window 4711"
+        );
     }
 
     #[test]
@@ -4105,6 +2837,65 @@ window \"Calc\"
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn narrowed_reports_point_at_what_a_name_alone_misses() {
+        let label = |name: &str, top| state::ElementNode {
+            element_id: top as u64,
+            informative: true,
+            bounding_box: (0, top, 100, top + 20),
+            ..named_node(name, "text", (50, top + 10))
+        };
+        let field = state::ElementNode {
+            element_id: 1,
+            value: "250 ms".into(),
+            bounding_box: (120, 10, 220, 30),
+            ..named_node("Period", "edit", (170, 20))
+        };
+        let labels = [label("Period", 10), label("Axis name", 60)];
+        let windows = [(0, "Settings".to_string())];
+        let elements = [(&field, false), (&labels[0], false), (&labels[1], false)];
+        let report = |narrowing: Narrowing| narrowing.render(&windows, &elements, true, None);
+
+        // A value that fits is told of when the names give nothing.
+        let text = report(Narrowing {
+            find: Some("250".into()),
+            ..Default::default()
+        });
+        assert!(text.starts_with("Matches: 0"), "{text}");
+        assert!(text.contains("the value of 1 listed control(s)"), "{text}");
+        // And labels whose field could not be read, when values give nothing.
+        let text = report(Narrowing {
+            find: Some("999".into()),
+            find_value: true,
+            ..Default::default()
+        });
+        assert!(
+            text.contains("Axis name") && !text.contains("Period"),
+            "{text}"
+        );
+        // The label named like its field does not count as a second field.
+        let text = report(Narrowing {
+            find: Some("period".into()),
+            full_value: true,
+            ..Default::default()
+        });
+        assert!(!text.contains("Full value is given"), "{text}");
+    }
+
+    #[test]
+    fn table_columns_line_up_under_wide_characters() {
+        let table = format_table(
+            &["Name", "Depth"],
+            &[
+                vec!["設定 - 電卓".to_string(), "0".to_string()],
+                vec!["Notepad abc".to_string(), "1".to_string()],
+            ],
+        );
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[2], "設定 - 電卓  0");
+        assert_eq!(lines[3], "Notepad abc  1");
     }
 
     #[test]

@@ -12,6 +12,8 @@ fn default_timeout() -> i64 {
 pub struct PowerShellParams {
     /// PowerShell command to execute.
     pub command: String,
+    /// Folder to run in (default: the user's home folder).
+    pub cwd: Option<String>,
     /// Timeout in seconds.
     #[serde(default = "default_timeout")]
     #[schemars(description = "Timeout in seconds (default 30); clamped to 0-3600.")]
@@ -19,9 +21,10 @@ pub struct PowerShellParams {
 }
 
 /// Executes `command` via PowerShell and returns the formatted response.
-pub fn powershell(command: &str, timeout: i64) -> String {
+pub fn powershell(command: &str, timeout: i64, cwd: Option<&str>) -> String {
     let timeout_secs = timeout.clamp(0, 3600) as u64;
-    let (response, status_code) = crate::powershell::execute_command(command, timeout_secs, None);
+    let (response, status_code) =
+        crate::powershell::execute_command_in(command, timeout_secs, None, cwd);
     format!("Response: {response}\nStatus Code: {status_code}")
 }
 

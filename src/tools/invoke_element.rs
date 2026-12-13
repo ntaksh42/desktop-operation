@@ -93,6 +93,16 @@ fn candidate_line(node: &ElementNode) -> String {
     line
 }
 
+/// The controls of a capture that tell where in a tree another one is.
+fn all_nodes(capture: &snapshot::SnapshotResult) -> Vec<&ElementNode> {
+    capture
+        .interactive_nodes
+        .iter()
+        .chain(&capture.scrollable_nodes)
+        .chain(&capture.informative_nodes)
+        .collect()
+}
+
 /// Why a control may be missing from a window read through its messages.
 const READ_BY_MESSAGES_NOTE: &str = "Its application answers no UI Automation now (it shows a \
      dialog, or is still carrying out an earlier action), so the window was read through its \
@@ -291,8 +301,8 @@ fn find_by_name(
                     find,
                     Some("listitem"),
                 );
-                let result =
-                    choose(&matches, fresh.actionable_complete, id_parameter).and_then(|id| {
+                let result = choose(&matches, &[], fresh.actionable_complete, id_parameter)
+                    .and_then(|id| {
                         let node = matches[0];
                         if node.list_view == Some(list)
                             && crate::list_view::row_of(&node.automation_id) == Some(row)
@@ -308,7 +318,14 @@ fn find_by_name(
             }
         }
         refuse_disabled(&disabled)
-            .and_then(|()| choose(&fit, capture.actionable_complete, id_parameter))
+            .and_then(|()| {
+                choose(
+                    &fit,
+                    &all_nodes(&capture),
+                    capture.actionable_complete,
+                    id_parameter,
+                )
+            })
             .map_err(|error| {
                 if capture.text.contains(snapshot::READ_BY_MESSAGES) {
                     format!("{error}\n{READ_BY_MESSAGES_NOTE}")
@@ -329,7 +346,12 @@ fn find_by_name(
                 "List search incomplete; use a visible row id".into(),
             ))
         } else if hidden.is_empty() {
-            choose(&fit, capture.actionable_complete, id_parameter)
+            choose(
+                &fit,
+                &all_nodes(&capture),
+                capture.actionable_complete,
+                id_parameter,
+            )
         } else {
             let mut message = format!(
                 "{} controls match including {} offscreen; use a visible row id.",
@@ -345,7 +367,12 @@ fn find_by_name(
             Err(format!("{message}\n{NOT_SENT}"))
         }
     } else {
-        choose(&fit, capture.actionable_complete, id_parameter)
+        choose(
+            &fit,
+            &all_nodes(&capture),
+            capture.actionable_complete,
+            id_parameter,
+        )
     };
     // Kept either way, so that the listed ids, or the one chosen, work.
     snapshot::retain_observation(capture);
@@ -382,8 +409,14 @@ fn refuse_disabled(disabled: &[&ElementNode]) -> Result<(), String> {
 
 /// The id of the one control in `fit`, or why none is chosen. A window not
 /// read to the end (`complete` false) can hold another control that fits, or
-/// the one whose whole name is `find`, so then none is.
-fn choose(fit: &[&ElementNode], complete: bool, id_parameter: &str) -> Result<u64, String> {
+/// the one whose whole name is `find`, so then none is. Tree items of one name
+/// are listed with the branch each is in, found among the window's `nodes`.
+fn choose(
+    fit: &[&ElementNode],
+    nodes: &[&ElementNode],
+    complete: bool,
+    id_parameter: &str,
+) -> Result<u64, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     match fit {
         // A window not read to the end can hold another control that fits,
@@ -411,6 +444,7 @@ fn choose(fit: &[&ElementNode], complete: bool, id_parameter: &str) -> Result<u6
             for node in candidates.iter().take(MAX_LISTED_CANDIDATES) {
                 message += "\n  ";
                 message += &candidate_line(node);
+                message += &snapshot::branch_note(node, candidates, nodes);
             }
             let more = candidates.len().saturating_sub(MAX_LISTED_CANDIDATES);
             if more > 0 {
@@ -620,32 +654,70 @@ fn is_popup_of(popup: isize, parent: &ElementNode, shown_before: &[isize]) -> bo
 
 /// The item `name` of the popup `parent` opened, read from that popup alone:
 /// the rest of the application need not be read again for it. `None` when it
-/// opened none of its own, or the item is not the only one of that name.
+/// opened none of its own, or the item is not the only one of that name; an
+/// error when the item is there but greyed out.
 fn popup_item(
     name: &str,
     expected: &str,
     parent: &ElementNode,
     shown_before: &[isize],
     pid: u32,
-) -> Option<ElementNode> {
+) -> Option<Result<ElementNode, String>> {
     shown_popups(pid)
         .into_iter()
         .filter(|&handle| is_popup_of(handle, parent, shown_before))
         .find_map(|handle| {
             let capture = snapshot::capture_popup_with_ids(handle).ok()?;
-            let exact: Vec<_> = fitting(
-                capture.interactive_nodes.iter(),
-                Some(name),
-                Some("menuitem"),
-            )
-            .into_iter()
-            .filter(|node| snapshot::display_name(&node.name).to_lowercase() == expected)
-            .collect();
-            match exact[..] {
-                [only] if capture.actionable_complete => Some(only.clone()),
+            let named = |nodes: &[ElementNode]| -> Vec<ElementNode> {
+                fitting(nodes.iter(), Some(name), Some("menuitem"))
+                    .into_iter()
+                    .filter(|node| snapshot::display_name(&node.name).to_lowercase() == expected)
+                    .cloned()
+                    .collect()
+            };
+            match &named(&capture.interactive_nodes)[..] {
+                [only] if capture.actionable_complete => Some(Ok(only.clone())),
+                [] => named(&capture.informative_nodes)
+                    .iter()
+                    .any(|node| node.disabled)
+                    .then(|| Err(disabled_item(name, Some(parent)))),
                 _ => None,
             }
         })
+}
+
+/// Says that a menu item is there but greyed out, and what was left open on
+/// the way to it.
+fn disabled_item(name: &str, parent: Option<&ElementNode>) -> String {
+    let open = parent.map_or_else(String::new, |parent| {
+        format!(
+            " The menu {:?} above it was opened for it and is still open.",
+            snapshot::display_name(&parent.name)
+        )
+    });
+    format!(
+        "The menu item {name:?} is there but disabled (greyed out), so it was not chosen; \
+         something else, such as a selection, has to enable it first.{open} {NOT_SENT}"
+    )
+}
+
+/// The candidates that can be meant among items of one name below `parent`:
+/// those in the popup it opened, when it opened one. The window it belongs to
+/// can list the same item again, under the popup and covered by it.
+fn in_opened_level<'a>(
+    candidates: Vec<&'a ElementNode>,
+    parent: &ElementNode,
+) -> Vec<&'a ElementNode> {
+    let in_popup: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|node| node.owner_handle != parent.owner_handle)
+        .collect();
+    if in_popup.is_empty() {
+        candidates
+    } else {
+        in_popup
+    }
 }
 
 /// Re-read after opening each parent. Only retry lookups, never an action.
@@ -664,7 +736,7 @@ fn menu_item(
             && window::process_id(handle) == pid
             && let Some(item) = popup_item(name, &expected, parent, shown_before, pid)
         {
-            return Ok(item);
+            return item;
         }
         let capture = snapshot::capture_named_window_with_ids(Some(window))
             .map_err(|e| format!("{e}. {NOT_SENT}"))?;
@@ -673,23 +745,41 @@ fn menu_item(
         {
             return Err(format!("The original menu window changed. {NOT_SENT}"));
         }
-        let exact: Vec<_> = fitting(
-            capture.interactive_nodes.iter(),
-            Some(name),
-            Some("menuitem"),
-        )
-        .into_iter()
-        .filter(|node| {
-            snapshot::display_name(&node.name).to_lowercase() == expected
-                && (!in_opened || opened::includes(node.owner_handle))
-                && root.is_none_or(|(_, pid)| window::process_id(node.owner_handle) == pid)
-                && parent.is_none_or(|(parent, shown_before)| {
-                    in_submenu(node, parent, shown_before, &capture.interactive_nodes)
+        let named = |nodes: &'_ [ElementNode]| -> Vec<usize> {
+            let found = fitting(nodes.iter(), Some(name), Some("menuitem"));
+            let found: Vec<_> = found
+                .into_iter()
+                .filter(|node| {
+                    snapshot::display_name(&node.name).to_lowercase() == expected
+                        && (!in_opened || opened::includes(node.owner_handle))
+                        && root.is_none_or(|(_, pid)| window::process_id(node.owner_handle) == pid)
+                        && parent.is_none_or(|(parent, shown_before)| {
+                            in_submenu(node, parent, shown_before, &capture.interactive_nodes)
+                        })
                 })
-        })
-        .collect();
+                .collect();
+            let found = match parent {
+                Some((parent, _)) => in_opened_level(found, parent),
+                None => found,
+            };
+            found
+                .iter()
+                .filter_map(|node| nodes.iter().position(|other| std::ptr::eq(other, *node)))
+                .collect()
+        };
+        let exact: Vec<_> = named(&capture.interactive_nodes)
+            .into_iter()
+            .map(|index| &capture.interactive_nodes[index])
+            .collect();
+        if exact.is_empty()
+            && named(&capture.informative_nodes)
+                .into_iter()
+                .any(|index| capture.informative_nodes[index].disabled)
+        {
+            return Err(disabled_item(name, parent.map(|(parent, _)| parent)));
+        }
         if !exact.is_empty() || parent.is_none() || Instant::now() >= deadline {
-            let id = choose(&exact, capture.actionable_complete, "element_id");
+            let id = choose(&exact, &[], capture.actionable_complete, "element_id");
             snapshot::retain_observation(capture);
             return state::resolve_element(id?).map_err(|e| format!("{e}. {NOT_SENT}"));
         }
@@ -774,6 +864,8 @@ pub struct Acted {
     owner_titles: Vec<(isize, String)>,
     /// Windows a menu item was chosen in: their closing is the menu closing.
     menu_owners: Vec<isize>,
+    /// The application's window behind the menu the last item was chosen in.
+    menu_app: Option<MenuApp>,
     watches: Vec<OpenedWindows>,
     before: Option<state::DesktopState>,
     titles_before: Vec<String>,
@@ -835,6 +927,52 @@ impl ClosureWatch {
         } else {
             None
         }
+    }
+}
+
+/// The application's window behind an open menu, as it was before one of the
+/// menu's items was chosen.
+struct MenuApp {
+    window: isize,
+    title: String,
+    picture: Option<Picture>,
+    /// Its latest Snapshot, when that read it whole.
+    kept: Option<state::DesktopState>,
+}
+
+impl MenuApp {
+    fn behind(menu: isize) -> Option<Self> {
+        let mut window = menu;
+        // A submenu belongs to the menu it opened from.
+        for _ in 0..8 {
+            if !window::is_captionless_popup(window) {
+                break;
+            }
+            match window::owner_of(window) {
+                Some(owner) => window = owner,
+                None => break,
+            }
+        }
+        if window == menu || !window::is_shown(window) {
+            window = window::titled_windows_of(window::process_id(menu))
+                .iter()
+                .map(|shown| shown.handle)
+                .find(|&shown| shown != menu && window::is_enabled(shown))?;
+        }
+        Some(Self {
+            window,
+            title: window::window_title(HWND(window as *mut _)),
+            picture: Picture::of(window, None),
+            kept: state::kept_state_of(window).filter(|kept| !kept.partly_read.contains(&window)),
+        })
+    }
+
+    fn changed(&self) -> bool {
+        window::window_title(HWND(self.window as *mut _)) != self.title
+            || self.picture.as_ref().is_some_and(|before| {
+                Picture::of(self.window, None)
+                    .is_some_and(|now| now.changed_since(before) >= PICTURE_CHANGE_SHARE)
+            })
     }
 }
 
@@ -948,6 +1086,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut owners: Vec<(isize, u32)> = Vec::new();
     let mut owner_titles: Vec<(isize, String)> = Vec::new();
     let mut menu_owners: Vec<isize> = Vec::new();
+    let mut menu_app = None;
     let mut watches: Vec<OpenedWindows> = Vec::new();
     let mut titles_before = Vec::new();
     let mut stopped = None;
@@ -986,6 +1125,14 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             && !menu_owners.contains(&owner)
         {
             menu_owners.push(owner);
+        }
+        if text_poll_budget.is_some()
+            && waits.is_empty()
+            && window_title.is_none()
+            && index + 1 == elements.len()
+            && matches!(closure_before, Some(ClosureWatch::Menu))
+        {
+            menu_app = MenuApp::behind(owner);
         }
         // Taken once, of the first window acted on, when no menu, dialog or
         // wait will say whether the action did anything.
@@ -1068,6 +1215,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         watches,
         owner_titles,
         menu_owners,
+        menu_app,
         before,
         titles_before,
         waits,
@@ -1133,7 +1281,8 @@ impl Acted {
             let (text, gone) = (text.clone(), *gone);
             // Text the window acted on showed goes when that window closes.
             let owner_showed = gone && self.owner_showed(owner, &text);
-            match wait_for::application_text(
+            let question = || self.question();
+            let waited = wait_for::application_text(
                 owner,
                 pid,
                 &text,
@@ -1141,7 +1290,9 @@ impl Acted {
                 owner_showed,
                 deadline,
                 report_target,
-            ) {
+                &question,
+            );
+            match waited {
                 Ok(met) => {
                     read = met.read;
                     self.waits[index].met = true;
@@ -1160,7 +1311,17 @@ impl Acted {
                         ));
                     }
                 }
-                Err(error) => {
+                Err(wait_for::Unmet::Question(error)) => {
+                    self.messages.push(format!(
+                        "{error} The action above was carried out; do not repeat it, answer the \
+                         dialog."
+                    ));
+                    if self.text_poll_budget.is_some() {
+                        self.read_opened_windows();
+                    }
+                    return self.failed("dialog_opened");
+                }
+                Err(wait_for::Unmet::TimedOut(error)) => {
                     self.messages.push(format!(
                         "{error} The action above was carried out; do not repeat it, look at the \
                          window with Snapshot."
@@ -1214,6 +1375,20 @@ impl Acted {
                     report.text = self.closed_message(*window);
                 }
                 self.messages.push(report.text);
+                let acted: Vec<_> = self.steps.iter().map(|step| step.element_id).collect();
+                let changes: Vec<_> = report
+                    .changes
+                    .into_iter()
+                    .filter(|change| !acted.contains(&change.known_as))
+                    .map(|change| change.line)
+                    .collect();
+                if *window == owner
+                    && !changes.is_empty()
+                    && let Some(last) = self.steps.last_mut()
+                {
+                    last.confirmed |= last.sent == Delivery::Yes;
+                }
+                self.messages.extend(describe_changes(&changes));
                 // Controls that were not there before (a menu's items, a
                 // panel that opened) are the application's answer, even
                 // when they sit in a popup the window's picture leaves out.
@@ -1248,7 +1423,7 @@ impl Acted {
                 && !window::is_shown(owner)
                 && self.opened().is_empty()
             {
-                poll_until(OPEN_PATIENCE, || !self.opened().is_empty());
+                self.await_menu_result();
             }
         }
         // Many applications open a window after the action returned.
@@ -1299,6 +1474,72 @@ impl Acted {
         }
     }
 
+    /// Waits for what choosing a menu's item did: a window that opens, or a
+    /// change of the window behind the menu, which is then reported.
+    fn await_menu_result(&mut self) {
+        let Some(menu) = self.menu_app.take() else {
+            poll_until(OPEN_PATIENCE, || !self.opened().is_empty());
+            return;
+        };
+        let started = Instant::now();
+        let mut changed_at = None;
+        loop {
+            if !self.opened().is_empty() {
+                return;
+            }
+            if !window::is_shown(menu.window) {
+                self.messages
+                    .push(format!("The window {:?} closed.", menu.title));
+                break;
+            }
+            if changed_at.is_none() && menu.changed() {
+                changed_at = Some(started.elapsed());
+            }
+            let patience = changed_at.map_or(OPEN_PATIENCE, |at| at + OPEN_AFTER_CHANGE);
+            if started.elapsed() >= patience.min(OPEN_PATIENCE) {
+                break;
+            }
+            std::thread::sleep(PICTURE_INTERVAL);
+        }
+        let exists = window::is_shown(menu.window);
+        if (changed_at.is_some() || !exists)
+            && let Some(last) = self.steps.last_mut()
+        {
+            last.confirmed |= last.sent == Delivery::Yes;
+        }
+        if !exists {
+            return;
+        }
+        let title = window::window_title(HWND(menu.window as *mut _));
+        self.messages.push(if title != menu.title {
+            format!("The window behind the menu is now titled {title:?}.")
+        } else if changed_at.is_some() {
+            format!("What {title:?} shows changed.")
+        } else {
+            format!(
+                "{title:?} shows no change and opened no window within {} s; look at it before \
+                 choosing the item again.",
+                OPEN_PATIENCE.as_secs_f64()
+            )
+        });
+        // Compared with nothing, everything there would look new.
+        if changed_at.is_some()
+            && let Some(kept) = &menu.kept
+        {
+            let report = text_change_report(menu.window, Some(kept), DEFAULT_TEXT_TIMEOUT, None);
+            if report.text != NO_TEXT_CHANGE {
+                self.messages.push(report.text);
+            }
+            let changes: Vec<_> = report
+                .changes
+                .into_iter()
+                .map(|change| change.line)
+                .collect();
+            self.messages.extend(describe_changes(&changes));
+            self.controls.extend(report.controls);
+        }
+    }
+
     /// When nothing yet confirms the action, says whether the picture of the
     /// window acted on changed: many controls draw what they show themselves,
     /// and new text alone can come from elsewhere.
@@ -1313,7 +1554,25 @@ impl Acted {
         if window != owner || !unconfirmed {
             return;
         }
-        let Some(after) = Picture::of(owner, own_area) else {
+        // An application can draw its answer some time after it took the
+        // action: nothing at all having changed yet says nothing. One busy
+        // with that gives no picture for a moment either.
+        let started = Instant::now();
+        let mut after = Picture::of(owner, own_area);
+        while after
+            .as_ref()
+            .is_none_or(|after| after.small_change(&before).is_none())
+            && started.elapsed() < PICTURE_PATIENCE
+        {
+            std::thread::sleep(PICTURE_INTERVAL);
+            after = Picture::of(owner, own_area).or(after);
+        }
+        let Some(after) = after else {
+            self.messages.push(
+                "The window gave no picture of itself to compare, so whether anything changed is \
+                 not known; Screenshot it to see."
+                    .to_string(),
+            );
             return;
         };
         let changed = after.changed_since(&before);
@@ -1335,6 +1594,12 @@ impl Acted {
                  where text is not exposed; Screenshot it to see.",
                 (elsewhere * 100.0).max(1.0)
             ));
+        } else if let Some((left, top, right, bottom)) = after.small_change(&before) {
+            self.messages.push(format!(
+                "A small part of the window's picture changed, within ({left},{top})-({right},\
+                 {bottom}) on the screen: too little to tell the action's effect from a blinking \
+                 caret. Screenshot the window to see."
+            ));
         } else {
             self.messages
                 .push("The window's picture did not change either.".to_string());
@@ -1343,6 +1608,16 @@ impl Acted {
 
     /// Reads the windows the action opened, keeping each read as that
     /// window's Snapshot so the ids of its controls work at once.
+    /// What a dialog the action brought up asks, if one does.
+    fn question(&self) -> Option<String> {
+        self.watches
+            .iter()
+            .flat_map(OpenedWindows::windows)
+            .filter_map(|window| crate::win32_tree::dialog_at(window.handle))
+            .find(crate::win32_tree::Dialog::asks)
+            .map(|dialog| describe_dialog(&dialog))
+    }
+
     fn read_opened_windows(&mut self) {
         let windows: Vec<_> = self
             .watches
@@ -1607,7 +1882,7 @@ const DIALOG_READ_BUDGET: Duration = Duration::from_millis(400);
 const MAX_DIALOG_TEXT: usize = 300;
 
 /// A dialog's title, text and buttons on one line.
-fn describe_dialog(dialog: &crate::win32_tree::Dialog) -> String {
+pub(super) fn describe_dialog(dialog: &crate::win32_tree::Dialog) -> String {
     let mut line = format!("Dialog {:?}", dialog.title);
     if !dialog.text.is_empty() {
         let text: String = dialog.text.chars().take(MAX_DIALOG_TEXT).collect();
@@ -1638,6 +1913,10 @@ const CLOSE_PATIENCE: Duration = Duration::from_millis(1500);
 const DIALOG_CLOSE_PATIENCE: Duration = DEFAULT_TEXT_TIMEOUT;
 /// How long a menu that closed gets for the window its item opens.
 const OPEN_PATIENCE: Duration = Duration::from_millis(1000);
+/// The same once the window behind the menu changed: a command that changes
+/// what the application shows has usually run, and one that opens a window
+/// opens it soon after the menu's traces are gone.
+const OPEN_AFTER_CHANGE: Duration = Duration::from_millis(300);
 /// Most changed lines to report; a window that redrew wholesale needs a
 /// Snapshot, not a list.
 const MAX_REPORTED_TEXT: usize = 15;
@@ -1664,6 +1943,87 @@ struct WindowReport {
     /// Controls that were not there at the window's last Snapshot. Their ids
     /// are kept, so they can be acted on without another Snapshot.
     controls: Vec<ElementNode>,
+    changes: Vec<StateChange>,
+}
+
+/// A control the window showed before and shows now, set differently.
+struct StateChange {
+    /// The id it had before, by which the element acted on is told.
+    known_as: u64,
+    line: String,
+}
+
+/// Most changed controls to report.
+const MAX_REPORTED_CHANGES: usize = 12;
+
+fn describe_changes(changes: &[String]) -> Option<String> {
+    if changes.is_empty() {
+        return None;
+    }
+    let more = changes.len().saturating_sub(MAX_REPORTED_CHANGES);
+    let shown = &changes[..changes.len() - more];
+    let mut line = format!("Other controls changed: {}", shown.join("; "));
+    if more > 0 {
+        line += &format!(" (and {more} more)");
+    }
+    Some(line + ".")
+}
+
+/// The controls that both `before` and `after` show whose state or
+/// availability differs. One that is in only one of them is left out: that it
+/// is gone, or was not read, is no change of its state.
+fn state_changes(before: &state::DesktopState, after: &[&ElementNode]) -> Vec<StateChange> {
+    type Key<'a> = (isize, &'a str, &'a [i32]);
+    fn key(node: &ElementNode) -> Option<Key<'_>> {
+        (!node.runtime_id.is_empty()).then(|| {
+            (
+                window::root_window(node.owner_handle),
+                node.control_type.as_str(),
+                node.runtime_id.as_slice(),
+            )
+        })
+    }
+    let is_control = |node: &&ElementNode| !node.informative || node.disabled;
+    let known: std::collections::HashMap<_, _> = before
+        .nodes()
+        .chain(&before.informative_nodes)
+        .filter(is_control)
+        .filter_map(|node| Some((key(node)?, node)))
+        .collect();
+    after
+        .iter()
+        .copied()
+        .filter(is_control)
+        .filter_map(|now| {
+            let then = known.get(&key(now)?)?;
+            // A list that reuses its rows gives one id to another item.
+            if then.name != now.name || then.automation_id != now.automation_id {
+                return None;
+            }
+            let mut parts = Vec::new();
+            if then.states != now.states && !(then.states.is_empty() && now.states.is_empty()) {
+                let show = |states: &[&'static str]| match states {
+                    [] => "none".to_string(),
+                    states => states.join("+"),
+                };
+                parts.push(format!("{} -> {}", show(&then.states), show(&now.states)));
+            }
+            if then.disabled != now.disabled {
+                parts.push(
+                    if now.disabled {
+                        "now disabled"
+                    } else {
+                        "now enabled"
+                    }
+                    .to_string(),
+                );
+            }
+            (!parts.is_empty()).then(|| StateChange {
+                known_as: then.element_id,
+                line: format!("{} {} {}", now.control_type, now.called(), parts.join(", ")),
+            })
+        })
+        .collect()
 }
 
 impl WindowReport {
@@ -1671,6 +2031,7 @@ impl WindowReport {
         Self {
             text: text.into(),
             controls: Vec::new(),
+            changes: Vec::new(),
         }
     }
 }
@@ -1689,6 +2050,37 @@ fn report_target(owner: isize) -> isize {
 ///
 /// The last capture is kept as the window's Snapshot, so the ids of the new
 /// controls work at once.
+/// How long a read of a window goes on after a dialog came up over it. One
+/// that only just began to show still answers; an application that is putting
+/// the dialog together does not until it is done.
+const BLOCKED_READ_PATIENCE: Duration = Duration::from_millis(150);
+const HELD_UP: &str = "a dialog came up during the read";
+
+/// What `read` gives, or `None` when `blocked` holds for a while before it is
+/// done: it is then left to end by itself, and its answer is dropped.
+fn read_unless<R: Send + 'static>(
+    blocked: &impl Fn() -> bool,
+    read: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read());
+    });
+    let mut blocked_since: Option<Instant> = None;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(20)) {
+            Ok(result) => return Some(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if !blocked() {
+            blocked_since = None;
+        } else if blocked_since.get_or_insert_with(Instant::now).elapsed() > BLOCKED_READ_PATIENCE {
+            return None;
+        }
+    }
+}
+
 fn text_change_report(
     owner: isize,
     before: Option<&state::DesktopState>,
@@ -1708,7 +2100,11 @@ fn text_change_report(
             && capture.use_dom == state::last_used_dom(target)
     });
     let mut observed_controls = None;
-    let capture_with_ids = || snapshot::capture_window_with_ids(target);
+    // `None` when a dialog came up during the read and holds it up.
+    let capture_with_ids = || {
+        read_unless(&blocked, move || snapshot::capture_window_with_ids(target))
+            .unwrap_or_else(|| Err(HELD_UP.to_string()))
+    };
     let mut first = true;
     let mut with_ids = None;
     // `None` while a dialog blocks the window: its text is not the answer.
@@ -1728,6 +2124,7 @@ fn text_change_report(
         let result = match capture {
             Ok(result) => result,
             Err(_) if !window::is_shown(owner) => return WindowReport::text(WINDOW_CLOSED),
+            Err(_) if blocked() => break None,
             Err(error) => {
                 return WindowReport::text(format!(
                     "Window text: could not be read after the action: {error}"
@@ -1778,8 +2175,10 @@ fn text_change_report(
         return WindowReport {
             text: BLOCKED.to_string(),
             controls: Vec::new(),
+            changes: Vec::new(),
         };
     }
+    let mut changes = Vec::new();
     let controls = match with_ids.map_or_else(capture_with_ids, Ok) {
         Ok(capture) if window::exists(owner) => {
             let nodes = capture
@@ -1787,6 +2186,9 @@ fn text_change_report(
                 .iter()
                 .chain(&capture.scrollable_nodes);
             let controls = observed_controls.unwrap_or_else(|| new_controls(nodes, before));
+            if let Some(before) = before {
+                changes = state_changes(before, &all_nodes(&capture));
+            }
             snapshot::retain_observation(capture);
             controls
         }
@@ -1796,7 +2198,11 @@ fn text_change_report(
         None => BLOCKED.to_string(),
         Some(new_text) => describe_new_text(&new_text),
     };
-    WindowReport { text, controls }
+    WindowReport {
+        text,
+        controls,
+        changes,
+    }
 }
 
 /// The controls among `nodes` that `before` did not have in the same window,
@@ -1871,6 +2277,9 @@ const PICTURE_CELL: u32 = 16;
 /// Share of cells that must change for the picture to count as changed: a
 /// blinking caret or a clock changes a cell or two, a new page many.
 const PICTURE_CHANGE_SHARE: f64 = 0.005;
+/// How long an unchanged picture is watched for a late repaint.
+const PICTURE_PATIENCE: Duration = Duration::from_millis(250);
+const PICTURE_INTERVAL: Duration = Duration::from_millis(50);
 /// Most colour difference within a cell that is taken for no change.
 const PICTURE_TOLERANCE: u32 = 6;
 
@@ -1884,6 +2293,32 @@ struct Picture {
     /// one was: a row's own repainting is not counted, while a neighbour
     /// sharing a cell with it still is.
     outside: Option<Vec<[u32; 3]>>,
+    /// A hash of each cell's pixels outside the area left out, which tells
+    /// any change at all where the mean colour does not.
+    marks: Vec<u64>,
+    /// The screen area shown.
+    screen: ScreenRect,
+}
+
+/// Runs `act`, and tells whether the picture of `window` changed after it:
+/// `None` when no picture could be taken.
+pub(super) fn picture_changes(
+    window: isize,
+    act: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<bool>, String> {
+    let before = Picture::of(window, None);
+    act()?;
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    let mut seen = false;
+    let changed = poll_until(PICTURE_PATIENCE, || {
+        Picture::of(window, None).is_some_and(|now| {
+            seen = true;
+            now.changed_since(&before) >= PICTURE_CHANGE_SHARE
+        })
+    });
+    Ok(seen.then_some(changed))
 }
 
 impl Picture {
@@ -1921,6 +2356,7 @@ impl Picture {
         });
         let mut sums = vec![[0u64; 4]; (columns * rows) as usize];
         let mut outside_sums = left_out.map(|_| vec![[0u64; 4]; (columns * rows) as usize]);
+        let mut marks = vec![0u64; (columns * rows) as usize];
         for (x, y, pixel) in image.enumerate_pixels() {
             let index = ((y / PICTURE_CELL) * columns + x / PICTURE_CELL) as usize;
             let add = |cell: &mut [u64; 4]| {
@@ -1930,12 +2366,20 @@ impl Picture {
                 cell[3] += 1;
             };
             add(&mut sums[index]);
+            let mut counted = true;
             if let (Some(outside), Some((left, top, right, bottom))) = (&mut outside_sums, left_out)
             {
                 let (x, y) = (i64::from(x), i64::from(y));
-                if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                counted = !(left..right).contains(&x) || !(top..bottom).contains(&y);
+                if counted {
                     add(&mut outside[index]);
                 }
+            }
+            if counted {
+                let colour = u64::from(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 1]));
+                marks[index] = (marks[index] ^ colour)
+                    .wrapping_mul(0x0000_0100_0000_01B3)
+                    .rotate_left(5);
             }
         }
         let means = |sums: &[[u64; 4]]| -> Vec<[u32; 3]> {
@@ -1950,7 +2394,51 @@ impl Picture {
             size: (width, height),
             cells: means(&sums),
             outside: outside_sums.as_deref().map(means),
+            marks,
+            screen,
         }
+    }
+
+    /// The screen area around every change from `before`, however slight,
+    /// outside what both left out. `None` when there is none.
+    fn small_change(&self, before: &Self) -> Option<ScreenRect> {
+        if self.size != before.size || self.marks.len() != before.marks.len() {
+            return Some(self.screen);
+        }
+        let columns = self.size.0.div_ceil(PICTURE_CELL) as usize;
+        let cells = self
+            .marks
+            .iter()
+            .zip(&before.marks)
+            .enumerate()
+            .filter(|(_, (now, then))| now != then)
+            .map(|(index, _)| ((index % columns) as u32, (index / columns) as u32));
+        let (left, top, right, bottom) = cells.fold(None, |area, (column, row)| {
+            let (left, top, right, bottom) = area.unwrap_or((column, row, column, row));
+            Some((
+                left.min(column),
+                top.min(row),
+                right.max(column),
+                bottom.max(row),
+            ))
+        })?;
+        let screen = self.screen;
+        let to_x = |x: u32| {
+            screen.0
+                + (f64::from(x.min(self.size.0)) * f64::from(screen.2 - screen.0)
+                    / f64::from(self.size.0.max(1))) as i32
+        };
+        let to_y = |y: u32| {
+            screen.1
+                + (f64::from(y.min(self.size.1)) * f64::from(screen.3 - screen.1)
+                    / f64::from(self.size.1.max(1))) as i32
+        };
+        Some((
+            to_x(left * PICTURE_CELL),
+            to_y(top * PICTURE_CELL),
+            to_x((right + 1) * PICTURE_CELL),
+            to_y((bottom + 1) * PICTURE_CELL),
+        ))
     }
 
     /// The share of cells that differ from `before`, or all of them when the
@@ -1991,9 +2479,6 @@ impl Picture {
 /// The titles of the windows a list of controls belongs to.
 struct WindowTitles(Vec<(isize, String)>);
 
-/// How a window without a title of its own, a popup, is named.
-const POPUP_OVER: &str = "popup over ";
-
 impl WindowTitles {
     fn of(controls: &[ElementNode]) -> Self {
         let mut titles: Vec<(isize, String)> = Vec::new();
@@ -2003,12 +2488,9 @@ impl WindowTitles {
                 let mut title = window::window_title(HWND(root as *mut _));
                 // A popup (an open menu) has no title of its own.
                 if title.trim().is_empty()
-                    && let Some(owner) = window::owner_of(root)
+                    && let Some(popup) = window::popup_name(root)
                 {
-                    title = format!(
-                        "{POPUP_OVER}{:?}",
-                        window::window_title(HWND(owner as *mut _))
-                    );
+                    title = popup;
                 }
                 titles.push((root, title));
             }
@@ -2016,7 +2498,7 @@ impl WindowTitles {
         Self(titles)
     }
 
-    /// The window's title, or [`POPUP_OVER`] and its owner's for a popup.
+    /// The window's title, or [`window::POPUP_OVER`] and its owner's for a popup.
     fn of_control(&self, control: &ElementNode) -> &str {
         let root = window::root_window(control.owner_handle);
         self.0
@@ -2037,7 +2519,7 @@ fn describe_new_controls(controls: &[ElementNode], titles: &WindowTitles) -> Opt
     for control in controls.iter().take(MAX_REPORTED_CONTROLS) {
         let title = titles.of_control(control);
         if window != Some(title) {
-            report += &if title.starts_with(POPUP_OVER) {
+            report += &if title.starts_with(window::POPUP_OVER) {
                 format!("\n in {title}:")
             } else {
                 format!("\n in window {title:?}:")
@@ -2142,10 +2624,10 @@ fn invoke_one(
         crate::delivery::performed(&performed);
         return Ok((
             format!(
-                "{} element {} ({:?}).{}",
+                "{} element {} ({}).{}",
                 performed.action,
                 element.element_id,
-                element.name,
+                element.called(),
                 performed.describe_unhinted()
             ),
             Step {
@@ -2242,6 +2724,89 @@ mod tests {
         let nodes = [fresh, sibling, child];
         assert!(!in_submenu(&nodes[1], &parent, &[], &nodes));
         assert!(in_submenu(&nodes[2], &parent, &[], &nodes));
+    }
+
+    #[test]
+    fn an_item_listed_again_under_the_parent_is_not_a_second_candidate() {
+        let item = |id: u64, owner: isize| ElementNode {
+            element_id: id,
+            owner_handle: owner,
+            name: "Axis".into(),
+            control_type: "menuitem".into(),
+            ..Default::default()
+        };
+        let parent = item(1, 10);
+        let (popup, again, other) = (item(2, 20), item(3, 10), item(4, 20));
+        let ids = |nodes: Vec<&ElementNode>| -> Vec<u64> {
+            in_opened_level(nodes, &parent)
+                .iter()
+                .map(|node| node.element_id)
+                .collect()
+        };
+        assert_eq!(ids(vec![&popup, &again]), [2]);
+        assert_eq!(ids(vec![&again]), [3]);
+        assert_eq!(ids(vec![&popup, &again, &other]), [2, 4]);
+    }
+
+    #[test]
+    fn items_of_one_name_are_told_apart_by_their_branch() {
+        let item = |id: u64, parent: Option<u64>, name: &str| ElementNode {
+            element_id: id,
+            parent_id: parent,
+            name: name.into(),
+            control_type: "treeitem".into(),
+            ..Default::default()
+        };
+        let nodes = [
+            item(1, None, "Program"),
+            item(2, Some(1), "Other"),
+            item(3, None, "System"),
+            item(4, Some(3), "Other"),
+        ];
+        let all: Vec<&ElementNode> = nodes.iter().collect();
+        let error = choose(&[&nodes[1], &nodes[3]], &all, true, "element_id").unwrap_err();
+        assert!(error.contains("under \"Program\""), "{error}");
+        assert!(error.contains("under \"System\""), "{error}");
+    }
+
+    #[test]
+    fn controls_set_differently_are_reported_and_missing_ones_are_not() {
+        let check = |id: u64, name: &str, states: Vec<&'static str>, disabled: bool| ElementNode {
+            element_id: id,
+            runtime_id: vec![name.len() as i32],
+            name: name.into(),
+            control_type: "checkbox".into(),
+            states,
+            disabled,
+            informative: disabled,
+            ..Default::default()
+        };
+        let before = state::DesktopState {
+            interactive_nodes: vec![
+                check(1, "a", vec!["checked"], false),
+                check(2, "bb", vec!["checked"], false),
+                check(3, "ccc", vec!["checked"], false),
+            ],
+            ..Default::default()
+        };
+        let after = [
+            check(11, "a", vec!["unchecked"], true),
+            check(12, "bb", vec!["checked"], false),
+        ];
+        let after: Vec<&ElementNode> = after.iter().collect();
+        let changes = state_changes(&before, &after);
+        let lines: Vec<_> = changes.iter().map(|change| change.line.as_str()).collect();
+        assert_eq!(lines, ["checkbox \"a\" checked -> unchecked, now disabled"]);
+        assert_eq!(changes[0].known_as, 1);
+    }
+
+    #[test]
+    fn a_change_below_the_share_is_told_from_none() {
+        let before = picture(320, 240, |_, _| 255);
+        let dot = picture(320, 240, |x, y| if (x, y) == (40, 20) { 250 } else { 255 });
+        assert!(dot.changed_since(&before) < PICTURE_CHANGE_SHARE);
+        assert_eq!(dot.small_change(&before), Some((32, 16, 48, 32)));
+        assert_eq!(before.small_change(&before), None);
     }
 
     #[test]
@@ -2343,6 +2908,8 @@ mod tests {
     #[test]
     fn a_dialog_is_described_by_its_text_and_buttons() {
         let dialog = crate::win32_tree::Dialog {
+            progress: false,
+            unread: false,
             handle: 1,
             pid: 2,
             title: "App".to_string(),
@@ -2707,19 +3274,19 @@ mod tests {
             ..Default::default()
         };
         let save_as = node(7, "Save As");
-        assert_eq!(choose(&[&save_as], true, "element_id"), Ok(7));
-        let error = choose(&[&save_as], false, "label").unwrap_err();
+        assert_eq!(choose(&[&save_as], &[], true, "element_id"), Ok(7));
+        let error = choose(&[&save_as], &[], false, "label").unwrap_err();
         assert!(error.contains("ran out of time"), "{error}");
         assert!(error.contains("Pass the label of the one meant"), "{error}");
         assert!(error.contains("id=7 button \"Save As\""), "{error}");
         assert!(
-            choose(&[], false, "element_id")
+            choose(&[], &[], false, "element_id")
                 .unwrap_err()
                 .contains("timeout_ms")
         );
         let many: Vec<ElementNode> = (0..12).map(|id| node(id, "Item")).collect();
         let refs: Vec<&ElementNode> = many.iter().collect();
-        let error = choose(&refs, true, "element_id").unwrap_err();
+        let error = choose(&refs, &[], true, "element_id").unwrap_err();
         assert!(error.starts_with("12 controls fit"), "{error}");
         assert!(
             error.contains("pass the element_id of the one meant"),
@@ -2729,7 +3296,7 @@ mod tests {
             error.ends_with("(and 2 more; narrow find or role)"),
             "{error}"
         );
-        let error = choose(&refs, true, "label").unwrap_err();
+        let error = choose(&refs, &[], true, "label").unwrap_err();
         assert!(error.contains("pass the label of the one meant"), "{error}");
     }
 

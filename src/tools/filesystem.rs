@@ -205,10 +205,20 @@ fn sensitive_name(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    name.starts_with(".env")
-        || name.starts_with("id_rsa")
-        || name.starts_with("credentials")
-        || ["pem", "key", "pfx"].iter().any(|extension| {
+    const STARTS: [&str; 8] = [
+        ".env",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials",
+        ".git-credentials",
+        ".htpasswd",
+    ];
+    const NAMES: [&str; 5] = [".npmrc", ".netrc", "_netrc", ".pypirc", ".pgpass"];
+    STARTS.iter().any(|start| name.starts_with(start))
+        || NAMES.contains(&name.as_str())
+        || ["pem", "key", "pfx", "p12", "ppk"].iter().any(|extension| {
             path.extension()
                 .is_some_and(|value| value.eq_ignore_ascii_case(extension))
         })
@@ -1417,6 +1427,10 @@ mod tests {
         assert!(is_sensitive_path(Path::new("ID_RSA.pub")));
         assert!(is_sensitive_path(Path::new("server.PEM")));
         assert!(is_sensitive_path(Path::new("credentials.json")));
+        for name in ["id_ed25519", "id_ecdsa_sk", ".npmrc", "_netrc", "putty.ppk"] {
+            assert!(is_sensitive_path(Path::new(name)), "{name}");
+        }
+        assert!(!is_sensitive_path(Path::new("npmrc.md")));
         assert!(!is_sensitive_path(Path::new("environment.txt")));
     }
 }

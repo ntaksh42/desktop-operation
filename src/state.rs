@@ -111,6 +111,9 @@ pub struct DesktopState {
     /// Text the windows showed, so an action can report what changed. Never
     /// addressed by label or id.
     pub informative_nodes: Vec<ElementNode>,
+    /// What holds other elements and is not listed for itself, such as a tree
+    /// without a name. Known by the `parent` of those.
+    pub containers: Vec<ElementNode>,
     /// `(owner window, value)` for fields holding a value, for the same report.
     pub value_text: Vec<(isize, String)>,
     /// Whether browser windows were read for their page only.
@@ -123,6 +126,17 @@ pub struct DesktopState {
 }
 
 impl ElementNode {
+    /// What the element is called in a message: its name, or else its
+    /// automation id written the way a Snapshot prints it.
+    pub(crate) fn called(&self) -> String {
+        let id = self.automation_id.trim();
+        if self.name.trim().is_empty() && !id.is_empty() {
+            format!("#{id}")
+        } else {
+            format!("{:?}", self.name)
+        }
+    }
+
     /// Whether the element's window is still the one captured, and not another
     /// process's that was given its handle.
     pub fn owner_is_same(&self) -> bool {
@@ -315,6 +329,30 @@ pub(crate) fn last_used_dom(handle: isize) -> bool {
 }
 
 const EMPTY_STATE_ERROR: &str = "Desktop state is empty. Please call Snapshot first.";
+
+/// Finds what the id of an element, or the `parent` of one, stood for in the
+/// Snapshot that printed it.
+pub(crate) fn resolve_container(id: u64) -> Result<ElementNode, String> {
+    let kept = state_lock();
+    kept.active()
+        .chain(&kept.explicit)
+        .chain(&kept.observations)
+        .filter(|state| id >> 32 == state.generation as u64)
+        .flat_map(|state| {
+            state
+                .nodes()
+                .chain(&state.informative_nodes)
+                .chain(&state.containers)
+        })
+        .find(|node| node.element_id == id)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "root_id {id} is not an id, or a parent, that a retained Snapshot listed. Call \
+                 Snapshot for the window"
+            )
+        })
+}
 
 /// Finds an element by the id a Snapshot printed, in the Snapshot that
 /// printed it.

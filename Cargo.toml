@@ -28,6 +28,8 @@ windows = { version = "0.62.2", features = [
     "Data_Xml_Dom",
     "Foundation_Collections",
     "UI_Notifications",
+    "UI_Notifications_Management",
+    "ApplicationModel",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D",

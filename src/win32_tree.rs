@@ -44,6 +44,123 @@ pub(crate) fn close_button_of(runtime_id: &[i32], window: isize) -> Option<HWND>
         .then_some(HWND(window as *mut _))
 }
 
+/// Ends the runtime id of a document's tab, after the document's handle.
+const DOCUMENT_TAB: i32 = -2;
+
+/// The document window whose tab an element read here is.
+pub(crate) fn document_of(runtime_id: &[i32], window: isize) -> Option<HWND> {
+    (read_here(runtime_id) && runtime_id.get(2) == Some(&DOCUMENT_TAB))
+        .then_some(HWND(window as *mut _))
+}
+
+/// The document shown in front in the document area `document` is in.
+pub(crate) fn active_document(document: HWND) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_MDIGETACTIVE;
+    let area = unsafe { GetParent(document) }.ok()?;
+    send(area, WM_MDIGETACTIVE, 0, 0).map(|active| HWND(active as *mut _))
+}
+
+/// Asks the document area to show `document` in front.
+pub(crate) fn activate_document(document: HWND) -> Option<()> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_MDIACTIVATE;
+    let area = unsafe { GetParent(document) }.ok()?;
+    send(area, WM_MDIACTIVATE, document.0 as usize, 0).map(|_| ())
+}
+
+/// A tab for each document of `window`, when it keeps several in a standard
+/// document area (MDI) without showing UI Automation a tab for them. The
+/// strip an application draws over such an area is a picture to everyone
+/// else, while the area itself tells its documents and switches them.
+pub(crate) fn document_tabs(window: HWND, listed: &[RawElement]) -> Vec<RawElement> {
+    use windows::Win32::UI::Accessibility::UIA_TabItemControlTypeId;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT};
+    unsafe extern "system" fn areas(child: HWND, found: LPARAM) -> BOOL {
+        if class_name(child).to_ascii_lowercase().contains("mdiclient")
+            && unsafe { IsWindowVisible(child) }.as_bool()
+        {
+            unsafe { (*(found.0 as *mut Vec<HWND>)).push(child) };
+        }
+        BOOL(1)
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(areas),
+            LPARAM(&mut found as *mut Vec<HWND> as isize),
+        );
+    }
+    let mut tabs = Vec::new();
+    for area in found {
+        let mut documents = Vec::new();
+        let mut next = unsafe { GetWindow(area, GW_CHILD) };
+        while let Ok(document) = next
+            && !document.0.is_null()
+        {
+            if unsafe { IsWindowVisible(document) }.as_bool()
+                && let Some(title) = window_text(document).filter(|text| !text.trim().is_empty())
+            {
+                documents.push((document, title));
+            }
+            next = unsafe { GetWindow(document, GW_HWNDNEXT) };
+        }
+        if documents.len() < 2 {
+            continue;
+        }
+        // The area lists them front to back, which changes with every switch.
+        documents.sort_by_key(|(document, _)| document.0 as isize);
+        let active = active_document(documents[0].0);
+        let bounds = rect_of(area);
+        for (document, title) in documents {
+            let has_tab = listed.iter().any(|element| {
+                element.control_type == UIA_TabItemControlTypeId.0
+                    && !element.name.trim().is_empty()
+                    && (title.contains(element.name.trim()) || element.name.contains(&title))
+            });
+            if has_tab {
+                continue;
+            }
+            let own = rect_of(document);
+            let rect = RECT {
+                left: own.left.max(bounds.left),
+                top: own.top.max(bounds.top),
+                right: own.right.min(bounds.right),
+                bottom: own.bottom.min(bounds.bottom),
+            };
+            let rect = if rect.right > rect.left && rect.bottom > rect.top {
+                rect
+            } else {
+                bounds
+            };
+            tabs.push(RawElement {
+                parent_index: None,
+                runtime_id: vec![RUNTIME_ID_MARK, document.0 as isize as i32, DOCUMENT_TAB],
+                supported_actions: vec![SupportedAction::SelectionItem],
+                control_type: UIA_TabItemControlTypeId.0,
+                name: title,
+                automation_id: String::new(),
+                rect,
+                is_enabled: unsafe { IsWindowEnabled(document) }.as_bool(),
+                is_offscreen: false,
+                has_keyboard_focus: false,
+                is_modal: false,
+                clickable_point: None,
+                is_scrollable: false,
+                scroll_position: Default::default(),
+                value: String::new(),
+                states: if active == Some(document) {
+                    vec!["selected"]
+                } else {
+                    Vec::new()
+                },
+                native_window: Some(document.0 as isize),
+                list_view: None,
+            });
+        }
+    }
+    tabs
+}
+
 /// The close button in `window`'s title bar, as Active Accessibility's own
 /// reading of the title bar gives it, when the window has one that can be
 /// used. A dialog that has no cancel button is often closed only there.
@@ -308,9 +425,9 @@ fn shorten(text: &str) -> String {
 pub(crate) struct Win32Read {
     pub root: RawElement,
     pub elements: Vec<RawElement>,
-    /// Whether the window shows child windows of a kind this cannot read,
-    /// which can be controls the application draws itself.
-    pub unlisted: bool,
+    /// Where the window shows child windows of a kind this cannot read, which
+    /// can be controls the application draws itself, and their classes.
+    pub unlisted: Vec<(RECT, String)>,
 }
 
 /// Reads the visible standard controls of `window`. `None` when it has none
@@ -355,7 +472,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         })
         .collect();
     let mut has_control = false;
-    let mut unlisted = false;
+    let mut unlisted = Vec::new();
     for child in children {
         if !unsafe { IsWindowVisible(child) }.as_bool() {
             continue;
@@ -379,12 +496,22 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
             has_control = true;
             continue;
         }
+        // A combo box's list, under its box or by itself, is the box's.
+        if crate::item_list::kind_of(child).is_some()
+            && !class_name(child).eq_ignore_ascii_case("ComboLBox")
+        {
+            push_items(child, parent, &labels, &mut elements, &mut index_of);
+            has_control = true;
+            continue;
+        }
         let style = style(child);
         let class = class_name(child);
         if class.eq_ignore_ascii_case("XTPGrid") {
             let bounds = rect_of(child);
             let rows = crate::ia2::grid_rows(child);
-            unlisted |= rows.is_none();
+            if rows.is_none() {
+                unlisted.push((bounds, class.clone()));
+            }
             let status = match &rows {
                 None => "rows unavailable; inspect Screenshot",
                 Some(r) if r.is_empty() => "no rows reported",
@@ -424,7 +551,10 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         }
         let Some(mut role) = role_of(&class, style) else {
             // A container is read through the controls inside it.
-            unlisted |= !has_visible_child(child);
+            let rect = rect_of(child);
+            if !has_visible_child(child) && rect.right > rect.left && rect.bottom > rect.top {
+                unlisted.push((rect, class));
+            }
             continue;
         };
         if role == Role::Button && style & BS_TYPEMASK == BS_OWNERDRAW {
@@ -635,6 +765,172 @@ fn push_list_view(
     }
 }
 
+/// The item of a list box or the tab an element read here is.
+pub(crate) fn listed_item(identity: &crate::state::ElementNode) -> Option<(HWND, usize)> {
+    if !read_here(&identity.runtime_id)
+        || identity.list_view.is_some()
+        || !matches!(identity.control_type.as_str(), "listitem" | "tabitem")
+    {
+        return None;
+    }
+    let [_, _, index] = identity.runtime_id.as_slice() else {
+        return None;
+    };
+    Some((
+        HWND(identity.native_window? as *mut _),
+        usize::try_from(*index).ok()?,
+    ))
+}
+
+/// Lists a list box or a tab control with the items it shows.
+fn push_items(
+    control: HWND,
+    parent: HWND,
+    labels: &[(isize, RECT, String)],
+    elements: &mut Vec<RawElement>,
+    index_of: &mut HashMap<isize, usize>,
+) {
+    use windows::Win32::UI::Accessibility::{UIA_TabControlTypeId, UIA_TabItemControlTypeId};
+    let handle = control.0 as isize;
+    let enabled = unsafe { IsWindowEnabled(control) }.as_bool();
+    let is_tabs = crate::item_list::kind_of(control) == Some(crate::native::Kind::Tabs);
+    let (kind, item_kind) = if is_tabs {
+        (UIA_TabControlTypeId.0, UIA_TabItemControlTypeId.0)
+    } else {
+        (UIA_ListControlTypeId.0, UIA_ListItemControlTypeId.0)
+    };
+    let bare = |control_type, name: String, rect, parent_index| RawElement {
+        parent_index,
+        runtime_id: vec![RUNTIME_ID_MARK, handle as i32],
+        supported_actions: Vec::new(),
+        control_type,
+        name,
+        automation_id: String::new(),
+        rect,
+        is_enabled: enabled,
+        is_offscreen: false,
+        has_keyboard_focus: false,
+        is_modal: false,
+        clickable_point: None,
+        is_scrollable: false,
+        scroll_position: Default::default(),
+        value: String::new(),
+        states: Vec::new(),
+        native_window: Some(handle),
+        list_view: None,
+    };
+    let own = elements.len();
+    index_of.insert(handle, own);
+    let name = label_beside(
+        rect_of(control),
+        labels
+            .iter()
+            .filter(|(owner, _, _)| !is_tabs && *owner == parent.0 as isize)
+            .map(|(_, rect, text)| (*rect, text.as_str())),
+    );
+    elements.push(bare(
+        kind,
+        name.unwrap_or_default().to_string(),
+        rect_of(control),
+        index_of.get(&(parent.0 as isize)).copied(),
+    ));
+    for item in crate::item_list::shown_items(control, MAX_LIST_ROWS) {
+        let mut element = bare(item_kind, shorten(&item.text), item.rect, Some(own));
+        element.runtime_id.push(item.index as i32);
+        element.supported_actions = vec![SupportedAction::SelectionItem];
+        if item.selected {
+            element.states.push("selected");
+        }
+        elements.push(element);
+    }
+}
+
+/// Adds what a standard control of `window` holds but UI Automation did not
+/// tell: the items of a tree view it lists as an empty one, and the number in
+/// a field with up and down buttons. A toolkit that answers for its controls
+/// itself can leave these out, while the control still knows them. With
+/// `part`, only what is inside that area.
+pub(crate) fn complete_controls(window: HWND, part: Option<RECT>, elements: &mut Vec<RawElement>) {
+    use windows::Win32::UI::Accessibility::UIA_SpinnerControlTypeId;
+    unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
+        if crate::tree_view::is_tree_view(child) && unsafe { IsWindowVisible(child) }.as_bool() {
+            unsafe { (*(list.0 as *mut Vec<HWND>)).push(child) };
+        }
+        BOOL(1)
+    }
+    let mut trees: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(collect),
+            LPARAM(&mut trees as *mut Vec<HWND> as isize),
+        );
+    }
+    for tree in trees {
+        let area = rect_of(tree);
+        if part.is_some_and(|part| !holds(&part, &area)) {
+            continue;
+        }
+        let listed = elements.iter().any(|element| {
+            element.control_type == UIA_TreeItemControlTypeId.0 && holds(&area, &element.rect)
+        });
+        if !listed {
+            push_tree_view(tree, window, elements, &mut HashMap::new());
+        }
+    }
+    for element in elements.iter_mut().filter(|element| {
+        element.control_type == UIA_SpinnerControlTypeId.0 && element.value.is_empty()
+    }) {
+        if let Some(text) = number_field(window, element.rect).and_then(window_text) {
+            element.value = shorten(&text);
+        }
+    }
+}
+
+/// Whether the middle of `inner` is in `outer`.
+fn holds(outer: &RECT, inner: &RECT) -> bool {
+    let (x, y) = (
+        inner.left.midpoint(inner.right),
+        inner.top.midpoint(inner.bottom),
+    );
+    (outer.left..outer.right).contains(&x) && (outer.top..outer.bottom).contains(&y)
+}
+
+/// The text field inside `rect` of `window`, the box of a control made of a
+/// field and buttons.
+pub(crate) fn number_field(window: HWND, rect: RECT) -> Option<HWND> {
+    struct Search {
+        rect: RECT,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn look(child: HWND, search: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        let own = rect_of(child);
+        let inside = own.left >= search.rect.left
+            && own.top >= search.rect.top
+            && own.right <= search.rect.right
+            && own.bottom <= search.rect.bottom;
+        if inside
+            && role_of(&class_name(child), style(child)) == Some(Role::Edit)
+            && style(child) & ES_PASSWORD == 0
+            && unsafe { IsWindowVisible(child) }.as_bool()
+        {
+            search.found = Some(child);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { rect, found: None };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(look),
+            LPARAM(&mut search as *mut Search as isize),
+        );
+    }
+    search.found
+}
+
 /// Most items of one tree view listed.
 const MAX_TREE_ITEMS: usize = 200;
 
@@ -812,6 +1108,36 @@ pub(crate) struct Dialog {
     /// Its static text, lines joined with spaces.
     pub text: String,
     pub buttons: Vec<String>,
+    /// Whether it shows a progress bar.
+    pub progress: bool,
+    /// Whether a part of it did not answer, so that it may say more.
+    pub unread: bool,
+}
+
+impl Dialog {
+    /// Whether it asks something that only an answer takes away, rather than
+    /// shows how far some work is: it offers a choice, or only to be
+    /// acknowledged.
+    pub fn asks(&self) -> bool {
+        !self.progress
+            && !is_progress_title(&self.title)
+            && match self.buttons.as_slice() {
+                [] => false,
+                [button] => button.trim().eq_ignore_ascii_case("ok"),
+                _ => true,
+            }
+    }
+}
+
+/// Reads `handle` when it is a dialog (see [`is_dialog`]).
+pub(crate) fn dialog_at(handle: isize) -> Option<Dialog> {
+    let window = HWND(handle as *mut _);
+    is_dialog(window).then(|| {
+        read_dialog(
+            window,
+            std::time::Instant::now() + std::time::Duration::from_millis(300),
+        )
+    })
 }
 
 /// The dialogs on the desktop (see [`is_dialog`]), such as the message boxes
@@ -824,51 +1150,61 @@ pub(crate) fn dialogs(budget: std::time::Duration) -> Vec<Dialog> {
         .into_iter()
         .map(|handle| HWND(handle as *mut core::ffi::c_void))
         .filter(|&window| is_dialog(window))
-        .map(|window| {
-            let mut children: Vec<HWND> = Vec::new();
-            unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
-                let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
-                list.push(child);
-                BOOL(1)
-            }
-            unsafe {
-                let _ = EnumChildWindows(
-                    Some(window),
-                    Some(collect),
-                    LPARAM(&mut children as *mut Vec<HWND> as isize),
-                );
-            }
-            let mut text = Vec::new();
-            let mut buttons = Vec::new();
-            for child in children {
-                if std::time::Instant::now() >= until {
-                    break;
-                }
-                if !unsafe { IsWindowVisible(child) }.as_bool() {
-                    continue;
-                }
-                let Some(label) = window_text(child).map(|label| strip_mnemonic(&label)) else {
-                    continue;
-                };
-                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-                if label.is_empty() {
-                    continue;
-                }
-                match role_of(&class_name(child), style(child)) {
-                    Some(Role::Button) => buttons.push(label),
-                    Some(Role::Label) => text.push(label),
-                    _ => {}
-                }
-            }
-            Dialog {
-                handle: window.0 as isize,
-                pid: crate::window::process_id(window.0 as isize),
-                title: crate::window::window_title(window),
-                text: shorten(&text.join(" ")),
-                buttons,
-            }
-        })
+        .map(|window| read_dialog(window, until))
         .collect()
+}
+
+fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
+    let mut children: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
+        list.push(child);
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(collect),
+            LPARAM(&mut children as *mut Vec<HWND> as isize),
+        );
+    }
+    let mut text = Vec::new();
+    let mut buttons = Vec::new();
+    let mut progress = false;
+    let mut unread = false;
+    for child in children {
+        if std::time::Instant::now() >= until {
+            unread = true;
+            break;
+        }
+        if !unsafe { IsWindowVisible(child) }.as_bool() {
+            continue;
+        }
+        let class = class_name(child);
+        progress |= class.to_ascii_lowercase().contains("msctls_progress32");
+        let Some(label) = window_text(child).map(|label| strip_mnemonic(&label)) else {
+            unread = true;
+            continue;
+        };
+        let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+        if label.is_empty() {
+            continue;
+        }
+        match role_of(&class, style(child)) {
+            Some(Role::Button) => buttons.push(label),
+            Some(Role::Label) => text.push(label),
+            _ => {}
+        }
+    }
+    Dialog {
+        handle: window.0 as isize,
+        pid: crate::window::process_id(window.0 as isize),
+        title: crate::window::window_title(window),
+        text: shorten(&text.join(" ")),
+        buttons,
+        progress,
+        unread,
+    }
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ pub fn caret_info(params: CaretInfoParams) -> Result<String, String> {
                 return Err("Provide a non-empty window title.".to_string());
             }
             let windows = crate::window::list_snapshot_windows();
-            let target = super::snapshot::find_window(title, &windows)?;
+            let target = crate::window_search::find(title, &windows)?;
             uia::caret_info(CaretTarget::Window(target))
         }
         (None, None) => uia::caret_info(CaretTarget::Focused),

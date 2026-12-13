@@ -30,20 +30,26 @@ const MIN_SNAPSHOT_BUDGET: Duration = Duration::from_millis(100);
 const FINAL_PROBE_MARGIN: Duration = Duration::from_millis(10);
 
 /// Parameters for the `WaitFor` tool (docs/SPEC.md §14).
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct WaitForParams {
     #[schemars(
-        description = "Condition to wait for: text_exists, text_gone, active_window (in front), window_open (in front or not), element_exists, element_enabled, or focused_element (aliases: text, gone, window, open, element, enabled, focused)."
+        description = "Condition to wait for: text_exists, text_gone, active_window (in front), window_open (in front or not), window_closed, element_exists (shown, also when greyed out), element_enabled (can be used), or focused_element (aliases: text, gone, window, open, closed, element, enabled, focused)."
     )]
     pub condition: String,
     #[schemars(
-        description = "Text to match (casefold substring). Required for text_exists/text_gone/element_exists/element_enabled; optional for active_window/window_open/focused_element."
+        description = "Text to match (casefold substring): for the element conditions, the name shown. Required for text_exists/text_gone, and for element_exists/element_enabled unless automation_id is given; optional for the others."
     )]
     pub text: Option<String>,
+    /// For the element conditions, the whole automation id (Snapshot shows it
+    /// as #id), which does not change with the language of the application.
+    pub automation_id: Option<String>,
     #[schemars(
-        description = "For active_window and window_open, the title to wait for. For the other conditions, the window to look in (fuzzy title), which need not be in front; without it they look at the foreground window."
+        description = "For the window conditions, the title, or a part of it (`pid:<id> <title>` for one process); in a Sequence, window_closed takes @opened. For the other conditions, the window to look in (fuzzy title), which need not be in front; without it they look at the foreground window."
     )]
     pub window_name: Option<String>,
+    /// For the window conditions, match the whole title only, as when a
+    /// dialog's title is the beginning of its main window's.
+    pub exact: Option<bool>,
     #[schemars(description = "Maximum seconds to wait (0 < timeout <= 120). Defaults to 10.")]
     pub timeout: Option<f64>,
     #[schemars(
@@ -62,9 +68,27 @@ enum Condition {
     ActiveWindow,
     /// A window with the title is open, in front or not.
     WindowOpen,
+    WindowClosed,
     ElementExists,
     ElementEnabled,
     FocusedElement,
+}
+
+impl Condition {
+    /// Whether it is about a window itself rather than what one shows.
+    fn is_of_window(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveWindow | Self::WindowOpen | Self::WindowClosed
+        )
+    }
+
+    fn is_of_element(self) -> bool {
+        matches!(
+            self,
+            Self::ElementExists | Self::ElementEnabled | Self::FocusedElement
+        )
+    }
 }
 
 /// Normalizes `raw` (lowercased, `-` -> `_`, aliases resolved) into a
@@ -76,11 +100,12 @@ fn normalize_condition(raw: &str) -> Result<Condition, String> {
         "text_gone" | "gone" => Ok(Condition::TextGone),
         "active_window" | "window" => Ok(Condition::ActiveWindow),
         "window_open" | "open" => Ok(Condition::WindowOpen),
+        "window_closed" | "closed" => Ok(Condition::WindowClosed),
         "element_exists" | "element" => Ok(Condition::ElementExists),
         "element_enabled" | "enabled" => Ok(Condition::ElementEnabled),
         "focused_element" | "focused" => Ok(Condition::FocusedElement),
         other => Err(format!(
-            "Unknown condition '{other}'. Expected one of: text_exists, text_gone, active_window, window_open, element_exists, element_enabled, focused_element."
+            "Unknown condition '{other}'. Expected one of: text_exists, text_gone, active_window, window_open, window_closed, element_exists, element_enabled, focused_element."
         )),
     }
 }
@@ -192,9 +217,23 @@ fn visible_label(owner: isize, text: &str, budget: Duration) -> windows::core::R
     }
 }
 
+/// Why a wait for an application's text ended without it.
+pub(crate) enum Unmet {
+    TimedOut(String),
+    /// A dialog the action brought up asks something first.
+    Question(String),
+}
+
+/// How long a dialog that asks something is up before it ends a wait: the
+/// text waited for can be its own, or come with it.
+const QUESTION_PATIENCE: Duration = Duration::from_millis(500);
+
 /// Waits for an application to show `text`, or with `gone` to stop showing it,
 /// after a tool acted on its window `owner`. `owner_showed` says that `owner`
-/// itself showed the text when it was acted on.
+/// itself showed the text when it was acted on. `question` gives what a dialog
+/// that came up since asks: nothing more happens until it is answered, so the
+/// wait ends then.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn application_text(
     owner: isize,
     pid: u32,
@@ -203,7 +242,8 @@ pub(crate) fn application_text(
     owner_showed: bool,
     deadline: Instant,
     report_target: Option<isize>,
-) -> Result<Met, String> {
+    question: &dyn Fn() -> Option<String>,
+) -> Result<Met, Unmet> {
     let started = Instant::now();
     let probe_budget = Duration::from_millis(150);
     if !gone
@@ -234,6 +274,7 @@ pub(crate) fn application_text(
     // the action started often cannot be read through; that is not the text
     // being shown.
     let mut last_read: Option<(isize, bool)> = None;
+    let mut asking_since: Option<Instant> = None;
     loop {
         crate::foreground::FrontGuard::keep_watching(pid);
         // The window acted on may have closed and left the result in another.
@@ -307,19 +348,40 @@ pub(crate) fn application_text(
                 }),
             });
         }
+        match question() {
+            Some(asked)
+                if asking_since.get_or_insert_with(Instant::now).elapsed() >= QUESTION_PATIENCE =>
+            {
+                let state = if gone {
+                    "was not seen to go"
+                } else {
+                    "did not appear"
+                };
+                return Err(Unmet::Question(format!(
+                    "{text:?} {state}, and the wait ended after {elapsed:.1}s because a dialog \
+                     asks something first. {asked}"
+                )));
+            }
+            Some(_) => {}
+            None => asking_since = None,
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(if gone && let Some((window, false)) = last_read {
-                format!(
-                    "Whether {text:?} is gone is not known after {elapsed:.1}s: the window \
+            return Err(Unmet::TimedOut(
+                if gone && let Some((window, false)) = last_read {
+                    format!(
+                        "Whether {text:?} is gone is not known after {elapsed:.1}s: the window \
                          {:?} could not be read whole at the last look (it may be busy).",
-                    crate::window::window_title(windows::Win32::Foundation::HWND(window as *mut _))
-                )
-            } else if gone {
-                format!("{text:?} was still shown after {elapsed:.1}s.")
-            } else {
-                format!("{text:?} did not appear within {elapsed:.1}s.")
-            });
+                        crate::window::window_title(windows::Win32::Foundation::HWND(
+                            window as *mut _
+                        ))
+                    )
+                } else if gone {
+                    format!("{text:?} was still shown after {elapsed:.1}s.")
+                } else {
+                    format!("{text:?} did not appear within {elapsed:.1}s.")
+                },
+            ));
         }
         std::thread::sleep(Duration::from_millis(50).min(remaining));
     }
@@ -384,41 +446,74 @@ fn evaluate_condition(
             }
         }
         // Answered from the window list, never from a capture.
-        Condition::WindowOpen => None,
-        Condition::ElementExists => {
-            let needle = params.text.as_deref().unwrap_or("");
-            result
-                .interactive_nodes
-                .iter()
-                .chain(result.scrollable_nodes.iter())
-                .find(|n| name_contains(&n.name, needle))
-                .map(|n| format!("element '{}' found", n.name))
-        }
+        Condition::WindowOpen | Condition::WindowClosed => None,
+        Condition::ElementExists => result
+            .interactive_nodes
+            .iter()
+            .chain(result.scrollable_nodes.iter())
+            .find(|n| is_meant(params, n))
+            .map(|n| format!("element {} found", n.called()))
+            // One that takes no input now is there all the same.
+            .or_else(|| {
+                result
+                    .informative_nodes
+                    .iter()
+                    .find(|n| is_control(n) && is_meant(params, n))
+                    .map(|n| format!("element {} found, which cannot be used now", n.called()))
+            }),
         Condition::ElementEnabled => {
             // interactive_nodes only ever contains IsEnabled elements
             // (docs/SPEC.md §6 item 4), so membership implies "enabled".
-            let needle = params.text.as_deref().unwrap_or("");
             result
                 .interactive_nodes
                 .iter()
-                .find(|n| name_contains(&n.name, needle))
-                .map(|n| format!("enabled element '{}' found", n.name))
+                .find(|n| is_meant(params, n))
+                .map(|n| format!("enabled element {} found", n.called()))
         }
-        Condition::FocusedElement => {
-            let needle = params.text.as_deref();
-            result
-                .interactive_nodes
-                .iter()
-                .chain(result.scrollable_nodes.iter())
-                .find(|n| n.has_focus && needle.is_none_or(|t| name_contains(&n.name, t)))
-                .map(|n| format!("focused element '{}' found", n.name))
-        }
+        Condition::FocusedElement => result
+            .interactive_nodes
+            .iter()
+            .chain(result.scrollable_nodes.iter())
+            .find(|n| n.has_focus && is_meant(params, n))
+            .map(|n| format!("focused element {} found", n.called())),
     }
+}
+
+/// Whether `node` is one the element conditions ask for: its name contains
+/// `text` and its automation id is `automation_id`, as far as they are given.
+fn is_meant(params: &WaitForParams, node: &crate::state::ElementNode) -> bool {
+    params
+        .text
+        .as_deref()
+        .is_none_or(|text| name_contains(&node.name, text))
+        && params.automation_id.as_deref().is_none_or(|id| {
+            node.automation_id.trim().to_lowercase()
+                == id.trim_start_matches('#').trim().to_lowercase()
+        })
+}
+
+/// Whether a node listed for its text is a control, which is listed so while
+/// it is greyed out or a dialog holds its window, rather than a text.
+fn is_control(node: &crate::state::ElementNode) -> bool {
+    !matches!(
+        node.control_type.as_str(),
+        "text" | "statusbar" | "progressbar"
+    )
+}
+
+/// What the element conditions look for, for a message.
+fn element_meant(params: &WaitForParams) -> String {
+    let text = params.text.as_deref().map(|text| format!("'{text}'"));
+    let id = params
+        .automation_id
+        .as_deref()
+        .map(|id| format!("#{}", id.trim_start_matches('#').trim()));
+    text.into_iter().chain(id).collect::<Vec<_>>().join(" ")
 }
 
 fn timeout_hint(condition: Condition, params: &WaitForParams) -> String {
     let hint = unmet(condition, params);
-    if !matches!(condition, Condition::ActiveWindow | Condition::WindowOpen)
+    if !condition.is_of_window()
         && params.window_name.is_none()
         && crate::background::reason().is_some()
     {
@@ -447,21 +542,28 @@ fn unmet(condition: Condition, params: &WaitForParams) -> String {
         Condition::WindowOpen => {
             format!("no open window matching '{}'", window_needle(params))
         }
-        Condition::ElementExists => {
+        Condition::WindowClosed => {
             format!(
-                "element '{}' not found",
-                params.text.as_deref().unwrap_or("")
+                "a window matching '{}' is still open",
+                window_needle(params)
             )
         }
-        Condition::ElementEnabled => {
-            format!(
-                "enabled element '{}' not found",
-                params.text.as_deref().unwrap_or("")
-            )
+        Condition::ElementExists | Condition::ElementEnabled => {
+            let kind = if condition == Condition::ElementEnabled {
+                "enabled element"
+            } else {
+                "element"
+            };
+            let hint = if params.automation_id.is_none() {
+                " by that name (an automation id, shown as #id, goes in automation_id)"
+            } else {
+                ""
+            };
+            format!("{kind} {} not found{hint}", element_meant(params))
         }
-        Condition::FocusedElement => match params.text.as_deref() {
-            Some(text) => format!("focused element matching '{text}' not found"),
-            None => "no focused element found".to_string(),
+        Condition::FocusedElement => match element_meant(params) {
+            none if none.is_empty() => "no focused element found".to_string(),
+            meant => format!("focused element matching {meant} not found"),
         },
     }
 }
@@ -477,7 +579,17 @@ fn window_needle(params: &WaitForParams) -> &str {
 
 fn active_window_match(params: &WaitForParams, title: &str) -> Option<String> {
     let needle = window_needle(params);
-    casefold_contains(title, needle).then(|| format!("active window '{title}' matches '{needle}'"))
+    titled(params, title).then(|| format!("active window '{title}' matches '{needle}'"))
+}
+
+/// Whether `title` is one the window conditions ask for.
+fn titled(params: &WaitForParams, title: &str) -> bool {
+    let needle = window_needle(params);
+    if params.exact == Some(true) {
+        title.trim().to_lowercase() == needle.trim().to_lowercase()
+    } else {
+        casefold_contains(title, needle)
+    }
 }
 
 /// The first open window whose title contains the needle, among `titles`.
@@ -485,16 +597,92 @@ fn open_window_match<'a>(
     params: &WaitForParams,
     titles: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    let needle = window_needle(params);
     titles
         .into_iter()
-        .find(|title| !title.is_empty() && casefold_contains(title, needle))
+        .find(|title| !title.is_empty() && titled(params, title))
         .map(|title| format!("window '{title}' is open"))
 }
 
 fn snapshot_timeout_ms(remaining: Duration) -> Option<u64> {
     (remaining >= MIN_SNAPSHOT_BUDGET).then(|| remaining.as_millis().clamp(100, 30_000) as u64)
 }
+
+/// Waits until the windows that match now are closed. Each is followed by its
+/// handle, so another window that opens with the same title meanwhile, or one
+/// that was never meant, is not taken for one still open.
+fn wait_until_closed(
+    params: &WaitForParams,
+    pid: Option<u32>,
+    timeout: f64,
+    interval: f64,
+) -> Result<String, String> {
+    use crate::tools::opened;
+    let started = Instant::now();
+    let timeout = Duration::from_secs_f64(timeout);
+    let by_reference = opened::is_reference(Some(window_needle(params)));
+    let mut open: Vec<(isize, u32, String)> = if by_reference {
+        match opened::resolve() {
+            Ok(handle) => vec![(
+                handle,
+                crate::window::process_id(handle),
+                crate::window::window_title(HWND(handle as *mut _)),
+            )],
+            Err(error) if error.starts_with(opened::CLOSED) => Vec::new(),
+            Err(error) => return Err(error),
+        }
+    } else {
+        crate::window::list_snapshot_windows()
+            .into_iter()
+            .filter(|window| pid.is_none_or(|id| id == window.pid))
+            .filter(|window| !window.title.is_empty() && titled(params, &window.title))
+            .map(|window| (window.handle, window.pid, window.title))
+            .collect()
+    };
+    let found = open.len();
+    loop {
+        // A handle can be given to another window once its own is gone.
+        open.retain(|(handle, pid, _)| {
+            crate::window::is_shown(*handle) && crate::window::process_id(*handle) == *pid
+        });
+        let elapsed = started.elapsed();
+        if open.is_empty() {
+            let detail = match found {
+                0 if by_reference => "the opened window is closed".to_string(),
+                0 => format!(
+                    "no open window matches '{}' (none did when the wait began)",
+                    window_needle(params)
+                ),
+                1 => "the window is closed".to_string(),
+                count => format!("all {count} matching windows are closed"),
+            };
+            return Ok(format!(
+                "WaitFor condition '{}' satisfied after {:.2}s: {detail}.",
+                params.condition,
+                elapsed.as_secs_f64()
+            ));
+        }
+        let abandoned = crate::deadline::current().is_some_and(|call| call.is_abandoned());
+        if elapsed >= timeout || abandoned {
+            let still: Vec<String> = open
+                .iter()
+                .map(|(_, pid, title)| format!("\"pid:{pid} {title}\""))
+                .collect();
+            let narrow = if by_reference {
+                ""
+            } else {
+                " To wait for one of them, give its whole title with exact=true."
+            };
+            return Err(format!(
+                "Timed out after {:.2}s waiting for '{}': still open: {}.{narrow}",
+                elapsed.as_secs_f64(),
+                params.condition,
+                still.join(", ")
+            ));
+        }
+        std::thread::sleep(Duration::from_secs_f64(interval).min(timeout - elapsed));
+    }
+}
+
 fn wait_for_window(
     mut params: WaitForParams,
     condition: Condition,
@@ -508,6 +696,9 @@ fn wait_for_window(
         None
     };
     let params = &params;
+    if condition == Condition::WindowClosed {
+        return wait_until_closed(params, pid, timeout, interval);
+    }
     let scope = pid.map(|id| format!(" in pid:{id}")).unwrap_or_default();
     let started = Instant::now();
     let timeout_duration = Duration::from_secs_f64(timeout);
@@ -567,20 +758,35 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         ));
     }
 
-    let text_required = matches!(
-        condition,
-        Condition::TextExists
-            | Condition::TextGone
-            | Condition::ElementExists
-            | Condition::ElementEnabled
-    );
-    if text_required && params.text.as_deref().unwrap_or("").is_empty() {
+    let given = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if params.automation_id.is_some()
+        && (!condition.is_of_element() || !given(&params.automation_id))
+    {
+        return Err(
+            "automation_id goes with element_exists, element_enabled and focused_element, and \
+             cannot be blank"
+                .to_string(),
+        );
+    }
+    let text_required = !condition.is_of_window() && condition != Condition::FocusedElement;
+    if text_required
+        && params.text.as_deref().unwrap_or("").is_empty()
+        && params.automation_id.is_none()
+    {
         return Err(format!(
-            "text is required for condition '{}'",
-            params.condition
+            "text is required for condition '{}'{}",
+            params.condition,
+            if condition.is_of_element() {
+                ", or automation_id"
+            } else {
+                ""
+            }
         ));
     }
-    if matches!(condition, Condition::ActiveWindow | Condition::WindowOpen) {
+    if params.exact.is_some() && !condition.is_of_window() {
+        return Err("exact goes with active_window, window_open and window_closed".to_string());
+    }
+    if condition.is_of_window() {
         if window_needle(&params).is_empty() {
             return Err(format!(
                 "window_name or text is required for condition '{}'",
@@ -590,7 +796,9 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         return wait_for_window(params, condition, timeout, interval);
     }
 
+    // The quick read for element waits leaves automation ids out.
     let watch_elements = !use_dom
+        && params.automation_id.is_none()
         && matches!(
             condition,
             Condition::ElementExists | Condition::ElementEnabled
@@ -601,6 +809,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         find_value: None,
         scope: None,
         window: window_name.filter(|name| !name.is_empty()).cloned(),
+        root_id: None,
         timeout_ms: Some(100),
         use_vision: Some(BoolOrString::Bool(false)),
         use_dom: Some(BoolOrString::Bool(use_dom)),
@@ -796,11 +1005,7 @@ mod tests {
     fn base_params(condition: &str) -> WaitForParams {
         WaitForParams {
             condition: condition.to_string(),
-            text: None,
-            window_name: None,
-            timeout: None,
-            interval: None,
-            use_dom: None,
+            ..Default::default()
         }
     }
 
@@ -839,6 +1044,75 @@ mod tests {
                 .unwrap_err()
                 .contains("window_name or text")
         );
+    }
+
+    #[test]
+    fn a_whole_title_tells_a_dialog_from_its_main_window() {
+        let mut params = base_params("window_closed");
+        params.window_name = Some("editor".to_string());
+        assert!(titled(&params, "Editor - [Main]"));
+        params.exact = Some(true);
+        assert!(titled(&params, "Editor"));
+        assert!(!titled(&params, "Editor - [Main]"));
+        params.condition = "text_exists".to_string();
+        params.text = Some("x".to_string());
+        assert!(wait_for(params).unwrap_err().contains("exact goes with"));
+    }
+
+    fn captured(
+        usable: Vec<crate::state::ElementNode>,
+        shown: Vec<crate::state::ElementNode>,
+    ) -> snapshot::SnapshotResult {
+        snapshot::SnapshotResult {
+            generation: 1,
+            text: String::new(),
+            png_bytes: None,
+            interactive_nodes: usable,
+            scrollable_nodes: Vec::new(),
+            informative_nodes: shown,
+            containers: vec![],
+            scanned_windows: Vec::new(),
+            whole_desktop: false,
+            value_text: Vec::new(),
+            use_dom: false,
+            dom_found: false,
+            dom_scroll_percent: 0.0,
+            focused_window_title: None,
+            window_titles: Vec::new(),
+            complete: true,
+            actionable_complete: true,
+        }
+    }
+
+    #[test]
+    fn a_greyed_out_control_exists_but_is_not_enabled() {
+        let node = |name: &str, id: &str, kind: &str| crate::state::ElementNode {
+            name: name.to_string(),
+            automation_id: id.to_string(),
+            control_type: kind.to_string(),
+            informative: true,
+            ..Default::default()
+        };
+        let result = captured(
+            vec![node("Search", "_find", "combobox")],
+            vec![node("Flow", "", "checkbox"), node("Label", "", "text")],
+        );
+        let holds = |condition, params: &WaitForParams| {
+            evaluate_condition(condition, params, &result).is_some()
+        };
+        let mut params = base_params("element_exists");
+        params.text = Some("flow".to_string());
+        assert!(holds(Condition::ElementExists, &params));
+        assert!(!holds(Condition::ElementEnabled, &params));
+        params.text = Some("label".to_string());
+        assert!(!holds(Condition::ElementExists, &params));
+        params.text = None;
+        params.automation_id = Some("_FIND".to_string());
+        assert!(holds(Condition::ElementExists, &params));
+        assert!(holds(Condition::ElementEnabled, &params));
+        // The whole id, unlike a name.
+        params.automation_id = Some("_fin".to_string());
+        assert!(!holds(Condition::ElementExists, &params));
     }
 
     #[test]

@@ -20,6 +20,12 @@ pub enum AppMode {
     LaunchExecutable,
     Resize,
     Switch,
+    /// Asks a window to close, as its close button does.
+    Close,
+    Minimize,
+    Maximize,
+    /// Brings a minimized or maximized window back to its normal size.
+    Restore,
 }
 
 fn default_mode() -> AppMode {
@@ -32,13 +38,14 @@ pub struct AppParams {
     #[serde(default = "default_mode")]
     pub mode: AppMode,
     /// Application/window name to fuzzy-match against the Start Menu (launch)
-    /// or currently open windows (resize/switch).
+    /// or currently open windows (the other modes).
     pub name: Option<String>,
     /// `[x, y]` target position, `resize` mode only.
     pub window_loc: Option<ListOrString<i32>>,
     /// `[width, height]` target size, `resize` mode only.
     pub window_size: Option<ListOrString<i32>>,
-    /// Executable path, `launch_executable` mode only (required).
+    /// Executable path, or a program name found on the PATH,
+    /// `launch_executable` mode only (required).
     pub executable: Option<String>,
     /// Argv for the executable, `launch_executable` mode only.
     pub args: Option<ListOrString<String>>,
@@ -46,7 +53,7 @@ pub struct AppParams {
     pub cwd: Option<String>,
     /// Append a Snapshot of the foreground window (element ids included) to
     /// the response, so the caller can act without a separate Snapshot call.
-    /// Not supported for `launch_executable`. Defaults to false.
+    /// Defaults to false.
     pub snapshot: Option<BoolOrString>,
 }
 
@@ -81,15 +88,17 @@ pub fn app(params: AppParams) -> Result<String, String> {
         let Some(executable) = executable else {
             return Err(r#"executable is required for mode="launch_executable""#.to_string());
         };
-        if snapshot {
-            return Err(r#"snapshot is not supported for mode="launch_executable""#.to_string());
-        }
         if name.is_some() || window_loc.is_some() || window_size.is_some() {
             return Err(
                 "name, window_loc, and window_size are not supported for mode=\"launch_executable\"".to_string(),
             );
         }
-        return launch_executable(&executable, args.unwrap_or_default(), cwd.as_deref());
+        return launch_executable(
+            &executable,
+            args.unwrap_or_default(),
+            cwd.as_deref(),
+            snapshot,
+        );
     }
 
     if mode == AppMode::Switch {
@@ -99,6 +108,10 @@ pub fn app(params: AppParams) -> Result<String, String> {
         AppMode::Launch => launch(name.as_deref()),
         AppMode::Resize => resize(name.as_deref(), window_loc, window_size),
         AppMode::Switch => switch(name.as_deref()),
+        AppMode::Close => close(name.as_deref()),
+        AppMode::Minimize | AppMode::Maximize | AppMode::Restore => {
+            change_state(name.as_deref(), mode)
+        }
         AppMode::LaunchExecutable => unreachable!("handled above"),
     }?;
     // Without a window to capture, only a launch that was free to take the
@@ -222,11 +235,7 @@ fn launch(name: Option<&str>) -> Outcome {
 
 fn resize(name: Option<&str>, loc: Option<(i32, i32)>, size: Option<(i32, i32)>) -> Outcome {
     let target = match name {
-        Some(name) => match window::find_by_name(name) {
-            Ok(Some(w)) => w,
-            Ok(None) => return Err(format!("Application {} not found.", title_case(name))),
-            Err(error) => return Err(error),
-        },
+        Some(name) => window::require_by_name(name)?,
         None => match window::foreground_window() {
             Some(w) => w,
             None => return Err("No active window found".to_string()),
@@ -257,7 +266,7 @@ fn resize(name: Option<&str>, loc: Option<(i32, i32)>, size: Option<(i32, i32)>)
     }
     if window::is_maximized(target.handle) {
         return Err(format!(
-            "{} is maximized, so it was not resized.",
+            "{} is maximized, so it was not resized. Use mode=\"restore\" first.",
             target.title
         ));
     }
@@ -274,15 +283,170 @@ fn resize(name: Option<&str>, loc: Option<(i32, i32)>, size: Option<(i32, i32)>)
     ))
 }
 
+/// How long a window that was asked to close gets to go or to ask something.
+const CLOSE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Asks the named window to close the way its close button does, so that the
+/// application can offer to save first.
+fn close(name: Option<&str>) -> Outcome {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    let Some(name) = name else {
+        return Err(format!(
+            r#"name is required for mode="close". {}"#,
+            crate::semantic::NOT_SENT
+        ));
+    };
+    let target = window::require_by_name(name)?;
+    let title = target.title.clone();
+    if !window::is_enabled(target.handle) {
+        let dialog = window::owned_dialog_of(target.handle)
+            .or_else(|| window::waiting_dialog_of(target.handle))
+            .map_or_else(String::new, |dialog| format!(" {:?}", dialog.title));
+        return Err(format!(
+            "{title:?} waits on a dialog{dialog}; answer that first. {}",
+            crate::semantic::NOT_SENT
+        ));
+    }
+    let watch = crate::semantic::OpenedWindows::since_now(target.handle);
+    crate::badge::set_target(target.handle);
+    FrontGuard::watch_process(target.pid);
+    crate::delivery::attempt();
+    unsafe {
+        PostMessageW(
+            Some(HWND(target.handle as *mut _)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    }
+    .map_err(|error| format!("{title:?} could not be asked to close: {}", error.message()))?;
+    let mut asking = Vec::new();
+    crate::semantic::poll_until(CLOSE_WAIT, || {
+        asking = watch.windows();
+        !window::is_shown(target.handle)
+            || (!asking.is_empty() && !window::is_enabled(target.handle))
+    });
+    if !window::is_shown(target.handle) {
+        crate::delivery::observed(true);
+        // An application can hide its window first and end a moment later.
+        let closed = crate::semantic::poll_until(Duration::from_millis(500), || {
+            !window::exists(target.handle)
+        });
+        return Ok((
+            if !closed {
+                format!("{title:?} is hidden now; its application keeps running.")
+            } else {
+                format!("{title:?} closed.")
+            },
+            None,
+        ));
+    }
+    if let Some(dialog) = asking.first() {
+        crate::delivery::observed(true);
+        let said = crate::win32_tree::dialog_at(dialog.handle).map_or_else(
+            || format!("Window {:?} opened.", dialog.title),
+            |dialog| super::invoke_element::describe_dialog(&dialog),
+        );
+        return Ok((
+            format!(
+                "{title:?} has not closed: it asks something first. {said} Press the button the \
+                 task calls for with InvokeElement (window=\"pid:{} {}\"), or ask the user.",
+                dialog.pid, dialog.title
+            ),
+            Some(dialog.handle),
+        ));
+    }
+    crate::delivery::observed(false);
+    Ok((
+        format!(
+            "{title:?} was asked to close and is still open after {} s, without a window of its \
+             own that asks anything. It may be asking inside the window, or still be closing: \
+             look with Snapshot, or wait with WaitFor window_closed. Do not repeat it.",
+            CLOSE_WAIT.as_secs_f64()
+        ),
+        Some(target.handle),
+    ))
+}
+
+/// Minimizes, maximizes or restores the named or the active window. Unless the
+/// call is headed, the user's window stays in front.
+fn change_state(name: Option<&str>, mode: AppMode) -> Outcome {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        ShowWindowAsync,
+    };
+    let target = match name {
+        Some(name) => window::require_by_name(name)?,
+        None => window::foreground_window().ok_or("No active window found")?,
+    };
+    let handle = target.handle;
+    let reached = || match mode {
+        AppMode::Minimize => window::is_minimized(handle),
+        AppMode::Maximize => window::is_maximized(handle) && !window::is_minimized(handle),
+        _ => !window::is_minimized(handle) && !window::is_maximized(handle),
+    };
+    let state = match mode {
+        AppMode::Minimize => "minimized",
+        AppMode::Maximize => "maximized",
+        _ => "at its normal size",
+    };
+    if reached() {
+        crate::delivery::observed(true);
+        return Ok((
+            format!("{:?} is already {state}.", target.title),
+            Some(handle),
+        ));
+    }
+    let in_front = window::root_window(window::foreground_handle()) == handle;
+    let command = match mode {
+        AppMode::Minimize if in_front => SW_MINIMIZE,
+        AppMode::Minimize => SW_SHOWMINNOACTIVE,
+        AppMode::Maximize => SW_MAXIMIZE,
+        // This one leaves a maximized window as it is.
+        _ if window::is_minimized(handle) && !in_front => SW_SHOWNOACTIVATE,
+        _ => SW_RESTORE,
+    };
+    let guard = (!in_front).then(FrontGuard::for_launch).flatten();
+    if let Some(guard) = &guard {
+        guard.set_pid(target.pid);
+    }
+    crate::delivery::attempt();
+    let show = |command| {
+        let _ = unsafe { ShowWindowAsync(HWND(handle as *mut _), command) };
+    };
+    show(command);
+    // A window minimized while maximized comes back maximized first.
+    let mut halfway = false;
+    let mut done = crate::semantic::poll_until(Duration::from_millis(500), || {
+        halfway = mode == AppMode::Restore
+            && !window::is_minimized(handle)
+            && window::is_maximized(handle);
+        halfway || reached()
+    });
+    if halfway {
+        show(SW_RESTORE);
+        done = crate::semantic::poll_until(Duration::from_millis(500), reached);
+    }
+    if let Some(guard) = guard {
+        guard.set_window(handle);
+    }
+    crate::delivery::observed(done);
+    if !done {
+        return Err(format!(
+            "{:?} did not become {state}: it may not allow that, or not be answering.",
+            target.title
+        ));
+    }
+    Ok((format!("{:?} is now {state}.", target.title), Some(handle)))
+}
+
 fn switch(name: Option<&str>) -> Outcome {
     let Some(name) = name else {
         return Err(r#"name is required for mode="switch""#.to_string());
     };
-    let target = match window::find_by_name(name) {
-        Ok(Some(target)) => target,
-        Ok(None) => return Err(format!("Application {} not found.", title_case(name))),
-        Err(error) => return Err(error),
-    };
+    let target = window::require_by_name(name)?;
 
     let was_minimized = window::is_minimized(target.handle);
     crate::delivery::attempt();
@@ -315,10 +479,12 @@ fn launch_executable(
     executable: &str,
     args: Vec<String>,
     cwd: Option<&str>,
+    snapshot: bool,
 ) -> Result<String, String> {
     let resolved_executable = resolve_executable(executable)?;
     let resolved_cwd = cwd.map(resolve_cwd).transpose()?;
 
+    let existing = window::all_top_level();
     let guard = FrontGuard::for_launch();
     // Batch files go through cmd.exe, whose quoting the standard library knows,
     // and have no window of their own to keep back.
@@ -345,17 +511,115 @@ fn launch_executable(
     .map_err(|error| format!("Failed to launch executable: {error}"))?;
     // A process that failed to start was never there to receive anything.
     crate::delivery::attempt();
-    if let Some(guard) = guard {
+    if let Some(guard) = &guard {
         guard.set_pid(pid);
     }
+    // A command-line program or a script shows no window to wait for.
+    let shown = (is_program && has_windows(&resolved_executable))
+        .then(|| window_of_launched(pid, &resolved_executable, &existing))
+        .flatten();
+    if let (Some(guard), Some(shown)) = (&guard, &shown) {
+        guard.set_window(shown.handle);
+    }
+    crate::delivery::observed(shown.is_some());
 
-    let payload = serde_json::json!({
-        "pid": pid,
-        "executable": resolved_executable,
-        "args": args,
-        "cwd": resolved_cwd,
-    });
-    Ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+    let payload = |window: Option<String>| {
+        let payload = serde_json::json!({
+            "pid": pid,
+            "executable": resolved_executable,
+            "args": args,
+            "cwd": resolved_cwd,
+            "window": window,
+        });
+        serde_json::to_string_pretty(&payload).unwrap_or_default()
+    };
+    // A window can take its final title only once its content is there.
+    let describe = |shown: &window::WindowInfo| {
+        let title = window::window_title(windows::Win32::Foundation::HWND(shown.handle as *mut _));
+        payload(Some(format!("pid:{} {title}", shown.pid)))
+    };
+    if !snapshot {
+        return Ok(shown.as_ref().map_or_else(|| payload(None), describe));
+    }
+    let Some(shown) = shown else {
+        return Ok(format!(
+            "Launched {}\n\nNo window to take a Snapshot of.",
+            payload(None)
+        ));
+    };
+    let captured = match snapshot_when_populated(shown.handle) {
+        Ok(output) => crate::tools::snapshot::tree_section(&output.text).to_string(),
+        Err(error) => error,
+    };
+    let payload = describe(&shown);
+    Ok(format!("Launched {payload}\n\n{captured}"))
+}
+
+/// Whether the program at `path` is one with windows rather than a
+/// command-line one, as its header says. Taken to have them when unreadable.
+fn has_windows(path: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const CONSOLE: u16 = 3;
+    let subsystem = || -> Option<u16> {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut offset = [0u8; 4];
+        file.seek(SeekFrom::Start(0x3C)).ok()?;
+        file.read_exact(&mut offset).ok()?;
+        // Past the signature, the file header and the fields before it, in
+        // both the 32-bit and the 64-bit layout.
+        let at = u64::from(u32::from_le_bytes(offset)) + 4 + 20 + 68;
+        let mut value = [0u8; 2];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut value).ok()?;
+        Some(u16::from_le_bytes(value))
+    };
+    subsystem() != Some(CONSOLE)
+}
+
+/// How long after a launched process ended its window is still looked for: a
+/// program that runs already hands the request to the first one and ends.
+const HANDED_OVER_WAIT: Duration = Duration::from_secs(2);
+
+/// The window the launched process `pid` shows, or one named like the program
+/// that came up since when the process handed over to another.
+fn window_of_launched(pid: u32, path: &str, existing: &[isize]) -> Option<window::WindowInfo> {
+    let started = std::time::Instant::now();
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut ended = None;
+    loop {
+        let new: Vec<window::WindowInfo> = window::list_windows()
+            .into_iter()
+            .filter(|shown| !existing.contains(&shown.handle))
+            .collect();
+        let named = |shown: &window::WindowInfo| {
+            stem.chars().count() >= 3
+                && window::process_path(shown.pid).is_some_and(|path| {
+                    Path::new(&path)
+                        .file_stem()
+                        .is_some_and(|other| other.to_string_lossy().to_lowercase() == stem)
+                })
+        };
+        if let Some(index) = new
+            .iter()
+            .position(|shown| shown.pid == pid)
+            .or_else(|| new.iter().position(named))
+        {
+            return new.into_iter().nth(index);
+        }
+        if ended.is_none() && window::process_path(pid).is_none() {
+            ended = Some(std::time::Instant::now());
+        }
+        if started.elapsed() >= LAUNCH_WAIT
+            || ended.is_some_and(|at| at.elapsed() >= HANDED_OVER_WAIT)
+            || crate::deadline::current().is_some_and(|call| call.is_abandoned())
+        {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn expand_user(path: &str) -> String {
@@ -371,15 +635,30 @@ fn expand_user(path: &str) -> String {
 
 fn resolve_executable(executable: &str) -> Result<String, String> {
     let expanded = expand_user(executable);
-    let absolute =
-        std::path::absolute(&expanded).unwrap_or_else(|_| Path::new(&expanded).to_path_buf());
+    // A bare name is a command's, as at a prompt.
+    let on_path = (!expanded.contains(['/', '\\', ':']))
+        .then(|| crate::powershell::which(&expanded))
+        .flatten();
+    let absolute = on_path.unwrap_or_else(|| {
+        std::path::absolute(&expanded).unwrap_or_else(|_| Path::new(&expanded).to_path_buf())
+    });
     if !absolute.is_file() {
         return Err(format!("Executable does not exist: {}", absolute.display()));
     }
-    Ok(std::fs::canonicalize(&absolute)
-        .unwrap_or(absolute)
+    Ok(canonical(absolute))
+}
+
+/// `path` with links resolved, the way a person writes it: without the prefix
+/// Windows puts before a resolved one, which many programs do not take.
+fn canonical(path: std::path::PathBuf) -> String {
+    let shown = std::fs::canonicalize(&path)
+        .unwrap_or(path)
         .display()
-        .to_string())
+        .to_string();
+    match shown.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string(),
+    }
 }
 
 fn resolve_cwd(cwd: &str) -> Result<String, String> {
@@ -392,10 +671,7 @@ fn resolve_cwd(cwd: &str) -> Result<String, String> {
             absolute.display()
         ));
     }
-    Ok(std::fs::canonicalize(&absolute)
-        .unwrap_or(absolute)
-        .display()
-        .to_string())
+    Ok(canonical(absolute))
 }
 
 #[cfg(test)]
@@ -415,6 +691,17 @@ mod tests {
                     .contains("launch_executable")
             );
         }
+    }
+
+    #[test]
+    fn a_bare_program_name_is_found_on_the_path() {
+        let found = resolve_executable("cmd.exe").unwrap().to_lowercase();
+        assert!(found.ends_with(r"\cmd.exe"), "{found}");
+        assert_eq!(resolve_executable("cmd").unwrap().to_lowercase(), found);
+        assert!(resolve_executable("no-such-program-here").is_err());
+        assert!(!has_windows(&found));
+        let notepad = resolve_executable(r"C:\Windows\explorer.exe").unwrap();
+        assert!(has_windows(&notepad));
     }
 
     #[test]

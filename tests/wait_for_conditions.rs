@@ -23,6 +23,7 @@ fn params(condition: &str, text: Option<&str>) -> WaitForParams {
         timeout: Some(6.0),
         interval: Some(0.2),
         use_dom: None,
+        ..Default::default()
     }
 }
 
@@ -100,6 +101,7 @@ fn active_window_matches_the_foreground_title() {
         timeout: Some(6.0),
         interval: Some(0.2),
         use_dom: None,
+        ..Default::default()
     });
     assert_satisfied_quickly(result, "active_window", start.elapsed());
 }
@@ -121,6 +123,7 @@ fn window_open_finds_a_window_behind_the_foreground() {
         timeout: Some(6.0),
         interval: Some(0.2),
         use_dom: None,
+        ..Default::default()
     });
     assert_satisfied_quickly(result, "window_open", start.elapsed());
 }
@@ -144,6 +147,7 @@ fn an_unmet_condition_times_out_with_an_explanation() {
         timeout: Some(1.5),
         interval: Some(0.2),
         use_dom: None,
+        ..Default::default()
     })
     .expect_err("a condition that cannot hold must not report success");
 

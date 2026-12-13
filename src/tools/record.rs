@@ -23,7 +23,6 @@ use windows::Win32::Foundation::RECT;
 
 use crate::params::ListOrString;
 use crate::tools::screenshot;
-use crate::tools::snapshot;
 use crate::{capture, display, window};
 
 const DEFAULT_FPS: i64 = 5;
@@ -186,7 +185,7 @@ fn start(params: RecordParams) -> Result<String, String> {
 
     let (source, target) = if let Some(query) = &params.window {
         let windows = window::list_snapshot_windows();
-        let found = snapshot::find_window(query, &windows)?;
+        let found = crate::window_search::find(query, &windows)?;
         (
             Source::Window(found.handle),
             format!("Window: {}", found.title),

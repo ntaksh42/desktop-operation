@@ -164,6 +164,7 @@ fn wait_for_text_finds_a_plain_label() {
         timeout: Some(5.0),
         interval: Some(0.25),
         use_dom: None,
+        ..Default::default()
     })
     .expect("WaitFor did not find the label text");
     assert!(

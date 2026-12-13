@@ -223,30 +223,46 @@ fn scroll_in_background(
     });
     let (node, scrolled) = match scrolled {
         Ok(done) => done,
-        // Only where UI Automation had no way to scroll, and at a point.
-        Err(error) if params.loc.is_none() || !semantic::has_no_uia_route(&error) => {
-            return Err(error);
-        }
+        // Only where UI Automation had no way to scroll.
+        Err(error) if !semantic::has_no_uia_route(&error) => return Err(error),
         Err(_) => {
-            let point = resolve_point_required(params.loc, params.label)?;
-            let host = crate::native::host_at(point.0, point.1).ok_or_else(|| {
-                format!(
-                    "No window is at ({},{}). {}",
-                    point.0,
-                    point.1,
-                    semantic::NOT_SENT
-                )
-            })?;
+            let (host, point) = if let Some(label) = params.label {
+                let node = resolve_node_required(None, Some(label), PointTarget::Any)?;
+                let point = semantic::live_center(&node).unwrap_or(node.center);
+                (crate::window::root_window(node.owner_handle), point)
+            } else {
+                let point = resolve_point_required(params.loc, None)?;
+                let host = crate::native::host_at(point.0, point.1).ok_or_else(|| {
+                    format!(
+                        "No window is at ({},{}). {}",
+                        point.0,
+                        point.1,
+                        semantic::NOT_SENT
+                    )
+                })?;
+                (host, point)
+            };
             crate::badge::set_target(host);
             crate::delivery::attempt_instead();
-            crate::native::post_wheel(host, point, horizontal, forward, wheel_times)?;
-            crate::delivery::observed(false);
+            let moved = super::invoke_element::picture_changes(host, || {
+                crate::native::post_wheel(host, point, horizontal, forward, wheel_times)
+            })?;
+            crate::delivery::observed(moved == Some(true));
             let (scroll_type, direction) = (scroll_type.label(), direction.label());
+            let seen = match moved {
+                Some(true) => "The picture of the window changed.",
+                // The view can also be at its end.
+                Some(false) => {
+                    "The picture of the window did not change: the view is at its end, or the \
+                     application takes only a real mouse wheel. If there is more to see, ask the \
+                     user before passing headed=true."
+                }
+                None => "Whether the view moved was not read back; look before repeating it.",
+            };
             return Ok(format!(
                 "Turned the wheel {scroll_type} {direction} {wheel_times} times at ({},{}) by \
                  posting messages, without the mouse (background mode): UI Automation has no \
-                 way to scroll there. Whether the view moved was not read back; look before \
-                 repeating it.",
+                 way to scroll there. {seen}",
                 point.0, point.1
             ));
         }

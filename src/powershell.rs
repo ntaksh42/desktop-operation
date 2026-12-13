@@ -122,6 +122,33 @@ pub fn execute_command(
     timeout_secs: u64,
     shell_override: Option<&str>,
 ) -> (String, i32) {
+    execute_command_in(command, timeout_secs, shell_override, None)
+}
+
+/// [`execute_command`] in the folder `cwd` instead of the user's home.
+pub fn execute_command_in(
+    command: &str,
+    timeout_secs: u64,
+    shell_override: Option<&str>,
+    cwd: Option<&str>,
+) -> (String, i32) {
+    // The shell was started ahead of the call, in the home folder, so it is
+    // told where to go along with the command.
+    let mut input = BASE64.encode(command.as_bytes());
+    if let Some(cwd) = cwd {
+        let folder = std::path::Path::new(&crate::win::home_dir()).join(cwd);
+        if !folder.is_dir() {
+            return (
+                format!(
+                    "cwd is not a folder: {}. The command was not run.",
+                    folder.display()
+                ),
+                1,
+            );
+        }
+        input.push(' ');
+        input += &BASE64.encode(folder.to_string_lossy().as_bytes());
+    }
     let timeout_secs = timeout_secs.min(3600);
     let shell = shell_override
         .map(str::to_string)
@@ -140,7 +167,7 @@ pub fn execute_command(
     // Dropping stdin closes it, which is what ends the bootstrap's read. A
     // write error means the shell already exited; its status says why.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(BASE64.encode(command.as_bytes()).as_bytes());
+        let _ = stdin.write_all(input.as_bytes());
     }
 
     let stdout_rx = spawn_reader(child.stdout.take().expect("stdout piped"));
@@ -282,8 +309,9 @@ fn read_capped(reader: &mut impl Read, cap: usize) -> Vec<u8> {
     output
 }
 
-/// What every shell runs: read the base64 UTF-8 command from stdin, then run
-/// it the way `-Command` would.
+/// What every shell runs: read the base64 UTF-8 command from stdin, and after
+/// a space the folder to run it in when there is one, then run it the way
+/// `-Command` would.
 ///
 /// The command runs dot-sourced, in the script scope `-Command` uses. `-Command`
 /// exits 1 when the last statement failed, which `$?` after a dot-sourced
@@ -293,9 +321,12 @@ fn read_capped(reader: &mut impl Read, cap: usize) -> Vec<u8> {
 /// the shell is still parked, rather than on the caller's time.
 const BOOTSTRAP: &str = "$null = Get-ChildItem -LiteralPath $PSHOME -Filter *.dll | \
     Select-Object -First 2 | Format-Table | Out-String; \
-    . $(try { [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString(\
-    [Convert]::FromBase64String([Console]::In.ReadToEnd())) + \"`n\" + 'if (-not $?) { exit 1 }') } \
-    catch { exit 1 })";
+    . $(& { try { $parts = @([Console]::In.ReadToEnd().Split(' ') | ForEach-Object { \
+    [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) }); \
+    if ($parts.Count -gt 1) { Set-Location -LiteralPath $parts[1] -ErrorAction Stop; \
+    [Environment]::CurrentDirectory = $parts[1] }; \
+    [scriptblock]::Create($parts[0] + \"`n\" + 'if (-not $?) { exit 1 }') } \
+    catch { exit 1 } })";
 
 /// Builds the `-EncodedCommand` payload: UTF-8 output prefix, encoded as
 /// UTF-16LE, then base64. See docs/SPEC.md §3.
@@ -524,6 +555,23 @@ fn win32_user_name() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_runs_in_the_folder_it_names() {
+        let folder = std::env::temp_dir().join(format!("it's a folder {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let command = "param()\n\"$PWD|$([Environment]::CurrentDirectory)\"";
+        let (output, code) = execute_command_in(command, 60, None, folder.to_str());
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        assert_eq!((output.matches(name).count(), code), (2, 0), "{output}");
+        let (output, code) = execute_command("\"$PWD\"", 60, None);
+        assert_eq!(code, 0);
+        assert!(!output.contains(name), "{output}");
+        std::fs::remove_dir(&folder).unwrap();
+        let (output, code) = execute_command_in("'ran'", 60, None, folder.to_str());
+        assert!(output.contains("was not run"), "{output}");
+        assert_eq!(code, 1);
+    }
 
     #[test]
     fn failed_commands_keep_stdout_and_stderr() {

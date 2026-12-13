@@ -257,10 +257,10 @@ fn ready_element(
 ) -> Result<IUIAutomationElement, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     if identity.native_window.is_some() {
         return Err(refuse(format!(
-            "Element {id} ({name:?}) was read through window messages, because its window \
+            "Element {id} ({name}) was read through window messages, because its window \
              does not answer UI Automation; it can be pressed, checked, selected, opened and \
              typed into, nothing else"
         )));
@@ -269,12 +269,12 @@ fn ready_element(
     let root = window::root_window(identity.owner_handle);
     if !window::is_enabled(root) {
         return Err(refuse(format!(
-            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog first"
+            "Element {id} ({name}) is in a window a dialog is blocking; answer the dialog first"
         )));
     }
     let enabled = || unsafe { element.CurrentIsEnabled() }.is_ok_and(|value| value.as_bool());
     if !poll_until(READY_TIMEOUT, enabled) {
-        return Err(refuse(format!("Element {id} ({name:?}) is disabled")));
+        return Err(refuse(format!("Element {id} ({name}) is disabled")));
     }
     let offscreen = || unsafe { element.CurrentIsOffscreen() }.is_ok_and(|value| value.as_bool());
     if !offscreen() {
@@ -289,7 +289,7 @@ fn ready_element(
             return Ok(element);
         }
         return Err(refuse(format!(
-            "Element {id} ({name:?}) is offscreen and does not support ScrollItemPattern"
+            "Element {id} ({name}) is offscreen and does not support ScrollItemPattern"
         )));
     };
     unsafe { scroll_item.ScrollIntoView() }
@@ -676,10 +676,18 @@ pub fn perform_measured(
     if let Some((tree, item)) = tree_item(identity) {
         return perform_tree_item(identity, tree, item, action);
     }
+    if let Some((control, index)) = crate::win32_tree::listed_item(identity) {
+        return perform_listed_item(identity, control, index, action);
+    }
     if let Some(window) = identity.native_window
         && let Some(window) = crate::win32_tree::close_button_of(&identity.runtime_id, window)
     {
         return close_window(identity, window, action);
+    }
+    if let Some(window) = identity.native_window
+        && let Some(document) = crate::win32_tree::document_of(&identity.runtime_id, window)
+    {
+        return switch_document(identity, document, action);
     }
     if let Some(window) = identity.native_window {
         return perform_native(identity, native_control(identity, window)?, action);
@@ -733,8 +741,9 @@ pub fn perform_measured(
 fn ready_ia2_element(identity: &ElementNode) -> Result<(IAccessible, u32), String> {
     let refuse = |reason: &str| {
         format!(
-            "Element {} ({:?}): {reason}. {NOT_SENT}",
-            identity.element_id, identity.name
+            "Element {} ({}): {reason}. {NOT_SENT}",
+            identity.element_id,
+            identity.called()
         )
     };
     if !identity.owner_is_same() || !window::exists(identity.owner_handle) {
@@ -778,8 +787,9 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
     const ACTION: &str = "context_menu";
     let refuse = |reason: &str| {
         format!(
-            "Element {} ({:?}): {reason}. {NOT_SENT}",
-            identity.element_id, identity.name
+            "Element {} ({}): {reason}. {NOT_SENT}",
+            identity.element_id,
+            identity.called()
         )
     };
     let root = window::root_window(identity.owner_handle);
@@ -789,12 +799,22 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
         }
         let (x, y, width, height) =
             window::get_window_rect(hwnd).ok_or_else(|| refuse("its window is gone"))?;
+        // An item shares its window with the others, so its own place counts.
+        let item = crate::win32_tree::listed_item(identity)
+            .map(|(control, index)| {
+                crate::item_list::item_rect(control, index)
+                    .ok_or_else(|| refuse("the item is not shown"))
+            })
+            .transpose()?;
+        let (x, y) = item.map_or((x + width / 2, y + height / 2), |rect| {
+            ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+        });
         (
             OpenedWindows::since_now(root).with_context_menus(),
             hwnd,
             true,
-            x + width / 2,
-            y + height / 2,
+            x,
+            y,
         )
     } else {
         if identity.ia2_target.is_some() {
@@ -888,6 +908,13 @@ fn select_before_double_click(identity: &ElementNode) -> Result<(), String> {
             }
             Ok(())
         }
+        Some(_) if let Some((control, index)) = crate::win32_tree::listed_item(identity) => {
+            if crate::item_list::is_selected(control, index) != Some(true) {
+                perform_listed_item(identity, control, index, ElementAction::Select)?;
+                std::thread::sleep(SELECTION_SETTLE);
+            }
+            Ok(())
+        }
         Some(_) => Ok(()),
         None => {
             let automation = client().map_err(refuse)?;
@@ -907,8 +934,9 @@ fn select_item_before_double_click(
     {
         unsafe { item.Select() }.map_err(|error| {
             format!(
-                "Element {} ({:?}) could not be selected: {error}. {NOT_SENT}",
-                identity.element_id, identity.name
+                "Element {} ({}) could not be selected: {error}. {NOT_SENT}",
+                identity.element_id,
+                identity.called()
             )
         })?;
         // Some applications take in a new selection a moment later and,
@@ -927,56 +955,65 @@ fn double_click(
 ) -> Result<Performed, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     // The row is selected first, which can scroll it: where it is is read
     // after that, not taken from the Snapshot.
     let (host, rect) = match identity.native_window {
         Some(window) if let Some((tree, item)) = tree_item(identity) => {
             if !identity.owner_is_same() || !window::exists(window) {
-                return Err(refuse(format!("Element {id} ({name:?}) is gone")));
+                return Err(refuse(format!("Element {id} ({name}) is gone")));
             }
             select_before_double_click(identity)?;
             let rect = crate::tree_view::item_rect(tree, item).ok_or_else(|| {
                 refuse(format!(
-                    "Element {id} ({name:?}) is not in the tree any more{SELECTED_FIRST}"
+                    "Element {id} ({name}) is not in the tree any more{SELECTED_FIRST}"
                 ))
             })?;
             (window, (rect.left, rect.top, rect.right, rect.bottom))
         }
         Some(window) if let Some((list, row)) = list_row(identity) => {
             if !identity.owner_is_same() || !window::exists(window) {
-                return Err(refuse(format!("Element {id} ({name:?}) is gone")));
+                return Err(refuse(format!("Element {id} ({name}) is gone")));
             }
             select_before_double_click(identity)?;
             let rect = crate::list_view::row_rect(list, row).ok_or_else(|| {
                 refuse(format!(
-                    "Element {id} ({name:?}) is not in the list any more{SELECTED_FIRST}"
+                    "Element {id} ({name}) is not in the list any more{SELECTED_FIRST}"
+                ))
+            })?;
+            (window, (rect.left, rect.top, rect.right, rect.bottom))
+        }
+        Some(window) if let Some((control, index)) = crate::win32_tree::listed_item(identity) => {
+            select_before_double_click(identity)?;
+            let rect = crate::item_list::item_rect(control, index).ok_or_else(|| {
+                refuse(format!(
+                    "Element {id} ({name}) is not in the list any more{SELECTED_FIRST}"
                 ))
             })?;
             (window, (rect.left, rect.top, rect.right, rect.bottom))
         }
         Some(window) => {
             if !identity.owner_is_same() || !window::exists(window) {
-                return Err(refuse(format!("Element {id} ({name:?}) is gone")));
+                return Err(refuse(format!("Element {id} ({name}) is gone")));
             }
             let (left, top, width, height) = window::get_window_rect(window)
-                .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is gone")))?;
+                .ok_or_else(|| refuse(format!("Element {id} ({name}) is gone")))?;
             (window, (left, top, left + width, top + height))
         }
         None => {
             let automation = client().map_err(refuse)?;
             let element = ready_element(&automation, identity)?;
             let host = hosting_window(&automation, &element)
-                .ok_or_else(|| refuse(format!("Element {id} ({name:?}) is in no window")))?;
+                .ok_or_else(|| refuse(format!("Element {id} ({name}) is in no window")))?;
             select_item_before_double_click(&element, identity)?;
             let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|error| {
                 refuse(format!(
-                    "Element {id} ({name:?}) has no place: {error}{SELECTED_FIRST}"
+                    "Element {id} ({name}) has no place: {error}{SELECTED_FIRST}"
                 ))
             })?;
             if rect.right <= rect.left || rect.bottom <= rect.top {
                 return Err(refuse(format!(
-                    "Element {id} ({name:?}) is not shown, so there is nothing to double-click{SELECTED_FIRST}"
+                    "Element {id} ({name}) is not shown, so there is nothing to double-click{SELECTED_FIRST}"
                 )));
             }
             // A row reaches as far as its columns do, past what its window
@@ -993,7 +1030,7 @@ fn double_click(
                 .unwrap_or((rect.left, rect.top, rect.right, rect.bottom));
             if shown.2 <= shown.0 || shown.3 <= shown.1 {
                 return Err(refuse(format!(
-                    "Element {id} ({name:?}) is scrolled out of view, so there is nothing to double-click{SELECTED_FIRST}"
+                    "Element {id} ({name}) is scrolled out of view, so there is nothing to double-click{SELECTED_FIRST}"
                 )));
             }
             (host, shown)
@@ -1003,7 +1040,7 @@ fn double_click(
     let root = window::root_window(identity.owner_handle);
     if !window::is_enabled(root) {
         return Err(refuse(format!(
-            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog first{SELECTED_FIRST}"
+            "Element {id} ({name}) is in a window a dialog is blocking; answer the dialog first{SELECTED_FIRST}"
         )));
     }
     before_post(rect);
@@ -1051,9 +1088,9 @@ fn unsupported(identity: &ElementNode, what: &str) -> String {
         .map(|action| action.name())
         .collect();
     format!(
-        "Element {} ({:?}) does not support {what}. Its actions: {}. {NO_UIA_ROUTE} {NOT_SENT}",
+        "Element {} ({}) does not support {what}. Its actions: {}. {NO_UIA_ROUTE} {NOT_SENT}",
         identity.element_id,
-        identity.name,
+        identity.called(),
         if offers.is_empty() {
             "none".to_string()
         } else {
@@ -1089,14 +1126,14 @@ fn close_window(
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     if !matches!(action, ElementAction::Auto | ElementAction::Invoke) {
         return Err(format!(
-            "Element {id} ({name:?}) can only be pressed. {NOT_SENT}"
+            "Element {id} ({name}) can only be pressed. {NOT_SENT}"
         ));
     }
     if !window::exists(window.0 as isize) || !identity.owner_is_same() {
-        return Err(format!("Element {id} ({name:?}) is gone. {NOT_SENT}"));
+        return Err(format!("Element {id} ({name}) is gone. {NOT_SENT}"));
     }
     let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
     unsafe {
@@ -1107,9 +1144,7 @@ fn close_window(
             LPARAM(0),
         )
     }
-    .map_err(|error| {
-        format!("Element {id} ({name:?}) could not be pressed: {error}. {NOT_SENT}")
-    })?;
+    .map_err(|error| format!("Element {id} ({name}) could not be pressed: {error}. {NOT_SENT}"))?;
     let mut sent = Sent::default();
     poll_until(POSTED_CLICK_SETTLE, || {
         sent = watch.look();
@@ -1119,6 +1154,49 @@ fn close_window(
         sent = watch.settled();
     }
     Ok(sent.done("invoke", None))
+}
+
+/// Brings `document` to the front of the document area it is in.
+fn switch_document(
+    identity: &ElementNode,
+    document: windows::Win32::Foundation::HWND,
+    action: ElementAction,
+) -> Result<Performed, String> {
+    use crate::win32_tree::{activate_document, active_document};
+    use ElementAction as A;
+    const ACTION: &str = "select";
+    let id = identity.element_id;
+    let name = identity.called();
+    if !matches!(action, A::Auto | A::Select | A::Invoke | A::AddToSelection) {
+        return Err(unsupported(identity, action_name(action)));
+    }
+    if !window::exists(document.0 as isize) || !identity.owner_is_same() {
+        return Err(format!("Element {id} ({name}) is gone. {NOT_SENT}"));
+    }
+    let root = window::root_window(identity.owner_handle);
+    if !window::is_enabled(root) {
+        return Err(format!(
+            "Element {id} ({name}): a dialog is blocking its window. {NOT_SENT}"
+        ));
+    }
+    if active_document(document) == Some(document) {
+        return Ok(already(ACTION, "selected"));
+    }
+    let watch = OpenedWindows::since_now(root);
+    if activate_document(document).is_none() {
+        return Err(format!(
+            "Element {id} ({name}): the document area did not answer. {MAYBE_SENT}"
+        ));
+    }
+    if poll_until(VERIFY_TIMEOUT, || {
+        active_document(document) == Some(document)
+    }) {
+        Ok(watch.look().done(ACTION, Some("selected")))
+    } else {
+        Err(format!(
+            "Element {id} ({name}) is still not the document in front. {WAS_SENT}"
+        ))
+    }
 }
 
 fn click_and_watch(button: Control, owner: isize) -> Result<Sent, String> {
@@ -1254,8 +1332,9 @@ fn select(
     match now {
         Ok(true) => Ok(sent.done("select", Some("selected"))),
         Ok(false) => Err(format!(
-            "Element {} ({:?}) is still not selected: the control did not accept it. {WAS_SENT}",
-            identity.element_id, identity.name
+            "Element {} ({}) is still not selected: the control did not accept it. {WAS_SENT}",
+            identity.element_id,
+            identity.called()
         )),
         Err(_) => Ok(sent.done("select", None)),
     }
@@ -1276,8 +1355,9 @@ fn click_tab(
     })?;
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return Err(format!(
-            "Element {} ({:?}) is not shown, so it cannot be clicked. {NOT_SENT}",
-            identity.element_id, identity.name
+            "Element {} ({}) is not shown, so it cannot be clicked. {NOT_SENT}",
+            identity.element_id,
+            identity.called()
         ));
     }
     let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
@@ -1291,8 +1371,9 @@ fn click_tab(
         return Ok(Sent::default().done("click", Some("selected")));
     }
     Err(format!(
-        "Element {} ({:?}) refused UI Automation's selection, and a click posted on it did not select it either. {WAS_SENT}",
-        identity.element_id, identity.name
+        "Element {} ({}) refused UI Automation's selection, and a click posted on it did not select it either. {WAS_SENT}",
+        identity.element_id,
+        identity.called()
     ))
 }
 
@@ -1320,10 +1401,10 @@ fn refused_if_unselected(
         return error;
     }
     format!(
-        "{} Element {} ({:?}) is still not selected, so it took no effect. {NO_UIA_ROUTE} {NOT_SENT}",
+        "{} Element {} ({}) is still not selected, so it took no effect. {NO_UIA_ROUTE} {NOT_SENT}",
         error.trim_end_matches(MAYBE_SENT).trim_end(),
         identity.element_id,
-        identity.name
+        identity.called()
     )
 }
 
@@ -1376,9 +1457,9 @@ fn toggle(
     }
     if target.is_some_and(|target| state != target) {
         return Err(format!(
-            "Element {} ({:?}) was toggled but is {}. {WAS_SENT}",
+            "Element {} ({}) was toggled but is {}. {WAS_SENT}",
             identity.element_id,
-            identity.name,
+            identity.called(),
             toggle_state_name(state)
         ));
     }
@@ -1465,8 +1546,9 @@ fn expand(
         .map_err(|error| format!("The expanded state could not be read: {error}. {NOT_SENT}"))?;
     if state == ExpandCollapseState_LeafNode {
         return Err(format!(
-            "Element {} ({:?}) has nothing inside to show. {NOT_SENT}",
-            identity.element_id, identity.name
+            "Element {} ({}) has nothing inside to show. {NOT_SENT}",
+            identity.element_id,
+            identity.called()
         ));
     }
     let open = want.unwrap_or(state != ExpandCollapseState_Expanded);
@@ -1482,16 +1564,17 @@ fn expand(
     let stays = || !poll_until(LIST_STAYS, || read() != Ok(ExpandCollapseState_Expanded));
     if open && identity.control_type == "combobox" && !sent.moved_on() && !(reached && stays()) {
         return Err(format!(
-            "The list of element {} ({:?}) did not stay open, as in a browser in the \
+            "The list of element {} ({}) did not stay open, as in a browser in the \
              background. Choose an item by its text with Type instead. {WAS_SENT}",
-            identity.element_id, identity.name
+            identity.element_id,
+            identity.called()
         ));
     }
     if !reached && want.is_some() && !sent.moved_on() {
         return Err(format!(
-            "Element {} ({:?}) is still {}. {MAYBE_SENT}",
+            "Element {} ({}) is still {}. {MAYBE_SENT}",
             identity.element_id,
-            identity.name,
+            identity.called(),
             expand_state_name(now).unwrap_or("in its earlier state")
         ));
     }
@@ -1502,7 +1585,7 @@ fn expand(
 /// acted on.
 fn native_control(identity: &ElementNode, window: isize) -> Result<Control, String> {
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     if !identity.owner_is_same() {
         return Err(format!(
             "{}. {NOT_SENT}",
@@ -1511,15 +1594,15 @@ fn native_control(identity: &ElementNode, window: isize) -> Result<Control, Stri
     }
     let control = Control::from_window(window)
         .filter(|control| window::exists(window) && control.kind != Kind::ListBox)
-        .ok_or_else(|| format!("Element {id} ({name:?}) is gone. {NOT_SENT}"))?;
+        .ok_or_else(|| format!("Element {id} ({name}) is gone. {NOT_SENT}"))?;
     if !window::is_enabled(window::root_window(identity.owner_handle)) {
         return Err(format!(
-            "Element {id} ({name:?}) is in a window a dialog is blocking; answer the dialog \
+            "Element {id} ({name}) is in a window a dialog is blocking; answer the dialog \
              first. {NOT_SENT}"
         ));
     }
     if !poll_until(READY_TIMEOUT, || control.is_usable()) {
-        return Err(format!("Element {id} ({name:?}) is disabled. {NOT_SENT}"));
+        return Err(format!("Element {id} ({name}) is disabled. {NOT_SENT}"));
     }
     Ok(control)
 }
@@ -1586,9 +1669,9 @@ fn perform_tree_item(
 ) -> Result<Performed, String> {
     use ElementAction as A;
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     if !window::exists(tree.0 as isize) || !identity.owner_is_same() {
-        return Err(format!("Element {id} ({name:?}) is gone. {NOT_SENT}"));
+        return Err(format!("Element {id} ({name}) is gone. {NOT_SENT}"));
     }
     let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
     match action {
@@ -1598,7 +1681,7 @@ fn perform_tree_item(
                 return Ok(already(ACTION, "selected"));
             }
             crate::tree_view::select_item(tree, item).map_err(|error| {
-                format!("Element {id} ({name:?}) was not selected: {error}. {NOT_SENT}")
+                format!("Element {id} ({name}) was not selected: {error}. {NOT_SENT}")
             })?;
             if poll_until(VERIFY_TIMEOUT, || {
                 crate::tree_view::selected_item(tree) == Some(item)
@@ -1606,7 +1689,7 @@ fn perform_tree_item(
                 Ok(watch.look().done(ACTION, Some("selected")))
             } else {
                 Err(format!(
-                    "Element {id} ({name:?}) is still not selected: the tree did not keep it. {WAS_SENT}"
+                    "Element {id} ({name}) is still not selected: the tree did not keep it. {WAS_SENT}"
                 ))
             }
         }
@@ -1618,12 +1701,12 @@ fn perform_tree_item(
                 return Ok(already(ACTION, state(open)));
             }
             crate::tree_view::expand_item(tree, item, open).map_err(|error| {
-                format!("Element {id} ({name:?}) was not changed: {error}. {NOT_SENT}")
+                format!("Element {id} ({name}) was not changed: {error}. {NOT_SENT}")
             })?;
             match crate::tree_view::is_expanded(tree, item) {
                 Some(now) if now == open => Ok(watch.look().done(ACTION, Some(state(now)))),
                 _ => Err(format!(
-                    "Element {id} ({name:?}) is still not {}. {WAS_SENT}",
+                    "Element {id} ({name}) is still not {}. {WAS_SENT}",
                     state(open)
                 )),
             }
@@ -1643,27 +1726,66 @@ fn perform_list_row(
     use ElementAction as A;
     const ACTION: &str = "select";
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     if !matches!(action, A::Auto | A::Select | A::AddToSelection) {
         return Err(unsupported(identity, action_name(action)));
     }
     if !window::exists(list.0 as isize) || !identity.owner_is_same() {
-        return Err(format!("Element {id} ({name:?}) is gone. {NOT_SENT}"));
+        return Err(format!("Element {id} ({name}) is gone. {NOT_SENT}"));
     }
     if crate::list_view::is_row_selected(list, row) == Some(true) {
         return Ok(already(ACTION, "selected"));
     }
     let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
-    crate::list_view::select_row(list, row).map_err(|error| {
-        format!("Element {id} ({name:?}) was not selected: {error}. {NOT_SENT}")
-    })?;
+    crate::list_view::select_row(list, row)
+        .map_err(|error| format!("Element {id} ({name}) was not selected: {error}. {NOT_SENT}"))?;
     if poll_until(VERIFY_TIMEOUT, || {
         crate::list_view::is_row_selected(list, row) == Some(true)
     }) {
         Ok(watch.look().done(ACTION, Some("selected")))
     } else {
         Err(format!(
-            "Element {id} ({name:?}) is still not selected: the list did not keep it. {WAS_SENT}"
+            "Element {id} ({name}) is still not selected: the list did not keep it. {WAS_SENT}"
+        ))
+    }
+}
+
+/// [`perform_native`] on an item of a list box or a tab.
+fn perform_listed_item(
+    identity: &ElementNode,
+    control: windows::Win32::Foundation::HWND,
+    index: usize,
+    action: ElementAction,
+) -> Result<Performed, String> {
+    use ElementAction as A;
+    const ACTION: &str = "select";
+    let id = identity.element_id;
+    let name = identity.called();
+    if !matches!(action, A::Auto | A::Select | A::AddToSelection | A::Invoke) {
+        return Err(unsupported(identity, action_name(action)));
+    }
+    if !window::exists(control.0 as isize) || !identity.owner_is_same() {
+        return Err(format!("Element {id} ({name}) is gone. {NOT_SENT}"));
+    }
+    // An item is known by its place, which another may have taken since.
+    if !crate::item_list::text(control, index).is_some_and(|now| now.starts_with(&identity.name)) {
+        return Err(format!(
+            "Element {id} ({name}): the items changed; call Snapshot again. {NOT_SENT}"
+        ));
+    }
+    if crate::item_list::is_selected(control, index) == Some(true) {
+        return Ok(already(ACTION, "selected"));
+    }
+    let watch = OpenedWindows::since_now(window::root_window(identity.owner_handle));
+    crate::item_list::select(control, index, action == A::AddToSelection)
+        .map_err(|error| format!("Element {id} ({name}): {error}. {MAYBE_SENT}"))?;
+    if poll_until(VERIFY_TIMEOUT, || {
+        crate::item_list::is_selected(control, index) == Some(true)
+    }) {
+        Ok(watch.look().done(ACTION, Some("selected")))
+    } else {
+        Err(format!(
+            "Element {id} ({name}) is still not selected: the control did not keep it. {WAS_SENT}"
         ))
     }
 }
@@ -1675,7 +1797,7 @@ fn perform_native(
 ) -> Result<Performed, String> {
     use ElementAction as A;
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     let owner = identity.owner_handle;
     match (control.kind, identity.control_type.as_str(), action) {
         (Kind::Button, "button", A::Auto | A::Invoke) => {
@@ -1695,7 +1817,7 @@ fn perform_native(
                 Ok(sent.done("select", Some("selected")))
             } else {
                 Err(format!(
-                    "Element {id} ({name:?}) is still not selected: the control did not \
+                    "Element {id} ({name}) is still not selected: the control did not \
                      accept it. {WAS_SENT}"
                 ))
             }
@@ -1735,7 +1857,7 @@ fn perform_native(
             }
             if target.is_some_and(|target| state != target) {
                 return Err(format!(
-                    "Element {id} ({name:?}) was clicked but is {}. {WAS_SENT}",
+                    "Element {id} ({name}) was clicked but is {}. {WAS_SENT}",
                     check_name(state)
                 ));
             }
@@ -1792,7 +1914,7 @@ fn no_such_item(combo: Control, id: u64, name: &str, text: &str) -> String {
         shown = rest;
     }
     shown.truncate(SHOWN);
-    let mut message = format!("Combo box {id} ({name:?}) has no item {text:?}.");
+    let mut message = format!("Combo box {id} ({name}) has no item {text:?}.");
     if !shown.is_empty() {
         let listed: Vec<String> = shown.iter().map(|item| format!("{item:?}")).collect();
         message += &format!(
@@ -1809,6 +1931,100 @@ fn no_such_item(combo: Control, id: u64, name: &str, text: &str) -> String {
     format!("{message} {NOT_SENT}")
 }
 
+/// Refuses a field that is known to take no text, or not `text`, without
+/// changing anything: for a batch, which would otherwise find out only after
+/// it wrote the fields before. One that is disabled now is let through, since
+/// writing the others can enable it.
+pub(crate) fn refuse_unwritable(identity: &ElementNode, text: &str) -> Result<(), String> {
+    let refuse = |reason: &str| {
+        Err(format!(
+            "Element {} ({}) {reason}. {NOT_SENT}",
+            identity.element_id,
+            identity.called()
+        ))
+    };
+    if identity.ia2_target.is_some() {
+        let (_, state) = ready_ia2_element(identity)?;
+        return if identity.control_type != "edit" || state & STATE_SYSTEM_READONLY != 0 {
+            refuse("is not an editable text field")
+        } else {
+            Ok(())
+        };
+    }
+    let no_item = |combo: Control| match combo.has_item(text) {
+        Ok(false) => Err(no_such_item(
+            combo,
+            identity.element_id,
+            &identity.called(),
+            text,
+        )),
+        _ => Ok(()),
+    };
+    if let Some(window) = identity.native_window {
+        let Some(control) = Control::from_window(window).filter(|_| identity.owner_is_same())
+        else {
+            return refuse("is gone");
+        };
+        return match control.kind {
+            _ if !control.is_usable() => Ok(()),
+            Kind::Edit if control.is_read_only() => refuse("is read-only"),
+            Kind::ComboBox if control.is_fixed_list() && control.offers_item_text() => {
+                no_item(control)
+            }
+            Kind::Edit | Kind::ComboBox => Ok(()),
+            _ => refuse("holds no text to set"),
+        };
+    }
+    let element = uia::find_matching_element(&client()?, identity)
+        .map_err(|error| format!("{}. {NOT_SENT}", error.trim_end_matches('.')))?;
+    if !unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()) {
+        return Ok(());
+    }
+    if let Some(combo) = Control::of(&element).filter(|control| control.offers_item_text())
+        && combo.is_fixed_list()
+    {
+        return no_item(combo);
+    }
+    if identity.control_type == "combobox" {
+        return Ok(());
+    }
+    let value = pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId);
+    if let Some(range) =
+        pattern::<IUIAutomationRangeValuePattern>(&element, UIA_RangeValuePatternId)
+        && (identity.control_type == "slider" || value.is_none())
+    {
+        return range_target(&range, identity, text).map(|_| ());
+    }
+    if let Some(field) = field_of_spinner(identity, &element) {
+        return if field.is_read_only() {
+            refuse("is read-only")
+        } else {
+            Ok(())
+        };
+    }
+    match value {
+        None => refuse("has no ValuePattern, so its text cannot be set without keyboard input"),
+        Some(value) if unsafe { value.CurrentIsReadOnly() }.map_or(true, |only| only.as_bool()) => {
+            refuse("is read-only")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// The middle of the element where it is now, whatever covers it.
+pub(crate) fn live_center(identity: &ElementNode) -> Option<(i32, i32)> {
+    let rect = if let Some(window) = identity.native_window {
+        crate::win32_tree::rect_of(windows::Win32::Foundation::HWND(window as *mut _))
+    } else if identity.ia2_target.is_some() {
+        return None;
+    } else {
+        let element = uia::find_matching_element(&client().ok()?, identity).ok()?;
+        unsafe { element.CurrentBoundingRectangle() }.ok()?
+    };
+    (rect.right > rect.left && rect.bottom > rect.top)
+        .then(|| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+}
+
 /// [`set_value`] on a control read through window messages.
 fn set_value_native(
     identity: &ElementNode,
@@ -1817,7 +2033,7 @@ fn set_value_native(
     edit: ValueEdit,
 ) -> Result<WrittenValue, String> {
     let id = identity.element_id;
-    let name = &identity.name;
+    let name = identity.called();
     if control.kind == Kind::ComboBox
         && control.offers_item_text()
         && (edit == ValueEdit::Replace || control.is_fixed_list())
@@ -1826,23 +2042,23 @@ fn set_value_native(
             return Ok(WrittenValue::Confirmed(text.to_string()));
         }
         if control.is_fixed_list() {
-            return Err(no_such_item(control, id, name, text));
+            return Err(no_such_item(control, id, &name, text));
         }
     }
     let field = match control.kind {
         Kind::Edit => control,
         Kind::ComboBox => control.combo_field().ok_or_else(|| {
-            format!("Combo box {id} ({name:?}) has no text field to write into. {NOT_SENT}")
+            format!("Combo box {id} ({name}) has no text field to write into. {NOT_SENT}")
         })?,
         _ => {
             return Err(format!(
-                "Element {id} ({name:?}) holds no text to set. {NOT_SENT}"
+                "Element {id} ({name}) holds no text to set. {NOT_SENT}"
             ));
         }
     };
     if field.is_read_only() {
         return Err(format!(
-            "Element {id} ({name:?}) is read-only: it shows text but takes none. {NOT_SENT}"
+            "Element {id} ({name}) is read-only: it shows text but takes none. {NOT_SENT}"
         ));
     }
     if field.is_password() {
@@ -1855,7 +2071,7 @@ fn set_value_native(
         return Ok(WrittenValue::Hidden);
     }
     let _hint = field.withdraw_hint();
-    let before = field.text().unwrap_or_default();
+    let before = field.full_text().unwrap_or_default();
     let wanted = match edit {
         ValueEdit::Replace => text.to_string(),
         ValueEdit::Append => format!("{before}{text}"),
@@ -1864,7 +2080,7 @@ fn set_value_native(
     field.edit_text(text, edit)?;
     let mut now = String::new();
     let confirmed = poll_until(VERIFY_TIMEOUT, || {
-        now = field.text().unwrap_or_default();
+        now = field.full_text().unwrap_or_default();
         same_text(&now, &wanted)
     });
     Ok(if confirmed {
@@ -1872,6 +2088,20 @@ fn set_value_native(
     } else {
         WrittenValue::Different(now)
     })
+}
+
+/// The text field of a number field with up and down buttons that tells UI
+/// Automation no value of its own.
+fn field_of_spinner(identity: &ElementNode, element: &IUIAutomationElement) -> Option<Control> {
+    if identity.control_type != "spinner"
+        || pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId).is_some()
+    {
+        return None;
+    }
+    let rect = unsafe { element.CurrentBoundingRectangle() }.ok()?;
+    let owner = windows::Win32::Foundation::HWND(identity.owner_handle as *mut _);
+    let field = crate::win32_tree::number_field(owner, rect)?;
+    Control::from_window(field.0 as isize)
 }
 
 /// How [`set_value`] combines new text with what a field holds.
@@ -1924,7 +2154,7 @@ pub fn set_value(
             return Err(no_such_item(
                 combo,
                 identity.element_id,
-                &identity.name,
+                &identity.called(),
                 text,
             ));
         }
@@ -1942,18 +2172,23 @@ pub fn set_value(
     {
         return set_range_value(&range, identity, text);
     }
+    if let Some(field) = field_of_spinner(identity, &element) {
+        return set_value_native(identity, field, text, edit);
+    }
     let value =
         pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId).ok_or_else(|| {
             format!(
-                "Element {} ({:?}) has no ValuePattern, so its text cannot be set without \
+                "Element {} ({}) has no ValuePattern, so its text cannot be set without \
                  keyboard input. {NOT_SENT}",
-                identity.element_id, identity.name
+                identity.element_id,
+                identity.called()
             )
         })?;
     if unsafe { value.CurrentIsReadOnly() }.map_or(true, |read_only| read_only.as_bool()) {
         return Err(format!(
-            "Element {} ({:?}) is read-only. {NOT_SENT}",
-            identity.element_id, identity.name
+            "Element {} ({}) is read-only. {NOT_SENT}",
+            identity.element_id,
+            identity.called()
         ));
     }
     // An unreadable flag counts as a password: that costs one confirmation,
@@ -2074,14 +2309,14 @@ fn set_ia2_value(
     }
 }
 
-/// Sets a slider's position through `RangeValuePattern`. A position is not
-/// text, so there is nothing to append to: the number always replaces it.
-fn set_range_value(
+/// The number `text` gives for a slider, when the slider takes it, with the
+/// ends of its range.
+fn range_target(
     range: &IUIAutomationRangeValuePattern,
     identity: &ElementNode,
     text: &str,
-) -> Result<WrittenValue, String> {
-    let label = || format!("Element {} ({:?})", identity.element_id, identity.name);
+) -> Result<(f64, Option<f64>, Option<f64>), String> {
+    let label = || format!("Element {} ({})", identity.element_id, identity.called());
     let wanted: f64 = text
         .trim()
         .parse()
@@ -2101,6 +2336,17 @@ fn set_range_value(
             label()
         ));
     }
+    Ok((wanted, minimum, maximum))
+}
+
+/// Sets a slider's position through `RangeValuePattern`. A position is not
+/// text, so there is nothing to append to: the number always replaces it.
+fn set_range_value(
+    range: &IUIAutomationRangeValuePattern,
+    identity: &ElementNode,
+    text: &str,
+) -> Result<WrittenValue, String> {
+    let (wanted, minimum, maximum) = range_target(range, identity, text)?;
     unsafe { range.SetValue(wanted) }
         .map_err(|error| format!("SetValue failed: {}. {MAYBE_SENT}", error_text(&error)))?;
     let mut now = None;
@@ -2206,13 +2452,13 @@ fn pick_from_combo_box(
             let names: Vec<String> = offered
                 .iter()
                 .take(20)
-                .map(|(name, _)| format!("{name:?}"))
+                .map(|(name, _)| name.to_string())
                 .collect();
             return Err(format!(
-                "Combo box {} ({:?}) has {found} item {text:?}. It offers {}. The choice was \
+                "Combo box {} ({}) has {found} item {text:?}. It offers {}. The choice was \
                  not changed.",
                 identity.element_id,
-                identity.name,
+                identity.called(),
                 names.join(", ")
             ));
         };
@@ -2245,8 +2491,9 @@ fn pick_from_combo_box(
         return Ok(None);
     }
     Err(format!(
-        "Combo box {} ({:?}) did not open its list. The choice was not changed; try again.",
-        identity.element_id, identity.name
+        "Combo box {} ({}) did not open its list. The choice was not changed; try again.",
+        identity.element_id,
+        identity.called()
     ))
 }
 
@@ -2347,9 +2594,9 @@ pub fn scroll(
             }
             element = walker.GetParentElement(&element).map_err(|_| {
                 format!(
-                    "Neither element {} ({:?}) nor any container around it can scroll {}. {NOT_SENT}",
+                    "Neither element {} ({}) nor any container around it can scroll {}. {NO_UIA_ROUTE} {NOT_SENT}",
                     identity.element_id,
-                    identity.name,
+                    identity.called(),
                     if horizontal {
                         "horizontally"
                     } else {

@@ -80,6 +80,7 @@ async fn scrape_dom(url: &str) -> Result<(String, bool), String> {
         find_value: None,
         scope: None,
         window: None,
+        root_id: None,
         timeout_ms: None,
         use_vision: Some(BoolOrString::Bool(false)),
         use_dom: Some(BoolOrString::Bool(true)),

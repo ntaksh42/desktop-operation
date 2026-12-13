@@ -241,6 +241,7 @@ fn wait_for_sees_a_real_applications_window() {
         timeout: Some(8.0),
         interval: Some(0.25),
         use_dom: None,
+        ..Default::default()
     })
     .unwrap_or_else(|error| panic!("WaitFor did not match {title:?}: {error}"));
     assert!(message.contains("satisfied"), "unexpected: {message}");

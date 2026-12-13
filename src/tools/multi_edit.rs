@@ -125,10 +125,21 @@ fn multi_edit_in_background(params: MultiEditParams) -> Result<String, String> {
         let node = node.map_err(|error| format!("Completed 0 of {total} edits: {error}"))?;
         fields.push((node, text));
     }
+    // What can be known to fail is found before the first field changes.
+    if total > 1 {
+        for (index, (node, text)) in fields.iter().enumerate() {
+            semantic::refuse_unwritable(node, text).map_err(|error| {
+                format!(
+                    "Completed 0 of {total} edits, because entry {} cannot be written: {error}",
+                    index + 1
+                )
+            })?;
+        }
+    }
     let mut lines = Vec::with_capacity(total);
     for (index, (node, text)) in fields.iter().enumerate() {
         let report = typing::set_value_report(node, text, semantic::ValueEdit::Replace)
-            .map_err(|error| format!("Completed {index} of {total} edits: {error}"))?;
+            .map_err(|error| stopped_at(index, total, &lines, &describe_node(node), &error))?;
         lines.push(format!("{}: {report}", describe_node(node)));
     }
     Ok(format!(
@@ -137,9 +148,36 @@ fn multi_edit_in_background(params: MultiEditParams) -> Result<String, String> {
     ))
 }
 
+/// What became of each field when the one at `index` could not be written.
+fn stopped_at(index: usize, total: usize, done: &[String], failed: &str, error: &str) -> String {
+    let mut message = format!("Completed {index} of {total} edits: {failed} was not: {error}");
+    if !done.is_empty() {
+        message += &format!("\nWritten before it:\n{}", done.join("\n"));
+    }
+    let left = total - index - 1;
+    if left > 0 {
+        message += &format!("\nNot tried: the last {left}.");
+    }
+    message
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_batch_that_stops_tells_the_written_fields_from_the_failed_one() {
+        let message = stopped_at(
+            1,
+            3,
+            &["element 1 (\"a\"): Field now holds \"x\".".to_string()],
+            "element 2 (\"b\")",
+            "gone",
+        );
+        assert!(message.starts_with("Completed 1 of 3 edits: element 2 (\"b\") was not: gone"));
+        assert!(message.contains("Written before it:\nelement 1 (\"a\")"));
+        assert!(message.ends_with("Not tried: the last 1."));
+    }
+
     #[test]
     fn invalid_batch_reports_zero_completed_before_any_input() {
         let result = multi_edit(MultiEditParams {

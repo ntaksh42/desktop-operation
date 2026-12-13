@@ -821,6 +821,8 @@ pub(crate) struct LevelWalk {
     elements: Mutex<Vec<RawElement>>,
     /// The runtime id of the element whose children are being asked for.
     asking: Mutex<Option<Vec<i32>>>,
+    /// Why the part of the window that was asked for could not be read.
+    missing: Mutex<Option<String>>,
 }
 
 impl LevelWalk {
@@ -829,6 +831,11 @@ impl LevelWalk {
     pub(crate) fn read(&self) -> Option<(RawElement, Vec<RawElement>)> {
         let root = lock(&self.root).clone()?;
         Some((root, lock(&self.elements).clone()))
+    }
+
+    /// Why the part asked for was not found.
+    pub(crate) fn missing(&self) -> Option<String> {
+        lock(&self.missing).clone()
     }
 
     /// The element whose children were asked for and not given yet.
@@ -872,10 +879,11 @@ pub(crate) fn mark_unanswered(pid: u32, runtime_id: Vec<i32>) {
 /// short: one left running keeps the application's UI thread busy, and every
 /// later request to it waits. Here an unfinished walk costs at most one
 /// level of one element. What it reads goes to `progress`; the `bool` says
-/// whether the walk was complete.
+/// whether the walk was complete. With `part`, only that element and what
+/// is inside it are read.
 pub(crate) fn walk_window_by_level(
     automation: &IUIAutomation,
-    hwnd: HWND,
+    (hwnd, part): (HWND, Option<&crate::state::ElementNode>),
     mode: ReadMode,
     include_text: bool,
     deadline: std::time::Instant,
@@ -906,11 +914,44 @@ pub(crate) fn walk_window_by_level(
                 .collect(),
             progress,
         };
-        let complete = walk.collect_children(&root, None);
+        let complete = match part {
+            None => walk.collect_children(&root, None),
+            Some(part) => match part_element(automation, part) {
+                Ok(element) => {
+                    let element = element.BuildUpdatedCache(&cache)?;
+                    let raw = read_element(&element, mode);
+                    let parent = is_listed(&element, raw.control_type, include_text).then(|| {
+                        lock(&progress.elements).push(raw);
+                        0
+                    });
+                    walk.collect_children(&element, parent)
+                }
+                Err(error) => {
+                    *lock(&progress.missing) = Some(error);
+                    true
+                }
+            },
+        };
         if mode != ReadMode::ElementPoll {
             crate::list_view::name_rows(hwnd, &mut lock(&progress.elements));
         }
         Ok(complete)
+    }
+}
+
+/// The live element a walk is limited to. One known as a window of its own (a
+/// control read through its messages) has no runtime id of UI Automation's.
+fn part_element(
+    automation: &IUIAutomation,
+    part: &crate::state::ElementNode,
+) -> Result<IUIAutomationElement, String> {
+    match part.native_window {
+        Some(handle) if part.owner_is_same() && crate::window::is_shown(handle) => unsafe {
+            automation
+                .ElementFromHandle(HWND(handle as *mut _))
+                .map_err(|error| error.message())
+        },
+        _ => find_matching_element(automation, part),
     }
 }
 

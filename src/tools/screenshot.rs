@@ -32,7 +32,7 @@ server runs outside the interactive session (a service or an SSH login). Do not 
 run Doctor to check the capture backends.\n";
 
 /// Parameters for the `Screenshot` tool.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ScreenshotParams {
     /// Currently a no-op: this tool has no UI element/node information to
     /// annotate with, so the parameter is accepted (for interface
@@ -335,7 +335,7 @@ pub fn screenshot(params: &ScreenshotParams) -> Result<ScreenshotOutput, String>
 /// only, so the response always states its origin for coordinate conversion.
 fn screenshot_window(query: &str, params: &ScreenshotParams) -> Result<ScreenshotOutput, String> {
     let windows = window::list_snapshot_windows();
-    let target = snapshot::find_window(query, &windows)?;
+    let target = crate::window_search::find(query, &windows)?;
     let (captured, bounds, method) = capture::capture_window(target.handle)?;
     window::note_viewed(target.handle);
     let blank = capture::is_blank(&captured);

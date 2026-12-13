@@ -82,6 +82,11 @@ pub enum Step {
     /// when not headed). Goes on as soon as
     /// that holds, and after `ms` milliseconds (default 3000, at most 60000)
     /// in any case. A dialog that only shows progress is waited out. Use it where the length of a Pause would be a guess.
+    /// A still window is not proof that the work is done: an application can
+    /// begin drawing a result later. When the next step or the answer needs a
+    /// result, wait for it instead, with `until` ({"condition": "element",
+    /// "text": "<a row of the result>", "window_name": "<title>"}) or `verify`
+    /// on the step that asks for it; the batch stops when it does not come.
     Settle {
         window: Option<String>,
         ms: Option<u64>,
@@ -175,6 +180,26 @@ impl Step {
             Self::Keys { .. } => "Keys",
             Self::Settle { .. } => "Settle",
             Self::Pause { .. } => "Pause",
+        }
+    }
+
+    /// Whether the step sends something to an application, rather than reads
+    /// it or waits.
+    fn acts(&self) -> bool {
+        match self {
+            Self::Click(_)
+            | Self::Type(_)
+            | Self::Scroll(_)
+            | Self::Move(_)
+            | Self::Shortcut(_)
+            | Self::InvokeElement(_)
+            | Self::Menu { .. }
+            | Self::Keys { .. } => true,
+            Self::WaitFor(_)
+            | Self::Snapshot(_)
+            | Self::Screenshot(_)
+            | Self::Settle { .. }
+            | Self::Pause { .. } => false,
         }
     }
 
@@ -338,7 +363,7 @@ impl Verify {
 
     fn check(&self, remaining: Duration, last_count: &mut Option<usize>) -> Result<String, String> {
         let windows = window::list_snapshot_windows();
-        let target = snapshot::find_window(&self.window, &windows)?;
+        let target = crate::window_search::find(&self.window, &windows)?;
         if !window::is_enabled(target.handle) || window::is_hung(target.handle) {
             return Err("Target is busy or blocked".into());
         }
@@ -570,6 +595,62 @@ impl SequenceParams {
 
 fn visible_before_step(windows: Vec<window::WindowInfo>) -> HashSet<(u32, isize)> {
     windows.into_iter().map(|w| (w.pid, w.handle)).collect()
+}
+
+/// The owner of a window an application puts up beside its input without
+/// anything to operate in it: what is typed goes on in the owner.
+fn owner_behind_empty(dialog: &window::WindowInfo) -> Option<window::WindowInfo> {
+    let owner = window::owner_of(dialog.handle)?;
+    if !window::is_shown(owner)
+        || crate::native::has_usable_child(windows::Win32::Foundation::HWND(
+            dialog.handle as *mut _,
+        ))
+    {
+        return None;
+    }
+    // Controls drawn without windows of their own show only here.
+    let read = snapshot::capture_popup_with_ids(dialog.handle).ok()?;
+    let empty = read.interactive_nodes.is_empty() && read.informative_nodes.is_empty();
+    empty.then(|| window::WindowInfo {
+        handle: owner,
+        title: window::window_title(windows::Win32::Foundation::HWND(owner as *mut _)),
+        pid: window::process_id(owner),
+    })
+}
+
+/// Where the input goes on when `dialog` has nothing to operate, with a
+/// picture of it; else where keys would land now.
+fn guide_to_input(
+    dialog: &window::WindowInfo,
+    pictures: &mut Vec<(Vec<u8>, &'static str)>,
+) -> String {
+    let Some(owner) = owner_behind_empty(dialog) else {
+        return input_hint(dialog);
+    };
+    let selector = format!("pid:{} {}", owner.pid, owner.title);
+    let hwnd = windows::Win32::Foundation::HWND(owner.handle as *mut _);
+    let mut text =
+        format!("That window shows nothing to operate; what it belongs to is window={selector:?}.");
+    if let Some(focus) = crate::native::thread_focus(hwnd)
+        && let Some((x, y, width, height)) = window::get_window_rect(focus.0 as isize)
+    {
+        text += &format!(
+            " Keyboard focus: {} at ({x},{y}), {width}x{height}.",
+            crate::win32_tree::class_name(focus)
+        );
+    }
+    if let Some((x, y)) = crate::native::thread_caret(hwnd) {
+        text += &format!(" Text caret at ({x},{y}).");
+    }
+    let shot = screenshot::screenshot(&screenshot::ScreenshotParams {
+        window: Some(selector),
+        ..Default::default()
+    });
+    if let Ok(shot) = shot {
+        pictures.push((shot.image_bytes, shot.mime_type));
+        text += &format!(" Picture {} attached shows it.", pictures.len());
+    }
+    text + " Look at what it holds before sending more keys."
 }
 
 // Report where keys would land without reading text or moving focus.
@@ -841,7 +922,7 @@ pub(crate) fn run_steps(
             let (waits_on, others) = match window::owned_dialog_of(target) {
                 Some(dialog) => (
                     format!(" on dialog \"{}\"", dialog.title),
-                    format!(" {}", input_hint(&dialog)),
+                    format!(" {}", guide_to_input(&dialog, pictures)),
                 ),
                 None => (String::new(), window::other_windows_taking_input(target)),
             };
@@ -872,21 +953,45 @@ pub(crate) fn run_steps(
         let mut acted_ms = None;
         let mut matched = None;
         let mut details = serde_json::json!({"step": number, "tool": name});
-        let result = step.run(pictures, wait_for_cell == Some(true), |outcome| {
-            matched = outcome.matched_window;
-            details["disposition"] = outcome.disposition.name().into();
-            for key in ["outcome", "window_wait", "waits"] {
-                if let Some(value) = outcome.data.get(key) {
-                    details[key] = value.clone();
+        let acts = step.acts();
+        let in_opened = opened::is_reference(step.window());
+        let mut invoked = None;
+        let run = || {
+            step.run(pictures, wait_for_cell == Some(true), |outcome| {
+                matched = outcome.matched_window;
+                invoked = Some(outcome.disposition);
+                for key in ["outcome", "window_wait", "waits"] {
+                    if let Some(value) = outcome.data.get(key) {
+                        details[key] = value.clone();
+                    }
                 }
-            }
-        });
+            })
+        };
+        let result = if acts {
+            let (result, disposition) = crate::delivery::track_part(run);
+            details["disposition"] = invoked.unwrap_or(disposition).name().into();
+            result
+        } else {
+            run()
+        };
         details["action_ok"] = result.is_ok().into();
         step_results.push(details);
         let details = step_results.last_mut().unwrap();
         let mut report = match result {
             Ok(report) => report,
-            Err(error) => {
+            Err(mut error) => {
+                // The opened window may hold nothing, while the input it
+                // came up for goes on in the one behind it.
+                if in_opened
+                    && crate::delivery::attempts() == sent_before
+                    && let Ok(handle) = opened::resolve()
+                    && let Some(shown) = window::titled_windows_of(window::process_id(handle))
+                        .into_iter()
+                        .find(|shown| shown.handle == handle)
+                    && owner_behind_empty(&shown).is_some()
+                {
+                    error = format!("{} {error}", guide_to_input(&shown, pictures));
+                }
                 // The disposition reads an error as about the last action
                 // only, and counts the ones before it from the record. A step
                 // that failed before sending anything still leaves the earlier
@@ -1049,7 +1154,7 @@ opened window {}.",
             let note = format!(
                 "{line}\n   It brought up dialog \"{}\", which holds its window until answered. {WAS_SENT} {}",
                 dialog.title,
-                input_hint(dialog)
+                guide_to_input(dialog, pictures)
             );
             if number < total {
                 return stop(&mut lines, number, note);
@@ -1074,6 +1179,19 @@ fn indent(report: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opened_window_can_be_waited_for_to_close() {
+        let steps = |condition: &str| {
+            parse(serde_json::json!({"steps": [
+                {"tool": "InvokeElement", "element_id": 1, "opens_window": true},
+                {"tool": "WaitFor", "condition": condition, "window_name": "@opened"},
+            ]}))
+            .steps
+        };
+        assert_eq!(check_references(&steps("window_closed")), Ok(()));
+        assert!(check_references(&steps("window_open")).is_err());
+    }
 
     #[test]
     fn window_wait_gets_its_own_time_and_dialog_grace() {

@@ -92,10 +92,29 @@ pub fn type_text(mut params: TypeParams) -> Result<String, String> {
     if crate::background::reason().is_some() {
         return type_in_background(params);
     }
+    let focused = if params.loc.is_none() && params.label.is_none() {
+        Some(keyboard_focus()?)
+    } else {
+        None
+    };
     // Tell the human the desktop is being driven; concurrent manual input
     // steals focus and breaks the capture path.
     let brought = bring_forward(params.loc.as_ref(), params.label)?;
     let _overlay = crate::overlay::InputOverlay::show();
+    if let Some((field, place)) = focused {
+        let note = type_into_focused(
+            field,
+            &params.text,
+            params.caret_position.unwrap_or(CaretPosition::Idle),
+            opt_bool(&params.clear, false)?,
+            opt_bool(&params.press_enter, false)?,
+        )?;
+        let note = note.map(|note| format!("\n{note}")).unwrap_or_default();
+        return Ok(format!(
+            "Typed {} into what had the keyboard focus, {place}.{note}",
+            params.text
+        ));
+    }
     let (x, y) = resolve_point_required(params.loc, params.label)?;
     let clear = opt_bool(&params.clear, false)?;
     let press_enter = opt_bool(&params.press_enter, false)?;
@@ -105,6 +124,44 @@ pub fn type_text(mut params: TypeParams) -> Result<String, String> {
     let note = note.map(|note| format!("\n{note}")).unwrap_or_default();
     let front = brought_note(brought);
     Ok(format!("Typed {} at ({x},{y}).{front}{note}", params.text))
+}
+
+/// The control that has the keyboard focus and where it is, for text typed
+/// without a target. Only in the application last looked at: the window in
+/// front can be another one the person went to since.
+fn keyboard_focus() -> Result<(Option<windows::Win32::Foundation::HWND>, String), String> {
+    let front = window::root_window(window::foreground_handle());
+    if front == 0 {
+        return Err(format!(
+            "No window has the keyboard; pass loc, label or find. {}",
+            semantic::NOT_SENT
+        ));
+    }
+    if let Some(looked_at) = crate::state::latest_target()
+        && window::exists(looked_at)
+        && window::process_id(looked_at) != window::process_id(front)
+    {
+        return Err(format!(
+            "Without a target the text goes to what has the keyboard focus, and that is in {:?}, \
+             not in {:?}, the window of the latest Snapshot. Pass loc, label or find. {}",
+            window::shown_name(front),
+            window::shown_name(looked_at),
+            semantic::NOT_SENT
+        ));
+    }
+    let front_window = windows::Win32::Foundation::HWND(front as *mut _);
+    let field = crate::native::thread_focus(front_window);
+    let place = field
+        .and_then(|field| {
+            let (x, y, width, height) = window::get_window_rect(field.0 as isize)?;
+            Some(format!(
+                "a {} at ({x},{y}), {width}x{height}, in {:?}",
+                crate::win32_tree::class_name(field),
+                window::shown_name(front)
+            ))
+        })
+        .unwrap_or_else(|| format!("in {:?}", window::shown_name(front)));
+    Ok((field, place))
 }
 
 pub(super) const CELL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -182,8 +239,14 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
     let clear = opt_bool(&params.clear, false)?;
     let edit = background_edit(clear, params.caret_position.unwrap_or(CaretPosition::Idle));
     let mut baseline = None;
+    let mut enter_target = None;
     let written = resolve_node_required(params.loc.clone(), params.label, PointTarget::Text)
         .and_then(|node| {
+            // Found before anything is written: a field filled in with no
+            // Enter after it is neither what was asked nor what was there.
+            if press_enter {
+                enter_target = Some(enter_window(&node, params.loc.clone(), params.label)?);
+            }
             if params.report_text == Some(true) && node.control_type == "combobox" && !press_enter {
                 baseline = Some(super::invoke_element::combo_text(window::root_window(
                     node.owner_handle,
@@ -205,10 +268,17 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
                 }
                 return Ok(message);
             }
-            let point = resolve_point_required(params.loc, params.label)?;
-            posted_enter(point).map_err(|error| {
-                format!("The text was set ({value}), but Enter was not: {error}")
-            })?;
+            enter_target
+                .ok_or_else(|| {
+                    format!(
+                        "The window to send it to is not known. {}",
+                        semantic::NOT_SENT
+                    )
+                })
+                .and_then(posted_enter)
+                .map_err(|error| {
+                    format!("The text was set ({value}), but Enter was not sent: {error}")
+                })?;
             // An editor that closes on Enter either hands its text to the
             // application or drops it; the window still showing the text
             // tells which.
@@ -316,11 +386,39 @@ fn window_shows(owner: isize, text: &str) -> Option<bool> {
     Some(shows)
 }
 
-/// Posts Enter to the control at the screen point, after its text was set.
-fn posted_enter((x, y): (i32, i32)) -> Result<(), String> {
-    let host = crate::native::host_at(x, y)
-        .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
-    let target = crate::native::window_at(host, x, y)?;
+/// The window that gets the Enter after the text of `node` was set: the one
+/// at `loc`, or the one holding the element, also while others cover it.
+fn enter_window(
+    node: &crate::state::ElementNode,
+    loc: Option<ListOrString<i32>>,
+    label: Option<i64>,
+) -> Result<windows::Win32::Foundation::HWND, String> {
+    let find = || {
+        if label.is_none() {
+            let (x, y) = resolve_point_required(loc, None)?;
+            let host =
+                crate::native::host_at(x, y).ok_or_else(|| format!("No window is at ({x},{y})"))?;
+            return crate::native::window_at(host, x, y);
+        }
+        if window::is_minimized(window::root_window(node.owner_handle)) {
+            return Err("Its window is minimized, so it takes no key".to_string());
+        }
+        let (x, y) = semantic::live_center(node)
+            .map_or_else(|| crate::tools::support::validate_element_point(node), Ok)?;
+        crate::native::window_at(node.owner_handle, x, y)
+    };
+    find().map_err(|error| {
+        let error = error.trim_end_matches(semantic::NOT_SENT).trim_end();
+        format!(
+            "Where to send Enter could not be told, so the text was not written either: {}. {}",
+            error.trim_end_matches('.'),
+            semantic::NOT_SENT
+        )
+    })
+}
+
+/// Posts Enter to the control `target`, after its text was set.
+fn posted_enter(target: windows::Win32::Foundation::HWND) -> Result<(), String> {
     crate::delivery::attempt();
     crate::native::post_typing(target, "", true)?;
     std::thread::sleep(input_sim::input_settle_delay());
@@ -340,21 +438,45 @@ pub(crate) fn background_edit(clear: bool, caret: CaretPosition) -> crate::seman
     }
 }
 
+/// Most characters of a field's text quoted in an answer.
+const SHOWN_CHARS: usize = 120;
+
+/// `value` quoted, cut to [`SHOWN_CHARS`], and what was cut off said so that a
+/// shortened quote is not taken for the whole text.
+fn quoted(value: &str) -> (String, String) {
+    let total = value.chars().count();
+    if total <= SHOWN_CHARS {
+        return (format!("{value:?}"), String::new());
+    }
+    let start: String = value.chars().take(SHOWN_CHARS).collect();
+    (
+        format!("{start:?}…"),
+        format!(
+            " (shortened here: the first {SHOWN_CHARS} of {total} characters; all {total} were read back)"
+        ),
+    )
+}
+
 /// Sets the value and describes what the field holds afterwards.
 pub(crate) fn set_value_report(
     node: &crate::state::ElementNode,
     text: &str,
     edit: crate::semantic::ValueEdit,
 ) -> Result<String, String> {
-    let shown = |value: &str| -> String { value.chars().take(120).collect() };
     let written = semantic::set_value(node, text, edit)?;
     crate::delivery::observed(matches!(written, WrittenValue::Confirmed(_)));
     Ok(match written {
-        WrittenValue::Confirmed(value) => format!("Field now holds {:?}.", shown(&value)),
-        WrittenValue::Different(value) => format!(
-            "Input warning: the field reports {:?}, which is not the text that was set.",
-            shown(&value)
-        ),
+        WrittenValue::Confirmed(value) => {
+            let (value, rest) = quoted(&value);
+            format!("Field now holds {value}{rest}.")
+        }
+        WrittenValue::Different(value) => {
+            let (value, rest) = quoted(&value);
+            format!(
+                "Input warning: the field reports {value}{rest}, which is not the text that was \
+                 set."
+            )
+        }
         WrittenValue::Hidden => {
             "It is a password field, so the result was not read back.".to_string()
         }
@@ -385,7 +507,17 @@ pub(crate) fn type_at_report(
     let host = window::root_window_at(x, y);
     let field = host.and_then(|host| crate::native::window_at(host, x, y).ok());
     click_to_focus(x, y)?;
+    type_into_focused(field, text, caret_position, clear, press_enter)
+}
 
+/// [`type_at_report`] once `field` has the keyboard focus.
+fn type_into_focused(
+    field: Option<windows::Win32::Foundation::HWND>,
+    text: &str,
+    caret_position: CaretPosition,
+    clear: bool,
+    press_enter: bool,
+) -> Result<Option<String>, String> {
     match caret_position {
         CaretPosition::Start => input_sim::key_tap(VK_HOME.0, KEY_WAIT)?,
         CaretPosition::End => input_sim::key_tap(VK_END.0, KEY_WAIT)?,

@@ -118,6 +118,12 @@ impl Control {
         crate::win32_tree::window_text(self.window)
     }
 
+    /// The control's text to its end, however long it is, as far as it can be
+    /// read at once.
+    pub fn full_text(self) -> Option<String> {
+        crate::win32_tree::full_window_text(self.window).or_else(|| self.text())
+    }
+
     /// The list box, combo box or tab control an item belongs to: its parent, or
     /// the one above it for a list inside a combo box.
     pub fn around_item(automation: &IUIAutomation, item: &IUIAutomationElement) -> Option<Self> {
@@ -333,6 +339,12 @@ impl Control {
     /// Whether a combo box holds nothing but its items, with no text to edit.
     pub fn is_fixed_list(self) -> bool {
         self.style() & CBS_DROPDOWNLIST == CBS_DROPDOWNLIST && self.edit_child().is_none()
+    }
+
+    /// Whether a combo box has an item with exactly this text, ignoring case.
+    pub fn has_item(self, text: &str) -> Result<bool, String> {
+        let wide = wide(text);
+        Ok(self.send(CB_FINDSTRINGEXACT, usize::MAX, wide.as_ptr() as isize)? >= 0)
     }
 
     /// Selects a combo box's item by its exact text, ignoring case. Returns
@@ -655,6 +667,50 @@ pub(crate) fn thread_focus(window: HWND) -> Option<HWND> {
         .ok()
         .map(|_| info.hwndFocus)
         .filter(|focus| !focus.0.is_null())
+}
+
+/// Where on the screen the text caret of `window`'s thread is, if it shows one.
+pub(crate) fn thread_caret(window: HWND) -> Option<(i32, i32)> {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    if info.hwndCaret.0.is_null() {
+        return None;
+    }
+    let mut point = POINT {
+        x: info.rcCaret.left,
+        y: (info.rcCaret.top + info.rcCaret.bottom) / 2,
+    };
+    unsafe { ClientToScreen(info.hwndCaret, &mut point) }
+        .as_bool()
+        .then_some((point.x, point.y))
+}
+
+/// Whether `window` has a child window that is shown and takes input.
+pub(crate) fn has_usable_child(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, IsWindowVisible};
+    unsafe extern "system" fn look(child: HWND, found: LPARAM) -> windows::core::BOOL {
+        let usable =
+            unsafe { IsWindowVisible(child).as_bool() && IsWindowEnabled(child).as_bool() };
+        if usable {
+            unsafe { *(found.0 as *mut bool) = true };
+        }
+        (!usable).into()
+    }
+    let mut found = false;
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(window),
+            Some(look),
+            LPARAM(&mut found as *mut bool as isize),
+        )
+    };
+    found
 }
 
 /// Whether `window` itself shows a text caret, as a field that is typed into

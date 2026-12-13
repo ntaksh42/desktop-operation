@@ -162,6 +162,7 @@ impl App {
             timeout: Some(20.0),
             interval: Some(0.05),
             use_dom: None,
+            ..Default::default()
         });
         waited.unwrap_or_else(|error| panic!("{error}"));
     }
@@ -240,8 +241,8 @@ fn controls_work_while_their_window_stays_behind() {
     let message = click_at(button.center, ClickButton::Left).unwrap();
     assert!(message.contains("Press"), "{message}");
     app.wait("pressed 2");
-    let error = click_at(button.center, ClickButton::Right).unwrap_err();
-    assert!(error.contains("background mode"), "{error}");
+    let message = click_at(button.center, ClickButton::Right).unwrap();
+    assert!(message.contains("without the mouse"), "{message}");
 
     let check = app.id("checkbox", "Check");
     let message = act(check, ElementAction::Check).unwrap();
@@ -593,7 +594,7 @@ fn an_element_is_waited_for_or_refused_but_never_guessed() {
     // another automation id here.
     press(app.id("button", "Rebuild")).unwrap();
     let error = press(rebuilt).unwrap_err();
-    assert!(error.contains("Call Snapshot again"), "{error}");
+    assert!(error.contains("Call Snapshot"), "{error}");
     assert!(error.contains("Nothing was sent"), "{error}");
 
     let message = invoke_element::invoke_element(InvokeElementParams {
@@ -976,7 +977,7 @@ fn a_wait_holds_up_its_own_application_only() {
     let wait = json!({
         "element_id": printed_id(&text, "button", "Slow"),
         "wait_for": "pressed",
-        "wait_timeout": 1.5,
+        "wait_timeout": 0.5,
     });
     let press = json!({"element_id": printed_id(&text, "button", "Press")});
     server.start_tool(7, "InvokeElement", wait);
@@ -1007,7 +1008,7 @@ fn element_wait_matches_partial_names_in_a_background_window() {
         );
         assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
         assert!(
-            result_text(&reply).contains("element 'Rebuilt' found"),
+            result_text(&reply).contains("element \"Rebuilt\" found"),
             "{reply}"
         );
     }
@@ -1047,7 +1048,7 @@ fn element_wait_observes_a_button_enabled_after_it_starts() {
     arguments["timeout"] = json!(4);
     let enabled = server.call_tool(5, "WaitFor", arguments);
     assert_eq!(enabled["result"]["isError"], json!(false), "{enabled}");
-    assert!(result_text(&enabled).contains("enabled element 'Late target' found"));
+    assert!(result_text(&enabled).contains("enabled element \"Late target\" found"));
     app.assert_stayed_behind(Duration::ZERO);
 }
 

@@ -211,17 +211,17 @@ pub(crate) fn bring_forward(
 
 /// The sentence telling that `bring_forward` brought a window forward.
 pub(crate) fn brought_note(brought: Option<String>) -> String {
-    brought.map_or_else(String::new, |title| {
-        format!(" Brought {title:?} to the front first, so the input was not spent activating it.")
+    brought.map_or_else(String::new, |window| {
+        format!(" Brought {window:?} to the front first, so the input was not spent activating it.")
     })
 }
 
 /// Names an element in a message, with its id when it has one.
 pub(crate) fn describe_node(node: &state::ElementNode) -> String {
     if node.element_id == 0 {
-        format!("{} {:?}", node.control_type, node.name)
+        format!("{} {}", node.control_type, node.called())
     } else {
-        format!("element {} ({:?})", node.element_id, node.name)
+        format!("element {} ({})", node.element_id, node.called())
     }
 }
 
@@ -245,6 +245,22 @@ pub fn resolve_point_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unnamed_element_is_called_by_its_automation_id() {
+        let node = |name: &str, id: &str| state::ElementNode {
+            element_id: 7,
+            name: name.to_string(),
+            automation_id: id.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(describe_node(&node("", "search")), "element 7 (#search)");
+        assert_eq!(
+            describe_node(&node("Find", "search")),
+            "element 7 (\"Find\")"
+        );
+        assert_eq!(describe_node(&node("", "")), "element 7 (\"\")");
+    }
 
     #[test]
     fn owner_bounds_detect_a_moved_label() {

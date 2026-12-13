@@ -623,7 +623,8 @@ pub fn capture_window(handle: isize) -> Result<(image::RgbaImage, RECT, WindowCa
         let full_height = window_rect.bottom - window_rect.top;
         // PrintWindow waits for the window's thread to draw, which a window
         // that stopped answering never does.
-        let printed = if !crate::window::is_responding(handle, RESPONSE_WAIT) {
+        let answers = crate::window::is_responding(handle, RESPONSE_WAIT);
+        let printed = if !answers {
             Err("The window is not responding".to_string())
         } else {
             render_gdi(full_width, full_height, |hdc_mem, _| {
@@ -671,7 +672,31 @@ pub fn capture_window(handle: isize) -> Result<(image::RgbaImage, RECT, WindowCa
                 "{print_error}, and the window is not on the current desktop"
             ));
         }
+        // The region would show whatever is in front, as though it were this
+        // window. Looked at again afterwards, for one that came up meanwhile.
+        let uncovered = || {
+            let area = (bounds.left, bounds.top, bounds.right, bounds.bottom);
+            let Some(front) = crate::window::covering_window(handle, area) else {
+                return Ok(());
+            };
+            let front = crate::window::shown_name(front);
+            Err(if answers {
+                format!(
+                    "{print_error}, and {front:?} is in front of it, so no picture was taken: the \
+                     screen there shows the other window. Read it with Snapshot instead, or ask \
+                     the user to move {front:?} away."
+                )
+            } else {
+                format!(
+                    "The window is not responding now and {front:?} is in front of it, so no \
+                     picture was taken: the screen there shows the other window. It is busy, not \
+                     gone: take the Screenshot again in a few seconds, when it answers."
+                )
+            })
+        };
+        uncovered()?;
         let (image, backend) = capture_rect_with_backend(bounds, Backend::Auto)?;
+        uncovered()?;
         Ok((image, bounds, WindowCapture::ScreenRegion(backend)))
     }
 }

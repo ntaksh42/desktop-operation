@@ -445,7 +445,8 @@ impl Stall {
             processing: false,
             pictures: Vec::new(),
             text: format!(
-                "{} No dialog was found; Screenshot shows what the application is doing.",
+                "{} Whether a dialog is open could not be read in time; Screenshot shows what the \
+                 application is doing.",
                 lead(waited, sent)
             ),
             png: None,
@@ -464,20 +465,50 @@ impl Stall {
         headed: bool,
         open_before: &[isize],
     ) -> Self {
-        let dialogs = crate::win32_tree::dialogs(Duration::from_millis(700));
+        let mut dialogs = crate::win32_tree::dialogs(Duration::from_millis(700));
+        // Another application's dialog is not what this call waits for, unless
+        // the call is not known to involve any.
+        let elsewhere = if involved.is_empty() {
+            Vec::new()
+        } else {
+            let (own, others): (Vec<_>, Vec<_>) = dialogs
+                .into_iter()
+                .partition(|dialog| involved.contains(&dialog.pid));
+            dialogs = own;
+            others
+        };
         stall(call, dialogs.iter().map(|dialog| dialog.pid));
         if dialogs.is_empty() {
-            let Some(window) = involved
+            let (look, png) = involved
                 .iter()
                 .find_map(|&pid| crate::window::titled_windows_of(pid).into_iter().next())
-            else {
-                return Self::without_dialogs(waited, sent);
-            };
-            let (look, png) = picture(window.handle, &window.title, headed);
+                .map_or_else(
+                    || {
+                        let look = "Screenshot shows what the application is doing.";
+                        (look.to_string(), None)
+                    },
+                    |window| picture(window.handle, &window.title, headed),
+                );
+            // Windows were looked through, so this is known rather than unread.
+            let mut text = format!(
+                "{} The application shows no dialog: it is busy. {look}",
+                lead(waited, sent)
+            );
+            if !elsewhere.is_empty() {
+                let titles: Vec<String> = elsewhere
+                    .iter()
+                    .take(3)
+                    .map(|dialog| format!("{:?}", dialog.title))
+                    .collect();
+                text += &format!(
+                    " Other applications have dialogs open: {}.",
+                    titles.join(", ")
+                );
+            }
             return Self {
                 processing: false,
                 pictures: Vec::new(),
-                text: format!("{} No dialog was found. {look}", lead(waited, sent)),
+                text,
                 png,
                 sent,
             };
@@ -518,6 +549,9 @@ impl Stall {
                     .map(|button| format!("\"{button}\""))
                     .collect();
                 text.push_str(&format!(", with buttons {}", buttons.join(", ")));
+            }
+            if dialog.unread {
+                text.push_str(" (a part of it did not answer, so it may say more)");
             }
             text.push('.');
         }
@@ -619,6 +653,8 @@ mod tests {
             title: "変更の適用中".into(),
             text: String::new(),
             buttons: vec![],
+            progress: false,
+            unread: false,
         }];
         let sent = Some(Sent::Delivered);
         assert_eq!(

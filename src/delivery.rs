@@ -189,6 +189,37 @@ pub fn performed(performed: &crate::semantic::Performed) {
     observed(performed.state.is_some() || performed.blocked || !performed.opened.is_empty());
 }
 
+/// Runs one action of a call that takes several, and judges what became of
+/// that one alone. The call's own record counts it like any other.
+pub fn track_part(
+    part: impl FnOnce() -> Result<String, String>,
+) -> (Result<String, String>, Disposition) {
+    let Some(outer) = RECORD.with(|cell| cell.replace(Some(Record::default()))) else {
+        RECORD.with(|cell| cell.set(None));
+        return track(part);
+    };
+    struct Merge(Record);
+    impl Drop for Merge {
+        fn drop(&mut self) {
+            let part = RECORD.with(Cell::get).unwrap_or_default();
+            let mut whole = self.0;
+            whole.attempts += part.attempts;
+            whole.confirmed |= part.confirmed;
+            whole.unconfirmed |= part.unconfirmed;
+            if part.attempts > 0 {
+                whole.landed = part.landed;
+                whole.answered = part.answered;
+            }
+            RECORD.with(|cell| cell.set(Some(whole)));
+        }
+    }
+    let _merge = Merge(outer);
+    let result = part();
+    let record = RECORD.with(Cell::get).unwrap_or_default();
+    let disposition = Disposition::judge(&result, record);
+    (result, disposition)
+}
+
 /// Runs `tool` and judges what became of its input.
 pub fn track(
     tool: impl FnOnce() -> Result<String, String>,
@@ -282,6 +313,35 @@ mod tests {
             Err(format!("Completed 1 of 2 selections: Refused. {NOT_SENT}"))
         });
         assert_eq!(disposition, Disposition::PartiallyDelivered);
+    }
+
+    #[test]
+    fn a_part_is_judged_alone_and_counted_in_the_whole() {
+        let mut parts = Vec::new();
+        let whole = run(|| {
+            for confirmed in [true, false] {
+                let (result, disposition) = track_part(|| {
+                    attempt();
+                    observed(confirmed);
+                    Ok(String::new())
+                });
+                parts.push(disposition);
+                result?;
+            }
+            let (_, read) = track_part(|| Err(format!("No such window. {NOT_SENT}")));
+            parts.push(read);
+            assert_eq!(attempts(), 2);
+            Ok(String::new())
+        });
+        assert_eq!(
+            parts,
+            [
+                Disposition::DeliveredVerified,
+                Disposition::DeliveredUnverified,
+                Disposition::NotDelivered
+            ]
+        );
+        assert_eq!(whole, Disposition::DeliveredUnverified);
     }
 
     #[test]

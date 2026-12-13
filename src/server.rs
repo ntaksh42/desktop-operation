@@ -53,6 +53,7 @@ use crate::tools::snapshot::{self, SnapshotParams};
 use crate::tools::typing::{self, TypeParams};
 use crate::tools::wait::{self, WaitParams};
 use crate::tools::wait_for::{self, WaitForParams};
+use crate::window_search;
 
 macro_rules! begin_tool {
     ($name:literal) => {
@@ -146,7 +147,7 @@ fn act_tracked<T>(
     tool: impl FnOnce(T) -> Result<String, String>,
 ) -> (Result<String, String>, Disposition) {
     params
-        .run(|params| delivery::track(|| tool(params)))
+        .run(|params| delivery::track(|| window_search::noting(|| tool(params))))
         .unwrap_or_else(|error| (Err(error), Disposition::NotDelivered))
 }
 
@@ -252,9 +253,19 @@ impl DesktopOperationServer {
         // A wait the caller asked for can be for a dialog.
         let early = (!waits).then_some(DIALOG_GRACE);
         let outcome = match deadline::run_watched(limit, early, move || {
-            params
-                .run(invoke_element::act)
-                .map(|acted| acted.map_or_else(|refused| refused, invoke_element::Acted::observe))
+            window_search::with_notes(
+                || {
+                    params.run(invoke_element::act).map(|acted| {
+                        acted.map_or_else(|refused| refused, invoke_element::Acted::observe)
+                    })
+                },
+                |outcome, notes| {
+                    if let Ok(outcome) = outcome {
+                        outcome.message.push('\n');
+                        outcome.message.push_str(notes);
+                    }
+                },
+            )
         })
         .await
         {
@@ -335,7 +346,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "WaitFor",
-        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/window_open/element_exists/element_enabled/focused_element (aliases: text/gone/window/open/element/enabled/focused). active_window waits for a window in front; window_open for one that is open, in front or not, such as a dialog opened behind the user's window. text is the target to match (casefold substring). window_name names the window to look in (pid:<id> plus optional title is supported), which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
+        description = "Checks the desktop (no screenshot) until a condition is met or timeout elapses. condition: text_exists/text_gone/active_window/window_open/window_closed/element_exists/element_enabled/focused_element (aliases: text/gone/window/open/closed/element/enabled/focused). active_window waits for a window in front; window_open for one that is open, in front or not, such as a dialog opened behind the user's window; window_closed until it is gone, when a click on its OK does not prove that. text is the target to match: a part of the name, case ignored. exact=true asks for a window's whole title, so that \"Export\" is not met by \"Export - Options\". automation_id names a control by its automation id, in whole; text matches a name or value only, never an id. window_name names the window to look in (pid:<id> plus optional title is supported), which need not be in front; without it the foreground window is used. Element waits use UI Automation notifications when available and recheck periodically. timeout defaults to 10s (max 120s). interval defaults to 0.1s (max 5s). Returns an error on timeout.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn wait_for_tool(
@@ -349,15 +360,18 @@ impl DesktopOperationServer {
         // dialog it brings up ends the wait with the dialog described.
         let reads_window = !matches!(
             params.condition.trim().to_lowercase().as_str(),
-            "active_window" | "window" | "window_open" | "open"
+            "active_window" | "window" | "window_open" | "open" | "window_closed" | "closed"
         );
         let early = reads_window.then_some(DIALOG_GRACE);
-        let result =
-            match deadline::run_watched(limit, early, move || wait_for::wait_for(params)).await {
-                Outcome::Done(result) => result,
-                Outcome::Panicked(error) => Err(format!("WaitFor tool panicked: {error}")),
-                Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
-            };
+        let result = match deadline::run_watched(limit, early, move || {
+            window_search::noting(|| wait_for::wait_for(params))
+        })
+        .await
+        {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("WaitFor tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         as_call_result(result, audit)
     }
 
@@ -413,7 +427,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Type",
-        description = "Enters text into a field by loc ([x, y]), Snapshot id (label), or find/role with an optional window. Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; press_enter then posts a click and Enter to that point. Where UI Automation cannot write the field and loc is given, a click and the characters are posted to the window at that point instead (no clear). With headed=true the field is clicked and typed into, and caret_position 'idle' (where the click lands) and 'end' then tell apart; into a grid, one text fills several cells: start at the first and put the key that moves on between entries (\"Name\\nBOOL\\n\"), each is in its cell and taken before the next is typed, so no waits are needed between them. Provide one target."
+        description = "Enters text into a field by loc ([x, y]), Snapshot id (label), or find/role with an optional window. Set clear=True to replace existing text, False to append. caret_position 'start' prepends. Without headed=true the text is set through UI Automation, with no keyboard input or focus, and read back, a combo box picks the item with that text, and a slider moves to that number; press_enter then posts a click and Enter to that point. Where UI Automation cannot write the field and loc is given, a click and the characters are posted to the window at that point instead (no clear). With headed=true the field is clicked and typed into, and caret_position 'idle' (where the click lands) and 'end' then tell apart; into a grid, one text fills several cells: start at the first and put the key that moves on between entries (\"Name\\nBOOL\\n\"), each is in its cell and taken before the next is typed, so no waits are needed between them, and without a target it types into what has the keyboard focus, such as an input box an action just opened. Otherwise provide one target."
     )]
     async fn type_tool(
         &self,
@@ -427,7 +441,7 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Scroll",
-        description = "Scrolls a target by loc ([x, y]), Snapshot id (label), or find/role with an optional window. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 is about 3 lines). Without headed=true it goes through UI Automation and reports the position reached; with it, the mouse wheel is turned, at the current mouse position when no target is given, optionally with modifier (shift/ctrl/alt/win) held."
+        description = "Scrolls a target by loc ([x, y]), Snapshot id (label), or find/role with an optional window. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 is about 3 lines). Without headed=true it goes through UI Automation and reports the position reached, or where that cannot scroll (a canvas the application draws) posts the wheel to the window and tells whether its picture changed; some applications take only a real wheel, which needs headed=true. With it, the mouse wheel is turned, at the current mouse position when no target is given, optionally with modifier (shift/ctrl/alt/win) held."
     )]
     async fn scroll(
         &self,
@@ -600,7 +614,18 @@ impl DesktopOperationServer {
         if let Err(error) = screenshot::validate_params(&params) {
             return as_call_result(Err(error), audit);
         }
-        let result = match deadline::run(BASE_LIMIT, move || screenshot::screenshot(&params)).await
+        let result = match deadline::run(BASE_LIMIT, move || {
+            window_search::with_notes(
+                || screenshot::screenshot(&params),
+                |result, notes| {
+                    if let Ok(output) = result {
+                        output.text.push('\n');
+                        output.text.push_str(notes);
+                    }
+                },
+            )
+        })
+        .await
         {
             Outcome::Done(result) => result,
             Outcome::Panicked(error) => Err(format!("Screenshot tool panicked: {error}")),
@@ -613,7 +638,8 @@ impl DesktopOperationServer {
                 ContentBlock::image(BASE64.encode(output.image_bytes), output.mime_type),
             ])),
             Err(e) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "Error capturing screenshot: {e}. Please try again."
+                "Error capturing screenshot: {}. Please try again.",
+                e.trim_end_matches('.')
             ))])),
         }
     }
@@ -659,12 +685,23 @@ impl DesktopOperationServer {
         // answers until it is answered; report it after the grace instead of
         // waiting out the scan budget.
         let early = Some(DIALOG_GRACE);
-        let result =
-            match deadline::run_watched(limit, early, move || snapshot::snapshot(&params)).await {
-                Outcome::Done(result) => result,
-                Outcome::Panicked(error) => Err(format!("Snapshot tool panicked: {error}")),
-                Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
-            };
+        let result = match deadline::run_watched(limit, early, move || {
+            window_search::with_notes(
+                || snapshot::snapshot(&params),
+                |result, notes| {
+                    if let Ok(output) = result {
+                        output.text.push('\n');
+                        output.text.push_str(notes);
+                    }
+                },
+            )
+        })
+        .await
+        {
+            Outcome::Done(result) => result,
+            Outcome::Panicked(error) => Err(format!("Snapshot tool panicked: {error}")),
+            Outcome::TimedOut(stall) => return timed_out(stall, None, audit),
+        };
         audit.finish(result.is_ok());
         match result {
             Ok(output) => {
@@ -750,26 +787,35 @@ impl DesktopOperationServer {
     )]
     async fn power_shell(
         &self,
-        Parameters(PowerShellParams { command, timeout }): Parameters<PowerShellParams>,
+        Parameters(PowerShellParams {
+            command,
+            timeout,
+            cwd,
+        }): Parameters<PowerShellParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("PowerShell");
-        let message = tokio::task::spawn_blocking(move || shell::powershell(&command, timeout))
-            .await
-            .unwrap_or_else(|e| format!("Response: Command execution failed: {e}\nStatus Code: 1"));
+        let message = tokio::task::spawn_blocking(move || {
+            shell::powershell(&command, timeout, cwd.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| format!("Response: Command execution failed: {e}\nStatus Code: 1"));
         audit.finish(shell::response_succeeded(&message));
         Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
     }
 
     #[tool(
         name = "App",
-        description = "Open/start/launch applications and manage windows. Four modes: 'launch' (opens an application by Start Menu name and waits for its window), 'launch_executable' (launches one executable path with separated argv and optional cwd), 'resize' (adjusts a named or active window; a minimized one is restored first without coming to the front, which is how to read it, since a minimized window exposes almost nothing), and 'switch' (brings a specific window into focus; needs headed=true, and is not needed for the other tools, which work on windows in the background). A launched window opens behind the user's unless headed=true. Set snapshot=true (launch/switch/resize) to get the window's Snapshot, element ids included, in the same response instead of calling Snapshot next."
+        description = "Open/start/launch applications and manage windows. Modes: 'launch' (opens an application by Start Menu name and waits for its window), 'launch_executable' (launches one executable, by path or by a name on the PATH, with separated argv and optional cwd, and waits for its window), 'resize' (adjusts a named or active window; a minimized one is restored first without coming to the front, which is how to read it, since a minimized window exposes almost nothing), 'close' (asks the named window to close as its close button does, and answers with the dialog when it asks whether to save; use it rather than Process kill, which loses unsaved work), 'minimize', 'maximize' and 'restore' (a named or active window, without bringing it to the front), and 'switch' (brings a specific window into focus; needs headed=true, and is not needed for the other tools, which work on windows in the background). A launched window opens behind the user's unless headed=true. Set snapshot=true to get the window's Snapshot, element ids included, in the same response instead of calling Snapshot next."
     )]
     async fn app(
         &self,
         Parameters(params): Parameters<Headed<AppParams>>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("App");
-        let limit = if matches!(params.params.mode, app::AppMode::Launch) {
+        let limit = if matches!(
+            params.params.mode,
+            app::AppMode::Launch | app::AppMode::LaunchExecutable
+        ) {
             BASE_LIMIT + app::LAUNCH_WAIT
         } else {
             BASE_LIMIT
@@ -802,29 +848,19 @@ impl DesktopOperationServer {
 
     #[tool(
         name = "Notification",
-        description = "Sends a Windows toast notification with a title and message."
+        description = "Windows toast notifications. mode=\"send\" (default) shows one with title and message; mode=\"list\" reads the ones now in the notification center: time, application, text."
     )]
     async fn notification(
         &self,
-        Parameters(NotificationParams {
-            title,
-            message,
-            app_id,
-        }): Parameters<NotificationParams>,
+        Parameters(params): Parameters<NotificationParams>,
     ) -> Result<CallToolResult, McpError> {
         let audit = begin_tool!("Notification");
-        let result = match tokio::task::spawn_blocking(move || {
-            notification::send_notification(&title, &message, &app_id)
-        })
-        .await
-        {
-            Ok(message) => message,
-            Err(error) => {
-                return as_call_result(Err(format!("Notification tool panicked: {error}")), audit);
-            }
-        };
-        audit.finish(text_succeeded(&result));
-        Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
+        let result =
+            match tokio::task::spawn_blocking(move || notification::notification(params)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("Notification tool panicked: {error}")),
+            };
+        as_call_result(result, audit)
     }
 
     #[tool(

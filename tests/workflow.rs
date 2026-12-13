@@ -91,6 +91,7 @@ fn a_capture_then_act_loop_holds_together() {
         timeout: Some(5.0),
         interval: Some(0.25),
         use_dom: None,
+        ..Default::default()
     })
     .expect("WaitFor did not find the button");
 

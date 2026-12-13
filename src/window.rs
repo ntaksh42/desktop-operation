@@ -190,6 +190,15 @@ impl SnapshotWindow {
 }
 
 fn process_executable_name(pid: u32) -> Option<String> {
+    let path = process_path(pid)?;
+    std::path::Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_ascii_lowercase())
+}
+
+/// The full path of the program process `pid` runs.
+pub(crate) fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         // `QueryFullProcessImageNameW` reports the length it needs, so start
@@ -213,10 +222,7 @@ fn process_executable_name(pid: u32) -> Option<String> {
             buffer.resize(buffer.len() * 4, 0);
         };
         let _ = CloseHandle(process);
-        std::path::Path::new(&name?)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.to_ascii_lowercase())
+        name
     }
 }
 
@@ -229,7 +235,8 @@ unsafe extern "system" fn enum_snapshot_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
             return true.into();
         }
         let class_name = window_class_name(hwnd);
-        if class_name == GHOST_CLASS {
+        // The shadow under a menu or list is a window with nothing in it.
+        if class_name == GHOST_CLASS || class_name == "SysShadow" {
             return true.into();
         }
         let mut pid = 0u32;
@@ -483,60 +490,65 @@ pub(crate) fn pid_target<'a, T>(
     }
 }
 
-/// Finds one fuzzy-name match, refusing to act when equally good windows exist.
+/// Finds the window `name` names among those of every virtual desktop.
+/// `None` when there is none; see [`require_by_name`] for an error that says
+/// which ones there are.
 pub fn find_by_name(name: &str) -> Result<Option<WindowInfo>, String> {
-    let found = find_in_windows_by_name(name, &list_windows()).map(|window| window.cloned())?;
-    if let Some(window) = &found {
-        crate::deadline::involve(window.pid);
+    match require_by_name(name) {
+        Err(error) if error.starts_with(crate::window_search::NOT_FOUND) => Ok(None),
+        found => found.map(Some),
     }
-    Ok(found)
 }
 
-fn find_in_windows_by_name<'a>(
-    name: &str,
-    windows: &'a [WindowInfo],
-) -> Result<Option<&'a WindowInfo>, String> {
-    if let Some((pid, title)) = pid_query(name)? {
-        return pid_target(
-            pid,
-            title,
-            windows.iter().map(|w| (w, w.pid, w.title.as_str())),
-        );
-    }
-    let query = name.to_lowercase();
-    let query_len = query.chars().count();
-    let mut best: Option<(&WindowInfo, f64, f64)> = None;
-    let mut ambiguous = false;
-    for window in windows {
-        let title = window.title.to_lowercase();
-        let whole = crate::fuzzy::ratio(&query, &title);
-        let score = if query_len <= title.chars().count() {
-            whole.max(crate::fuzzy::partial_ratio(&query, &title))
-        } else {
-            whole
-        };
-        if score < 70.0 {
-            continue;
-        }
-        match best {
-            None => best = Some((window, score, whole)),
-            Some((_, best_score, best_whole))
-                if score > best_score || (score == best_score && whole > best_whole) =>
-            {
-                best = Some((window, score, whole));
-                ambiguous = false;
-            }
-            Some((_, best_score, best_whole)) if score == best_score && whole == best_whole => {
-                ambiguous = true;
-            }
-            _ => {}
-        }
-    }
-    if ambiguous {
-        return Err(format!("Window query is ambiguous: {name}"));
-    }
-    Ok(best.map(|(window, _, _)| window))
+/// [`find_by_name`] with an error that suggests other names when no window has
+/// this one.
+pub(crate) fn require_by_name(name: &str) -> Result<WindowInfo, String> {
+    let windows: Vec<SnapshotWindow> = list_windows()
+        .into_iter()
+        .map(|window| {
+            let class = window_class_name(HWND(window.handle as *mut _));
+            SnapshotWindow::new(window.handle, window.title, class, window.pid)
+        })
+        .collect();
+    crate::window_search::find(name, &windows).map(|window| WindowInfo {
+        handle: window.handle,
+        title: window.title.clone(),
+        pid: window.pid,
+    })
 }
+
+/// Whether a window of this class is part of the shell, not an application's.
+pub(crate) fn is_shell(class_name: &str) -> bool {
+    EXCLUDED_CLASSES.contains(&class_name) || class_name == "Shell_SecondaryTrayWnd"
+}
+
+/// The process whose content the frame of a packaged app shows.
+pub(crate) fn framed_process(frame: isize) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    let class: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
+    let core = unsafe {
+        FindWindowExW(
+            Some(HWND(frame as *mut _)),
+            None,
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+        )
+    }
+    .ok()?;
+    Some(process_id(core.0 as isize)).filter(|&pid| pid != 0)
+}
+
+/// What to call a captionless popup without a title: the window it is over.
+pub(crate) fn popup_name(handle: isize) -> Option<String> {
+    if !is_captionless_popup(handle) {
+        return None;
+    }
+    let owner = window_title(HWND(owner_of(handle)? as *mut _));
+    (!owner.trim().is_empty()).then(|| format!("{POPUP_OVER}{owner:?}"))
+}
+
+/// How the name of a window without a title of its own, a popup, begins.
+pub(crate) const POPUP_OVER: &str = "popup over ";
 
 /// Returns the current foreground (active) top-level window, if any.
 /// Used by `App` `resize` mode when no `name` is given.
@@ -812,7 +824,24 @@ pub(crate) fn bring_forward_for_click(x: i32, y: i32, owner: Option<isize>) -> O
     while root_window(foreground_handle()) != target && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
-    (root_window(foreground_handle()) == target).then(|| window_title(HWND(target as *mut _)))
+    (root_window(foreground_handle()) == target).then(|| shown_name(target))
+}
+
+/// What to call a window in a message: its title, or else whose popup it is or
+/// what class it has.
+pub(crate) fn shown_name(handle: isize) -> String {
+    let hwnd = HWND(handle as *mut _);
+    let title = window_title(hwnd);
+    if !title.trim().is_empty() {
+        return title;
+    }
+    owner_of(handle)
+        .map(|owner| window_title(HWND(owner as *mut _)))
+        .filter(|owner| !owner.trim().is_empty())
+        .map_or_else(
+            || format!("untitled window of class {}", window_class_name(hwnd)),
+            |owner| format!("untitled window over {owner}"),
+        )
 }
 
 /// Whether `window` is a menu or a drop-down list: a window without a caption
@@ -855,6 +884,32 @@ pub(crate) fn is_captionless_popup(window: isize) -> bool {
 pub fn root_window_at(x: i32, y: i32) -> Option<isize> {
     let hit = unsafe { WindowFromPoint(POINT { x, y }) };
     (!hit.0.is_null()).then(|| root_window(hit.0 as isize))
+}
+
+/// How many points across and down are looked at for a window in front.
+const COVER_POINTS: i32 = 24;
+
+/// A window of another process drawn over `area` (left, top, right, bottom),
+/// which `handle` takes up. The picture Windows itself shows of a window that
+/// stopped answering is that window.
+pub(crate) fn covering_window(handle: isize, area: (i32, i32, i32, i32)) -> Option<isize> {
+    let (left, top, right, bottom) = area;
+    let pid = process_id(handle);
+    let mut cleared: Vec<isize> = vec![root_window(handle)];
+    for row in 0..COVER_POINTS {
+        for column in 0..COVER_POINTS {
+            let x = left + (right - left) * (2 * column + 1) / (2 * COVER_POINTS);
+            let y = top + (bottom - top) * (2 * row + 1) / (2 * COVER_POINTS);
+            let Some(hit) = root_window_at(x, y).filter(|hit| !cleared.contains(hit)) else {
+                continue;
+            };
+            if process_id(hit) != pid && window_class_name(HWND(hit as *mut _)) != GHOST_CLASS {
+                return Some(hit);
+            }
+            cleared.push(hit);
+        }
+    }
+    None
 }
 
 /// The top-level window `handle` now belongs to — itself, unless it has been
@@ -965,53 +1020,6 @@ pub fn wait_for_window(
 // owns. The tests that lived here derived their geometry from whatever window
 // happened to be in the foreground and returned early when there was none, so
 // they asserted nothing on a headless CI runner while still reporting success.
-#[cfg(test)]
-mod name_match_tests {
-    use super::*;
-
-    fn candidate(handle: isize, title: &str) -> WindowInfo {
-        WindowInfo {
-            handle,
-            title: title.to_string(),
-            pid: handle as u32,
-        }
-    }
-
-    #[test]
-    fn equally_good_windows_are_ambiguous() {
-        let windows = [candidate(1, "Gmail - Edge"), candidate(2, "Gmail - Edge")];
-        assert!(
-            find_in_windows_by_name("Gmail", &windows)
-                .unwrap_err()
-                .contains("ambiguous")
-        );
-    }
-
-    #[test]
-    fn an_exact_name_beats_a_longer_partial_match() {
-        let windows = [candidate(1, "Untitled - Paint"), candidate(2, "Paint")];
-        assert_eq!(
-            find_in_windows_by_name("Paint", &windows)
-                .unwrap()
-                .unwrap()
-                .handle,
-            2
-        );
-    }
-
-    #[test]
-    fn a_shorter_title_does_not_steal_a_longer_query() {
-        let windows = [candidate(1, "Claude"), candidate(2, "Claude Settings")];
-        assert_eq!(
-            find_in_windows_by_name("Claude Settings", &windows)
-                .unwrap()
-                .unwrap()
-                .handle,
-            2
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

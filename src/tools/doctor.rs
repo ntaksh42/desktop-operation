@@ -20,7 +20,7 @@ fn window_capture(query: &str) -> Result<String, String> {
         return Err("Specify a non-empty window title or pid".into());
     }
     let windows = crate::window::list_snapshot_windows();
-    let target = super::snapshot::find_window(query, &windows)?;
+    let target = crate::window_search::find(query, &windows)?;
     let (image, _, method) = capture::capture_window_bounded(target.handle)?;
     if capture::is_blank(&image) {
         return Err("Window capture returned a blank frame".into());
