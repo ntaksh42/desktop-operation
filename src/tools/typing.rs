@@ -258,8 +258,9 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
         Ok((node, value)) => {
             if !press_enter {
                 let mut message = format!(
-                    "Typed into {} (background mode). {value}",
-                    describe_node(&node)
+                    "Typed into {} (background mode). {value}{}",
+                    describe_node(&node),
+                    what_is_not_known(&node, &params.text)
                 );
                 if let Some(before) = baseline {
                     let after =
@@ -322,6 +323,35 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
          Look before repeating it.",
         point.0, point.1, params.text
     ))
+}
+
+/// What reading a field back leaves open: many applications check or apply
+/// what a field holds only once it is left or Enter is pressed, and refuse a
+/// number out of range only then. Empty for fields that apply at once.
+fn what_is_not_known(node: &crate::state::ElementNode, text: &str) -> String {
+    if !matches!(node.control_type.as_str(), "edit" | "spinner") {
+        return String::new();
+    }
+    let control = semantic::edit_control(node);
+    if control.is_some_and(crate::native::Control::is_multi_line) {
+        return String::new();
+    }
+    let mut note = " Only the field's text was read back: the application may check or apply it \
+                    later, when the field is left or Enter is pressed."
+        .to_string();
+    if let Some((minimum, maximum)) = control.and_then(|control| control.number_range()) {
+        note += &format!(" Its up and down buttons go from {minimum} to {maximum}");
+        let outside = text
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|number| !(f64::from(minimum)..=f64::from(maximum)).contains(&number));
+        note += if outside {
+            ", which the number typed is outside of."
+        } else {
+            "."
+        };
+    }
+    note
 }
 
 /// Focuses what is at the screen point by a posted click, then posts `text`

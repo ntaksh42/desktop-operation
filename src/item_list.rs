@@ -40,6 +40,8 @@ pub(crate) struct Item {
     pub index: usize,
     pub text: String,
     pub selected: bool,
+    /// The state of its check box, when it is drawn with one.
+    pub check: Option<&'static str>,
     pub rect: RECT,
 }
 
@@ -64,6 +66,7 @@ pub(crate) fn shown_items(window: HWND, limit: usize) -> Vec<Item> {
         ),
         None => return Vec::new(),
     };
+    let checks = Checks::of(window);
     (first..count.max(0) as usize)
         .take(limit)
         .map_while(|index| {
@@ -76,10 +79,101 @@ pub(crate) fn shown_items(window: HWND, limit: usize) -> Vec<Item> {
                 index,
                 text: text(window, index)?,
                 selected: is_selected(window, index) == Some(true),
+                check: checks.as_ref().and_then(|checks| checks.state(index)),
                 rect,
             })
         })
         .collect()
+}
+
+/// The check boxes of a list box whose application draws its items. The list
+/// box itself knows nothing of them; an application that tells Active
+/// Accessibility of them gives each item the role of a check box.
+struct Checks(windows::Win32::UI::Accessibility::IAccessible);
+
+impl Checks {
+    fn of(window: HWND) -> Option<Self> {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+        use windows::Win32::UI::WindowsAndMessaging::OBJID_CLIENT;
+        use windows::core::Interface;
+        let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as i32;
+        if kind_of(window)? != Kind::ListBox || style & LBS_OWNERDRAW == 0 {
+            return None;
+        }
+        // A window that stopped answering would hold the calls below.
+        send(window, LB_GETCOUNT, 0, 0)?;
+        unsafe {
+            // Already set up on this thread, either way is fine.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut raw = std::ptr::null_mut();
+            AccessibleObjectFromWindow(window, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut raw)
+                .ok()?;
+            (!raw.is_null()).then(|| Self(IAccessible::from_raw(raw)))
+        }
+    }
+
+    fn state(&self, index: usize) -> Option<&'static str> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{IAccessible, ROLE_SYSTEM_CHECKBUTTON};
+        use windows::core::Interface;
+        const STATE_SYSTEM_CHECKED: i32 = 0x10;
+        const STATE_SYSTEM_MIXED: i32 = 0x20;
+        // Children are counted from one.
+        let child = VARIANT::from(i32::try_from(index).ok()? + 1);
+        unsafe {
+            // An item can be an object of its own, or a number in its list.
+            let (item, me) = match self.0.get_accChild(&child) {
+                Ok(item) => (item.cast::<IAccessible>().ok()?, VARIANT::from(0i32)),
+                Err(_) => (self.0.clone(), child),
+            };
+            let role = i32::try_from(&item.get_accRole(&me).ok()?).ok()?;
+            if role as u32 != ROLE_SYSTEM_CHECKBUTTON {
+                return None;
+            }
+            let state = i32::try_from(&item.get_accState(&me).ok()?).ok()?;
+            Some(if state & STATE_SYSTEM_MIXED != 0 {
+                "partly checked"
+            } else if state & STATE_SYSTEM_CHECKED != 0 {
+                "checked"
+            } else {
+                "unchecked"
+            })
+        }
+    }
+}
+
+/// What reading the list box `window` leaves out: the items out of view, and
+/// what its application draws in them beside their texts. `None` when the
+/// items read are all it shows.
+pub(crate) fn left_out(window: HWND) -> Option<String> {
+    let control = Control::from_window(window.0 as isize)?;
+    if control.kind != Kind::ListBox || control.combo_box().is_some() {
+        return None;
+    }
+    let count = send(window, LB_GETCOUNT, 0, 0)? as isize;
+    let count = usize::try_from(count).ok().filter(|&count| count > 0)?;
+    let shown = shown_items(window, count);
+    let mut said = Vec::new();
+    if shown.len() < count {
+        said.push(match (shown.first(), shown.last()) {
+            (Some(first), Some(last)) => format!(
+                "items {} to {} of {count} are in view and listed",
+                first.index + 1,
+                last.index + 1
+            ),
+            _ => format!("none of its {count} items gives a text"),
+        });
+    }
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as i32;
+    if style & LBS_OWNERDRAW != 0 && shown.iter().any(|item| item.check.is_none()) {
+        said.push(
+            "the application draws its items, and whether it draws a check box beside a text, \
+             and in which state, is not known"
+                .to_string(),
+        );
+    }
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// What item `index` says, `None` for one that is drawn without a text.
@@ -191,6 +285,10 @@ pub(crate) fn is_selected(window: HWND, index: usize) -> Option<bool> {
 pub(crate) fn select(window: HWND, index: usize, beside: bool) -> Result<(), String> {
     let silent = || "The control did not answer".to_string();
     let control = Control::from_window(window.0 as isize).ok_or("The control is gone")?;
+    // An item of an open drop-down list is chosen in its combo box.
+    if let Some(combo) = control.combo_box() {
+        return combo.choose_item(index);
+    }
     if control.kind == Kind::Tabs {
         // Unlike the message that only moves the selection, this one tells
         // the application, which shows the page.
@@ -310,6 +408,40 @@ mod tests {
             assert_eq!(is_selected(window, 1), Some(true));
             assert_eq!(is_selected(window, 0), Some(false));
         }
+        // What the items read leave out is said.
+        let window = HWND(list as *mut _);
+        assert_eq!(left_out(window), None);
+        let more = "More\0".encode_utf16().collect::<Vec<_>>();
+        for _ in 0..30 {
+            send(window, 0x0180, 0, more.as_ptr() as isize);
+        }
+        let partly = left_out(window).unwrap();
+        assert!(
+            partly.starts_with("items 1 to ") && partly.contains("of 33"),
+            "{partly}"
+        );
+        assert!(!partly.contains("check box"), "{partly}");
+        let drawn = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("ListBox"),
+                w!(""),
+                WS_VISIBLE | WINDOW_STYLE((LBS_OWNERDRAW & 0x10 | LBS_HASSTRINGS) as u32),
+                700,
+                300,
+                200,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        send(drawn, 0x0180, 0, more.as_ptr() as isize);
+        let partly = left_out(drawn).unwrap();
+        assert!(partly.contains("check box"), "{partly}");
+        assert!(!partly.contains("in view"), "{partly}");
         // The controls are destroyed with the thread that owns them.
         let _ = send(HWND(top as *mut _), 0x0010, 0, 0);
     }

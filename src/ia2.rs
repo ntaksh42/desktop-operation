@@ -292,7 +292,8 @@ pub(crate) fn walk_firefox_with_deadline(
 
 /// XTPGrid exposes column headers and rows as dispatch children. Cells
 /// are simple, one-based MSAA children, not HWNDs or actionable elements.
-pub(crate) fn grid_rows(hwnd: HWND) -> Option<Vec<String>> {
+/// Each row comes with the part of the screen it says it takes, if any.
+pub(crate) fn grid_rows(hwnd: HWND) -> Option<Vec<(String, Option<RECT>)>> {
     use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_COLUMNHEADER, ROLE_SYSTEM_ROW};
     use windows::Win32::UI::WindowsAndMessaging::STATE_SYSTEM_PROTECTED;
     crate::uia::ensure_com_initialized().ok()?;
@@ -347,7 +348,17 @@ pub(crate) fn grid_rows(hwnd: HWND) -> Option<Vec<String>> {
                 if cells.iter().all(String::is_empty) {
                     return None;
                 }
-                rows.push(grid_line(&headers, &cells));
+                let (mut left, mut top, mut width, mut height) = (0, 0, 0, 0);
+                let place = item
+                    .accLocation(&mut left, &mut top, &mut width, &mut height, &variant_i4(0))
+                    .is_ok()
+                    .then_some(RECT {
+                        left,
+                        top,
+                        right: left + width,
+                        bottom: top + height,
+                    });
+                rows.push((grid_line(&headers, &cells), place));
             }
         }
     }

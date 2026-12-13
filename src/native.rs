@@ -121,7 +121,12 @@ impl Control {
     /// The control's text to its end, however long it is, as far as it can be
     /// read at once.
     pub fn full_text(self) -> Option<String> {
-        crate::win32_tree::full_window_text(self.window).or_else(|| self.text())
+        self.whole_text().or_else(|| self.text())
+    }
+
+    /// The control's text to its end, or `None` when not all of it was read.
+    pub fn whole_text(self) -> Option<String> {
+        crate::win32_tree::full_window_text(self.window)
     }
 
     /// The list box, combo box or tab control an item belongs to: its parent, or
@@ -143,7 +148,10 @@ impl Control {
     }
 
     /// The combo box whose drop-down list this is.
-    fn combo_box(self) -> Option<Self> {
+    pub fn combo_box(self) -> Option<Self> {
+        if !crate::win32_tree::class_name(self.window).eq_ignore_ascii_case("combolbox") {
+            return None;
+        }
         let mut info = COMBOBOXINFO {
             cbSize: size_of::<COMBOBOXINFO>() as u32,
             ..Default::default()
@@ -204,6 +212,48 @@ impl Control {
     /// Whether this is an edit control that takes no typing.
     pub fn is_read_only(self) -> bool {
         self.kind == Kind::Edit && self.style() & ES_READONLY != 0
+    }
+
+    /// Whether this is an edit control of several lines.
+    pub fn is_multi_line(self) -> bool {
+        self.kind == Kind::Edit && self.style() & ES_MULTILINE != 0
+    }
+
+    /// The lowest and highest number the up and down buttons attached to this
+    /// edit control (its up-down control) set. A range can be given the wrong
+    /// way round, for buttons that count down.
+    pub fn number_range(self) -> Option<(i32, i32)> {
+        const UDM_GETBUDDY: u32 = 0x046A;
+        const UDM_GETRANGE32: u32 = 0x0470;
+        let parent = unsafe { GetParent(self.window) }.ok()?;
+        let mut after = None;
+        // The fields of one form can each have their own.
+        for _ in 0..64 {
+            let buttons = unsafe {
+                FindWindowExW(
+                    Some(parent),
+                    after,
+                    windows::core::w!("msctls_updown32"),
+                    PCWSTR::null(),
+                )
+            }
+            .ok()
+            .filter(|found| !found.0.is_null())?;
+            after = Some(buttons);
+            if crate::win32_tree::send(buttons, UDM_GETBUDDY, 0, 0)? as isize
+                != self.window.0 as isize
+            {
+                continue;
+            }
+            let ends = crate::remote_buffer::RemoteBuffer::open(buttons, 8)?;
+            ends.ask(buttons, UDM_GETRANGE32, ends.address() as usize + 4)?;
+            let mut read = [0u8; 8];
+            ends.read(0, &mut read)?;
+            let [high, low] = [0, 4]
+                .map(|at| i32::from_le_bytes([read[at], read[at + 1], read[at + 2], read[at + 3]]));
+            return Some((low.min(high), low.max(high)));
+        }
+        None
     }
 
     fn style(self) -> i32 {
@@ -366,17 +416,23 @@ impl Control {
         if self.send(CB_GETCURSEL, 0, 0)? == index {
             return Ok(Some(false));
         }
-        if self.send(CB_SETCURSEL, index as usize, 0)? != index {
-            return Err(format!("The combo box did not take {text:?}. {NOT_SENT}"));
-        }
-        self.notify(CBN_SELENDOK)?;
-        self.notify(CBN_SELCHANGE)?;
-        // A person's choice closes the list it was made in.
+        self.choose_item(index as usize)?;
+        Ok(Some(true))
+    }
+
+    /// Selects a combo box's item `index`, as a person's choice does.
+    pub fn choose_item(self, index: usize) -> Result<(), String> {
+        // A person's choice closes the list it was made in. Closing it by
+        // message takes back what was chosen in it, so that comes first.
         if self.is_dropped_down().unwrap_or(false) {
             self.drop_down(false)
                 .map_err(|error| error.replace(NOT_SENT, MAYBE_SENT))?;
         }
-        Ok(Some(true))
+        if self.send(CB_SETCURSEL, index, 0)? != index as isize {
+            return Err(format!("The combo box did not take its item. {NOT_SENT}"));
+        }
+        self.notify(CBN_SELENDOK)?;
+        self.notify(CBN_SELCHANGE)
     }
 
     /// The texts of a combo box's items, the first `limit` of them. Items
@@ -426,6 +482,11 @@ pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), Strin
         return Err(format!("The window is gone. {NOT_SENT}"));
     }
     let target = double_click_target(host, x, y);
+    let (x, y) = if crate::list_view::is_list_view(target) {
+        crate::list_view::pressable_point(target, x, y)
+    } else {
+        (x, y)
+    };
     // Without this class style the window never gets a double-click message
     // and tells two presses apart itself, which posted ones cannot imitate.
     if unsafe { GetClassLongPtrW(target, GCL_STYLE) } as u32 & CS_DBLCLKS.0 == 0 {

@@ -114,7 +114,10 @@ impl ScanOptions {
 /// UI Automation one request at a time, so reading the owner as well can
 /// leave the named window unread when the time is up.
 fn related(named: &window::SnapshotWindow, candidate: &window::SnapshotWindow) -> bool {
-    crate::window_search::same_application(named, candidate)
+    // Windows of one class and other titles are taken for other documents; one
+    // the named window owns is its dialog.
+    (crate::window_search::same_application(named, candidate)
+        || named.pid == candidate.pid && window::owned_by(candidate.handle, named.handle))
         && !window::owned_by(named.handle, candidate.handle)
 }
 
@@ -151,6 +154,9 @@ fn select_scan_targets<'a>(
         application_windows.extend(windows.iter().filter(|candidate| {
             candidate.handle != best.handle
                 && (!scoped || candidate.pid == best.pid)
+                // Alone, a packaged app still needs the other half of its
+                // pair, which another process has.
+                && (!options.alone || candidate.pid != best.pid)
                 && related(best, candidate)
         }));
         return Ok(application_windows);
@@ -239,7 +245,7 @@ pub struct SnapshotParams {
         description = "Return only elements whose name or automation id contains this text (case-insensitive), instead of the full report. Offscreen Windows list rows are included by name without ids. Use InvokeElement with their exact names."
     )]
     pub find: Option<String>,
-    /// Read one matched edit in full. Requires find or role, without summary. Passwords stay hidden.
+    /// Read one matched edit or combobox in full. Requires find or role, without summary. Passwords stay hidden.
     pub full_value: Option<bool>,
     /// Let find also match what a control holds: a field's text, a choice, or
     /// a list row's other columns, offscreen native rows included.
@@ -256,8 +262,8 @@ pub struct SnapshotParams {
         description = "Return only element counts per window and control type, as a cheap first look before narrowing with find or role. Defaults to false."
     )]
     pub summary: Option<BoolOrString>,
-    /// From this server only: reads the window known by handle without the
-    /// rest of its application.
+    /// From this server only: reads the window without the rest of its
+    /// application.
     #[serde(skip)]
     #[doc(hidden)]
     pub alone: bool,
@@ -267,6 +273,28 @@ pub struct SnapshotParams {
 pub struct SnapshotOutput {
     pub text: String,
     pub png_bytes: Option<Vec<u8>>,
+}
+
+/// A window a capture did not read to the end, and why.
+#[derive(Debug, Clone)]
+pub struct UnreadWindow {
+    pub handle: isize,
+    pub name: String,
+    pub reason: &'static str,
+}
+
+impl UnreadWindow {
+    /// Whether it is `window`, or a dialog or list of it, so that what it
+    /// shows counts as what `window` shows.
+    pub(crate) fn belongs_to(&self, window: isize) -> bool {
+        self.handle == window
+            || window::owned_by(self.handle, window)
+            || window::is_captionless_popup(self.handle)
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        format!("{:?} {}", self.name, self.reason)
+    }
 }
 
 /// Internal capture result: the public [`SnapshotOutput`] plus the raw
@@ -295,6 +323,8 @@ pub struct SnapshotResult {
     /// Every window that was to be scanned was read to the end, so what is not
     /// listed is not there.
     pub complete: bool,
+    /// The windows that were not.
+    pub unread: Vec<UnreadWindow>,
     /// Every window was read to the end, except for controls of kinds that
     /// window messages cannot read in a window read through them. Those have
     /// no id to act on, so every control that can be acted on is listed.
@@ -852,6 +882,32 @@ fn element_center(el: &uia::RawElement, bounds: (i32, i32, i32, i32)) -> (i32, i
     (left + (right - left) / 2, top + (bottom - top) / 2)
 }
 
+/// Hides from `elements`, those of the window `handle`, what is in a window
+/// it owns: UI Automation lists a dialog inside the window behind it as well.
+fn leave_out_owned(
+    handle: isize,
+    windows: &[window::SnapshotWindow],
+    elements: &mut [uia::RawElement],
+) {
+    let owned: Vec<_> = windows
+        .iter()
+        .filter(|other| other.handle != handle && window::owned_by(other.handle, handle))
+        .map(|other| crate::win32_tree::rect_of(HWND(other.handle as *mut _)))
+        .collect();
+    let mut left_out = vec![false; elements.len()];
+    for index in 0..elements.len() {
+        let element = &elements[index];
+        left_out[index] = element.parent_index.is_some_and(|parent| left_out[parent])
+            || element.control_type == uia::WINDOW_CONTROL_TYPE && owned.contains(&element.rect);
+        if left_out[index] {
+            let element = &mut elements[index];
+            element.is_offscreen = true;
+            element.is_modal = false;
+            element.value.clear();
+        }
+    }
+}
+
 fn inside_rect(el: &uia::RawElement, bounds: &windows::Win32::Foundation::RECT) -> bool {
     el.rect.right > bounds.left
         && el.rect.left < bounds.right
@@ -1157,8 +1213,11 @@ fn capture_inner_with_format(
     let mut unread_areas: Vec<(i64, String)> = Vec::new();
     // Windows read through messages that show controls this cannot read.
     let mut win32_partial = false;
+    let mut unread: Vec<UnreadWindow> = Vec::new();
     // Where those are, largest first.
     let mut unlisted: Vec<(i64, String)> = Vec::new();
+    // Lists read through messages that show more than is listed.
+    let mut partial_lists: Vec<String> = Vec::new();
 
     if use_ui_tree && !walk_windows.is_empty() {
         // A whole-desktop sweep locates windows. Skip text-only nodes here;
@@ -1227,6 +1286,13 @@ fn capture_inner_with_format(
             ordered.into_iter().zip(walks).enumerate()
         {
             let hwnd = HWND(win.handle as *mut _);
+            let mut not_read = |reason| {
+                unread.push(UnreadWindow {
+                    handle: win.handle,
+                    name: window_name(win),
+                    reason,
+                });
+            };
             // Window messages give the whole window, whatever part was asked for.
             let within = part
                 .as_ref()
@@ -1236,6 +1302,7 @@ fn capture_inner_with_format(
                 WalkWindowResult::Success(result) => result,
                 WalkWindowResult::Partial(result) => {
                     uia_truncated = true;
+                    not_read("was read only in part before the time ran out");
                     result
                 }
                 WalkWindowResult::Win32(read) => {
@@ -1244,23 +1311,35 @@ fn capture_inner_with_format(
                     }
                     if window::is_enabled(win.handle) && !read.unlisted.is_empty() {
                         win32_partial = true;
+                        not_read("shows controls of kinds that cannot be read");
                         unlisted.extend(
                             read.unlisted
                                 .iter()
                                 .map(|(rect, class)| unlisted_area(rect, class)),
                         );
                     }
+                    partial_lists.extend(read.partial_lists.iter().map(|(rect, missing)| {
+                        format!(
+                            "\nList at ({},{}) size {}x{}: {missing}. Screenshot the window to see.",
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top
+                        )
+                    }));
                     (read.root, read.elements)
                 }
                 // A window can close while it is being read.
                 WalkWindowResult::Failed(error) => {
                     if window::exists(win.handle) {
+                        not_read("could not be read");
                         unreadable_windows.push(format!("{} ({error})", window_name(win)));
                     }
                     continue;
                 }
                 WalkWindowResult::Unresponsive => {
                     if window::exists(win.handle) {
+                        not_read("is not responding");
                         unresponsive_windows.push(window_name(win));
                     }
                     continue;
@@ -1268,6 +1347,7 @@ fn capture_inner_with_format(
                 // Windows are read in parallel, so later ones may have made it.
                 WalkWindowResult::DeadlineExceeded => {
                     uia_truncated = true;
+                    not_read("was not read before the time ran out");
                     continue;
                 }
             };
@@ -1290,6 +1370,9 @@ fn capture_inner_with_format(
             };
             if window_label.trim().contains("Overlay") {
                 continue;
+            }
+            if scan_options.alone && scan_options.window.is_some() {
+                leave_out_owned(win.handle, &walk_windows, &mut elements);
             }
             if scan_options.scope != SnapshotScope::All {
                 let area = part.as_ref().map(|part| {
@@ -1326,6 +1409,7 @@ fn capture_inner_with_format(
             });
             if nothing_usable {
                 if !crate::win::is_elevated() && crate::win::runs_at_higher_integrity(win.pid) {
+                    not_read("runs elevated, which hides what it shows");
                     blocked_windows.push(window_label);
                 }
                 continue;
@@ -1529,7 +1613,10 @@ fn capture_inner_with_format(
                 && let Ok(ia2_result) =
                     ia2::walk_firefox_with_deadline(hwnd, deadline, action_identities)
             {
-                ia2_truncated |= ia2_result.truncated;
+                if ia2_result.truncated {
+                    ia2_truncated = true;
+                    not_read("was read only in part before the time ran out");
+                }
                 if ia2_result.dom_bounds.as_ref().is_some_and(|bounds| {
                     selected_rect
                         .as_ref()
@@ -1627,6 +1714,7 @@ fn capture_inner_with_format(
             // dialog, which belongs to the window asked about.
             if page_missing && window_index == 0 && nodes().all(covered) {
                 hidden_page = Some(window_label.clone());
+                not_read("hides its page while it is covered");
             }
             if window_index > 0
                 && scan_options.scope != SnapshotScope::All
@@ -1776,6 +1864,7 @@ fn capture_inner_with_format(
             }
         }
     }
+    scan_notes.extend(partial_lists);
     if !unread_areas.is_empty() {
         unread_areas.sort_by_key(|area| std::cmp::Reverse(area.0));
         scan_notes += "\nNo text or controls exposed inside (empty, or drawn by the application; \
@@ -1977,6 +2066,7 @@ fn capture_inner_with_format(
             dom_scroll_percent,
             focused_window_title: foreground.as_ref().map(|w| w.title.clone()),
             complete,
+            unread,
             actionable_complete,
             window_titles: table_windows
                 .iter()
@@ -2029,6 +2119,7 @@ fn capture_inner_with_format(
             focused_window_title: foreground.as_ref().map(|w| w.title.clone()),
             window_titles: table_windows.iter().map(|w| w.title.clone()).collect(),
             complete,
+            unread,
             actionable_complete,
         });
     }
@@ -2150,6 +2241,7 @@ fn capture_inner_with_format(
         focused_window_title,
         window_titles,
         complete,
+        unread,
         actionable_complete,
     })
 }

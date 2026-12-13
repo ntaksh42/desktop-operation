@@ -31,8 +31,21 @@ pub(super) fn setting(node: &state::ElementNode) -> String {
 
 pub(super) fn setting_with_value(node: &state::ElementNode, full: bool) -> String {
     let mut text = String::new();
-    if !node.states.is_empty() {
-        text += &format!(", state={}", node.states.join("+"));
+    let states: Vec<_> = node
+        .states
+        .iter()
+        .copied()
+        // Said where the control's place is.
+        .filter(|state| {
+            ![
+                crate::win32_tree::ROW_NOT_IN_VIEW,
+                crate::win32_tree::ROW_UNPLACED,
+            ]
+            .contains(state)
+        })
+        .collect();
+    if !states.is_empty() {
+        text += &format!(", state={}", states.join("+"));
     }
     if let Some(percent) = node.scroll_position.vertical {
         text += &format!(", scroll={percent:.0}%");
@@ -41,9 +54,16 @@ pub(super) fn setting_with_value(node: &state::ElementNode, full: bool) -> Strin
         text += &format!(", scroll_x={percent:.0}%");
     }
     if full {
-        match crate::semantic::full_edit_value(node) {
-            Some(value) => text += &format!(", value={}", serde_json::Value::String(value)),
-            None => text += ", full value unavailable or protected",
+        use crate::semantic::FullValue;
+        match crate::semantic::full_value(node) {
+            FullValue::Text(value) => {
+                text += &format!(", value={}", serde_json::Value::String(value));
+            }
+            FullValue::Protected => text += ", value hidden (a protected field is never read)",
+            FullValue::Unavailable => {
+                text += &shown_value(&node.name, &node.value);
+                text += ", full value unavailable (the control did not give it)";
+            }
         }
     } else {
         text += &shown_value(&node.name, &node.value);
@@ -116,13 +136,29 @@ pub(crate) fn control_line(node: &state::ElementNode) -> String {
 
 pub(super) fn format_informative_line(node: &state::ElementNode) -> String {
     format!(
-        "({},{}) {} \"{}\"{}",
-        node.center.0,
-        node.center.1,
+        "{} {} \"{}\"{}",
+        place(node),
         node.control_type,
         display_name(&node.name),
         disabled_mark(node)
     )
+}
+
+/// Where a control is, for its line: its center, or for a grid's row that has
+/// no known place the area of the grid, which is not the row's.
+pub(super) fn place(node: &state::ElementNode) -> String {
+    use crate::win32_tree::{ROW_NOT_IN_VIEW, ROW_UNPLACED};
+    match node
+        .states
+        .iter()
+        .find(|state| [ROW_NOT_IN_VIEW, ROW_UNPLACED].contains(state))
+    {
+        Some(unplaced) => {
+            let (left, top, right, bottom) = node.bounding_box;
+            format!("({unplaced}; grid at {left},{top}-{right},{bottom})")
+        }
+        None => format!("({},{})", node.center.0, node.center.1),
+    }
 }
 
 pub(super) fn append_element_limit_note(

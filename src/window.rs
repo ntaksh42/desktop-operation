@@ -872,12 +872,20 @@ fn takes_click_where_it_is(window: isize) -> bool {
             && extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
 }
 
+/// Whether `window` has a title bar.
+pub(crate) fn has_caption(window: isize) -> bool {
+    let style = unsafe { GetWindowLongPtrW(HWND(window as *mut _), GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
 /// Whether `window` is a captionless popup, as a menu or drop-down is. Unlike
-/// [`is_popup`] it takes a popup no window owns, which some toolkits make.
+/// [`is_popup`] it takes a popup no window owns, which some toolkits make and
+/// the list of a standard combo box is.
 pub(crate) fn is_captionless_popup(window: isize) -> bool {
     let hwnd = HWND(window as *mut _);
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    style & WS_CAPTION.0 != WS_CAPTION.0 && (style & WS_POPUP.0 != 0 || is_popup(window))
+    style & WS_CAPTION.0 != WS_CAPTION.0
+        && (style & WS_POPUP.0 != 0 || is_popup(window) || window_class_name(hwnd) == "ComboLBox")
 }
 
 /// The top-level window a click at `(x, y)` would reach, if any.

@@ -93,6 +93,54 @@ fn candidate_line(node: &ElementNode) -> String {
     line
 }
 
+/// Which window each of several candidates is in, when they are not all in
+/// one, and whether another window covers it there.
+fn candidate_place(node: &ElementNode, candidates: &[&ElementNode]) -> String {
+    if candidates
+        .iter()
+        .all(|other| other.owner_handle == node.owner_handle)
+    {
+        return String::new();
+    }
+    let popup = window::is_captionless_popup(node.owner_handle);
+    let (x, y) = node.center;
+    format!(
+        " in {}{:?}{}",
+        if popup { "the open list or popup " } else { "" },
+        window::shown_name(node.owner_handle),
+        if window::is_point_occluded(x, y, node.owner_handle) {
+            " [covered]"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The one among `candidates` that is an item of an open drop-down list, when
+/// every other is the same item again: listed by the window the list belongs
+/// to, at the same place under the list.
+fn in_open_list<'a>(candidates: &[&'a ElementNode]) -> Option<&'a ElementNode> {
+    let mut in_popup = candidates
+        .iter()
+        .copied()
+        .filter(|node| window::is_captionless_popup(node.owner_handle));
+    let item = in_popup.next().filter(|_| in_popup.next().is_none())?;
+    let (left, top, right, bottom) = item.bounding_box;
+    candidates
+        .iter()
+        .filter(|node| node.element_id != item.element_id)
+        .all(|node| {
+            let (x, y) = node.center;
+            node.control_type == "listitem"
+                && item.control_type == "listitem"
+                && node.name == item.name
+                && window::process_id(node.owner_handle) == window::process_id(item.owner_handle)
+                && (left..right).contains(&x)
+                && (top..bottom).contains(&y)
+        })
+        .then_some(item)
+}
+
 /// The controls of a capture that tell where in a tree another one is.
 fn all_nodes(capture: &snapshot::SnapshotResult) -> Vec<&ElementNode> {
     capture
@@ -422,6 +470,7 @@ fn choose(
         // A window not read to the end can hold another control that fits,
         // or the one whose whole name is `find`.
         [only] if complete => Ok(only.element_id),
+        _ if complete && let Some(item) = in_open_list(fit) => Ok(item.element_id),
         [] if complete => Err(refuse("No control fits find and role".to_string())),
         [] => Err(refuse(
             "No control fits find and role in the part of the window read before the scan \
@@ -444,6 +493,7 @@ fn choose(
             for node in candidates.iter().take(MAX_LISTED_CANDIDATES) {
                 message += "\n  ";
                 message += &candidate_line(node);
+                message += &candidate_place(node, candidates);
                 message += &snapshot::branch_note(node, candidates, nodes);
             }
             let more = candidates.len().saturating_sub(MAX_LISTED_CANDIDATES);
@@ -787,6 +837,42 @@ fn menu_item(
     }
 }
 
+/// How long the last item of a menu path gets to open a menu of its own.
+const SUBMENU_PATIENCE: Duration = Duration::from_millis(600);
+
+/// The items of the menu that choosing `item` opened, when it opened one
+/// rather than carry out a command. Choosing one is left to the caller.
+fn opened_submenu(item: &ElementNode, shown_before: &[isize]) -> Option<String> {
+    let pid = window::process_id(item.owner_handle);
+    let mut popup = None;
+    poll_until(SUBMENU_PATIENCE, || {
+        popup = shown_popups(pid)
+            .into_iter()
+            .find(|&handle| is_popup_of(handle, item, shown_before));
+        // The menu closes when the item was a command.
+        popup.is_some() || !window::is_shown(item.owner_handle)
+    });
+    let capture = snapshot::capture_popup_with_ids(popup?).ok()?;
+    let items: Vec<_> = capture
+        .interactive_nodes
+        .iter()
+        .filter(|node| node.control_type == "menuitem")
+        .take(MAX_REPORTED_CONTROLS)
+        .map(|node| format!("\n  {}", snapshot::control_line(node)))
+        .collect();
+    snapshot::retain_observation(capture);
+    if items.is_empty() {
+        return None;
+    }
+    crate::delivery::seen_after_all();
+    Some(format!(
+        " {:?} is a menu of its own and is now open; none of its items was chosen. Choose one by \
+         id, or with its name at the end of the path:{}",
+        snapshot::display_name(&item.name),
+        items.concat()
+    ))
+}
+
 pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
     if window.trim().is_empty()
         || !(2..=10).contains(&path.len())
@@ -821,12 +907,20 @@ pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
                 ElementAction::Auto
             };
             let shown_before = shown_popups(window::process_id(item.owner_handle));
-            let message = invoke_element(InvokeElementParams {
+            let mut message = invoke_element(InvokeElementParams {
                 node: Some(Box::new(item.clone())),
                 action: Some(action),
                 report_text: Some(BoolOrString::Bool(false)),
                 ..Default::default()
             })?;
+            if level + 1 == path.len()
+                && item
+                    .supported_actions
+                    .contains(&SupportedAction::ExpandCollapse)
+                && let Some(items) = opened_submenu(&item, &shown_before)
+            {
+                message += &items;
+            }
             parent = Some((item, shown_before));
             Ok(message)
         });
@@ -864,6 +958,8 @@ pub struct Acted {
     owner_titles: Vec<(isize, String)>,
     /// Windows a menu item was chosen in: their closing is the menu closing.
     menu_owners: Vec<isize>,
+    /// Open drop-down lists an item was chosen in, each with its combo box.
+    drop_downs: Vec<(isize, Option<ElementNode>)>,
     /// The application's window behind the menu the last item was chosen in.
     menu_app: Option<MenuApp>,
     watches: Vec<OpenedWindows>,
@@ -928,6 +1024,32 @@ impl ClosureWatch {
             None
         }
     }
+}
+
+/// The combo box whose open list the popup `list` is, among the controls read
+/// last: the one the list is attached to, or else the only open one.
+fn combo_of_list(list: isize) -> Option<ElementNode> {
+    const NEAR: i32 = 8;
+    let (left, top, _, height) = window::get_window_rect(list)?;
+    let pid = window::process_id(list);
+    let state = state::combined_state()?;
+    let combos: Vec<_> = state
+        .interactive_nodes
+        .iter()
+        .filter(|node| {
+            node.control_type == "combobox" && window::process_id(node.owner_handle) == pid
+        })
+        .collect();
+    let attached = combos.iter().find(|combo| {
+        let (box_left, box_top, _, box_bottom) = combo.bounding_box;
+        (box_left - left).abs() <= NEAR
+            && ((top - box_bottom).abs() <= NEAR || (top + height - box_top).abs() <= NEAR)
+    });
+    let mut open = combos
+        .iter()
+        .filter(|combo| combo.states.contains(&"expanded"));
+    let only_open = open.next().filter(|_| open.next().is_none());
+    attached.or(only_open).map(|combo| (*combo).clone())
 }
 
 /// The application's window behind an open menu, as it was before one of the
@@ -1086,6 +1208,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut owners: Vec<(isize, u32)> = Vec::new();
     let mut owner_titles: Vec<(isize, String)> = Vec::new();
     let mut menu_owners: Vec<isize> = Vec::new();
+    let mut drop_downs = Vec::new();
     let mut menu_app = None;
     let mut watches: Vec<OpenedWindows> = Vec::new();
     let mut titles_before = Vec::new();
@@ -1125,6 +1248,12 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             && !menu_owners.contains(&owner)
         {
             menu_owners.push(owner);
+        }
+        if element.control_type == "listitem"
+            && window::is_captionless_popup(owner)
+            && !drop_downs.iter().any(|(known, _)| *known == owner)
+        {
+            drop_downs.push((owner, combo_of_list(owner)));
         }
         if text_poll_budget.is_some()
             && waits.is_empty()
@@ -1215,6 +1344,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         watches,
         owner_titles,
         menu_owners,
+        drop_downs,
         menu_app,
         before,
         titles_before,
@@ -1428,6 +1558,21 @@ impl Acted {
         }
         // Many applications open a window after the action returned.
         let opened = self.opened();
+        // A row that is selected now says nothing of what was to open.
+        if self.double_click_timing.is_some()
+            && opened.is_empty()
+            && self
+                .steps
+                .last()
+                .is_some_and(|step| step.sent == Delivery::Yes && !step.confirmed)
+        {
+            self.messages.push(
+                "Nothing was seen to open or change for the double-click itself; the row being \
+                 selected does not show that it did. Look at what it was to open before sending \
+                 it again."
+                    .to_string(),
+            );
+        }
         let unnamed: Vec<String> = opened
             .iter()
             .filter(|title| {
@@ -1465,7 +1610,23 @@ impl Acted {
             .find(|(handle, _)| *handle == window)
             .map(|(_, title)| title.trim())
             .unwrap_or_default();
-        if !title.is_empty() {
+        if let Some((_, combo)) = self.drop_downs.iter().find(|(list, _)| *list == window) {
+            let behind = combo.as_ref().map_or_else(
+                || window::owner_of(window),
+                |combo| Some(window::root_window(combo.owner_handle)),
+            );
+            let mut message = "The drop-down list closed".to_string();
+            if let Some(behind) = behind.filter(|&behind| window::is_shown(behind)) {
+                message += &format!("; {:?} is still open", window::shown_name(behind));
+            }
+            message += ".";
+            if let Some(combo) = combo
+                && let semantic::FullValue::Text(value) = semantic::full_value(combo)
+            {
+                message += &format!(" combobox {} now holds {value:?}.", combo.called());
+            }
+            message
+        } else if !title.is_empty() {
             format!("The window {title:?} closed.")
         } else if self.menu_owners.contains(&window) {
             "The menu closed.".to_string()
@@ -1899,6 +2060,9 @@ pub(super) fn describe_dialog(dialog: &crate::win32_tree::Dialog) -> String {
         .map(|button| format!("{button:?}"))
         .collect();
     line += &format!(", with buttons {}.", buttons.join(", "));
+    if !dialog.choices.is_empty() {
+        line += &format!(" It also has {}.", dialog.choices.join(", "));
+    }
     line
 }
 
@@ -2908,6 +3072,7 @@ mod tests {
     #[test]
     fn a_dialog_is_described_by_its_text_and_buttons() {
         let dialog = crate::win32_tree::Dialog {
+            choices: Vec::new(),
             progress: false,
             unread: false,
             handle: 1,

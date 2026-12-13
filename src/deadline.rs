@@ -653,6 +653,7 @@ mod tests {
             title: "変更の適用中".into(),
             text: String::new(),
             buttons: vec![],
+            choices: Vec::new(),
             progress: false,
             unread: false,
         }];

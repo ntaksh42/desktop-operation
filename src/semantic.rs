@@ -125,6 +125,9 @@ pub struct Performed {
     /// The items of a combo box list that opened, when its list is read
     /// through window messages and so shows no controls of its own.
     pub items: Vec<String>,
+    /// Whether a double-click selected its row first, for which the
+    /// application can have changed what it shows.
+    pub selected_first: Option<bool>,
 }
 
 impl Performed {
@@ -141,7 +144,12 @@ impl Performed {
     /// The outcome without the pointer to Snapshot, for a tool that lists the
     /// controls the window brought up itself.
     pub fn describe_unhinted(&self) -> String {
-        let mut text = String::new();
+        let mut text = match self.selected_first {
+            Some(true) => " Its row was not selected before and now is.",
+            Some(false) => " Its row was selected already.",
+            None => "",
+        }
+        .to_string();
         if let Some(state) = self.state {
             text += &if self.already {
                 format!(" It was already {state}; nothing was sent.")
@@ -328,6 +336,7 @@ impl Sent {
             dialog: self.dialog,
             busy: self.busy,
             items: Vec::new(),
+            selected_first: None,
         }
     }
 }
@@ -891,31 +900,36 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
 /// anything else so that what the selection alone changes on screen can be
 /// told apart from what the double-click does. Selecting what is already
 /// selected does nothing.
-fn select_before_double_click(identity: &ElementNode) -> Result<(), String> {
+///
+/// Gives whether the selection changed, or `None` for what has none.
+fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, String> {
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     match identity.native_window {
         Some(_) if let Some((tree, item)) = tree_item(identity) => {
-            if crate::tree_view::selected_item(tree) != Some(item) {
+            let change = crate::tree_view::selected_item(tree) != Some(item);
+            if change {
                 crate::tree_view::select_item(tree, item).map_err(refuse)?;
                 std::thread::sleep(SELECTION_SETTLE);
             }
-            Ok(())
+            Ok(Some(change))
         }
         Some(_) if let Some((list, row)) = list_row(identity) => {
-            if crate::list_view::is_row_selected(list, row) != Some(true) {
+            let change = crate::list_view::is_row_selected(list, row) != Some(true);
+            if change {
                 crate::list_view::select_row(list, row).map_err(refuse)?;
                 std::thread::sleep(SELECTION_SETTLE);
             }
-            Ok(())
+            Ok(Some(change))
         }
         Some(_) if let Some((control, index)) = crate::win32_tree::listed_item(identity) => {
-            if crate::item_list::is_selected(control, index) != Some(true) {
+            let change = crate::item_list::is_selected(control, index) != Some(true);
+            if change {
                 perform_listed_item(identity, control, index, ElementAction::Select)?;
                 std::thread::sleep(SELECTION_SETTLE);
             }
-            Ok(())
+            Ok(Some(change))
         }
-        Some(_) => Ok(()),
+        Some(_) => Ok(None),
         None => {
             let automation = client().map_err(refuse)?;
             let element = ready_element(&automation, identity)?;
@@ -927,11 +941,14 @@ fn select_before_double_click(identity: &ElementNode) -> Result<(), String> {
 fn select_item_before_double_click(
     element: &IUIAutomationElement,
     identity: &ElementNode,
-) -> Result<(), String> {
-    if let Some(item) =
+) -> Result<Option<bool>, String> {
+    let Some(item) =
         pattern::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId)
-        && !unsafe { item.CurrentIsSelected() }.is_ok_and(|value| value.as_bool())
-    {
+    else {
+        return Ok(None);
+    };
+    let change = !unsafe { item.CurrentIsSelected() }.is_ok_and(|value| value.as_bool());
+    if change {
         unsafe { item.Select() }.map_err(|error| {
             format!(
                 "Element {} ({}) could not be selected: {error}. {NOT_SENT}",
@@ -943,7 +960,7 @@ fn select_item_before_double_click(
         // doing so, drop a double-click that came in between.
         std::thread::sleep(SELECTION_SETTLE);
     }
-    Ok(())
+    Ok(Some(change))
 }
 
 /// Double-clicks an element by posting mouse messages to the window under its
@@ -956,6 +973,7 @@ fn double_click(
     let refuse = |error: String| format!("{}. {NOT_SENT}", error.trim_end_matches('.'));
     let id = identity.element_id;
     let name = identity.called();
+    let mut selected_first = None;
     // The row is selected first, which can scroll it: where it is is read
     // after that, not taken from the Snapshot.
     let (host, rect) = match identity.native_window {
@@ -963,7 +981,7 @@ fn double_click(
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name}) is gone")));
             }
-            select_before_double_click(identity)?;
+            selected_first = select_before_double_click(identity)?;
             let rect = crate::tree_view::item_rect(tree, item).ok_or_else(|| {
                 refuse(format!(
                     "Element {id} ({name}) is not in the tree any more{SELECTED_FIRST}"
@@ -975,7 +993,7 @@ fn double_click(
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name}) is gone")));
             }
-            select_before_double_click(identity)?;
+            selected_first = select_before_double_click(identity)?;
             let rect = crate::list_view::row_rect(list, row).ok_or_else(|| {
                 refuse(format!(
                     "Element {id} ({name}) is not in the list any more{SELECTED_FIRST}"
@@ -984,7 +1002,7 @@ fn double_click(
             (window, (rect.left, rect.top, rect.right, rect.bottom))
         }
         Some(window) if let Some((control, index)) = crate::win32_tree::listed_item(identity) => {
-            select_before_double_click(identity)?;
+            selected_first = select_before_double_click(identity)?;
             let rect = crate::item_list::item_rect(control, index).ok_or_else(|| {
                 refuse(format!(
                     "Element {id} ({name}) is not in the list any more{SELECTED_FIRST}"
@@ -1005,7 +1023,7 @@ fn double_click(
             let element = ready_element(&automation, identity)?;
             let host = hosting_window(&automation, &element)
                 .ok_or_else(|| refuse(format!("Element {id} ({name}) is in no window")))?;
-            select_item_before_double_click(&element, identity)?;
+            selected_first = select_item_before_double_click(&element, identity)?;
             let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|error| {
                 refuse(format!(
                     "Element {id} ({name}) has no place: {error}{SELECTED_FIRST}"
@@ -1055,7 +1073,10 @@ fn double_click(
     if sent.moved_on() {
         sent = watch.settled();
     }
-    Ok(sent.done("double_click", None))
+    Ok(Performed {
+        selected_first,
+        ..sent.done("double_click", None)
+    })
 }
 
 /// Said when a double-click stops after its row was selected: the selection
@@ -1592,6 +1613,12 @@ fn native_control(identity: &ElementNode, window: isize) -> Result<Control, Stri
             uia::OWNER_REPLACED.trim_end_matches('.')
         ));
     }
+    if identity.control_type == "slider" && window::exists(window) {
+        return Err(format!(
+            "Element {id} ({name}) is a slider its window could only be asked the position of; \
+             it cannot be set while the application answers no UI Automation. {NOT_SENT}"
+        ));
+    }
     let control = Control::from_window(window)
         .filter(|control| window::exists(window) && control.kind != Kind::ListBox)
         .ok_or_else(|| format!("Element {id} ({name}) is gone. {NOT_SENT}"))?;
@@ -1607,26 +1634,77 @@ fn native_control(identity: &ElementNode, window: isize) -> Result<Control, Stri
     Ok(control)
 }
 
-/// Fetch a single edit on demand. Never fall back to reading a secret as text.
-pub(crate) fn full_edit_value(identity: &ElementNode) -> Option<String> {
-    if identity.control_type != "edit" || identity.ia2_target.is_some() {
-        return None;
-    }
-    if let Some(handle) = identity.native_window {
-        let field = native_control(identity, handle).ok()?;
-        if field.kind != Kind::Edit || field.is_password() {
+/// All a field or combo box holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FullValue {
+    Text(String),
+    /// It hides what it holds, or may: a password is never read.
+    Protected,
+    Unavailable,
+}
+
+/// Fetch a single field on demand. Never fall back to reading a secret as text.
+pub(crate) fn full_value(identity: &ElementNode) -> FullValue {
+    let read = || -> Option<FullValue> {
+        if !matches!(identity.control_type.as_str(), "edit" | "combobox")
+            || identity.ia2_target.is_some()
+        {
             return None;
         }
-        return crate::win32_tree::full_window_text(windows::Win32::Foundation::HWND(
-            handle as *mut _,
-        ));
-    }
-    let element = ready_element(&client().ok()?, identity).ok()?;
-    if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
+        // A combo box's text is that of the field in it, when it has one.
+        let whole = |control: Control| {
+            let field = control.combo_field().unwrap_or(control);
+            if field.is_password() {
+                return Some(FullValue::Protected);
+            }
+            field.whole_text().map(FullValue::Text)
+        };
+        if let Some(handle) = identity.native_window {
+            let control = native_control(identity, handle).ok()?;
+            return matches!(control.kind, Kind::Edit | Kind::ComboBox)
+                .then(|| whole(control))
+                .flatten();
+        }
+        let element = ready_element(&client().ok()?, identity).ok()?;
+        if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
+            return Some(FullValue::Protected);
+        }
+        if let Some(combo) = Control::of(&element).filter(|control| control.kind == Kind::ComboBox)
+        {
+            return whole(combo);
+        }
+        let value = pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId)?;
+        unsafe { value.CurrentValue() }
+            .ok()
+            .map(|value| FullValue::Text(value.to_string()))
+    };
+    read().unwrap_or(FullValue::Unavailable)
+}
+
+/// The Win32 edit control a field is, if it is one.
+pub(crate) fn edit_control(identity: &ElementNode) -> Option<Control> {
+    /// How UI Automation's runtime id of an element that is a whole window
+    /// begins, the window's handle after it.
+    const A_WINDOW: i32 = 42;
+    if identity.ia2_target.is_some() {
         return None;
     }
-    let value = pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId)?;
-    unsafe { value.CurrentValue() }.ok().map(|s| s.to_string())
+    // Spares finding the element again.
+    if let [A_WINDOW, window] = identity.runtime_id[..]
+        && window::root_window(window as isize) == window::root_window(identity.owner_handle)
+        && let Some(control) = Control::from_window(window as isize)
+        && control.kind == Kind::Edit
+    {
+        return Some(control);
+    }
+    match identity.native_window {
+        Some(window) => Control::from_window(window),
+        None => {
+            let element = ready_element(&client().ok()?, identity).ok()?;
+            field_of_spinner(identity, &element).or_else(|| Control::of(&element))
+        }
+    }
+    .filter(|control| control.kind == Kind::Edit)
 }
 
 fn check_name(state: isize) -> &'static str {

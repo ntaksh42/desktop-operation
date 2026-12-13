@@ -895,6 +895,7 @@ pub(crate) fn walk_window_by_level(
             automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &variant_bool(false))?;
         let cache = build_cache_request(automation, mode)?;
         cache.SetTreeScope(TreeScope_Element)?;
+        cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
         // Each element is asked for its children, so it needs a live reference.
         cache.SetAutomationElementMode(AutomationElementMode_Full)?;
         let root = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
@@ -912,6 +913,8 @@ pub(crate) fn walk_window_by_level(
                 .filter(|(p, _)| *p == pid)
                 .map(|(_, id)| id.clone())
                 .collect(),
+            root: crate::window::root_window(hwnd.0 as isize),
+            path: Default::default(),
             progress,
         };
         let complete = match part {
@@ -973,6 +976,10 @@ struct Level<'a> {
     include_text: bool,
     deadline: std::time::Instant,
     unanswered: Vec<Vec<i32>>,
+    /// The top-level window being read.
+    root: isize,
+    /// The runtime ids of the element being read and those it is inside of.
+    path: std::cell::RefCell<Vec<Vec<i32>>>,
     progress: &'a LevelWalk,
 }
 
@@ -996,6 +1003,42 @@ impl Level<'_> {
             if !runtime_id.is_empty() && self.unanswered.contains(&runtime_id) {
                 return true;
             }
+            // An element some toolkit gives as inside of itself has no end.
+            if !runtime_id.is_empty() && self.path.borrow().contains(&runtime_id) {
+                return true;
+            }
+            self.path.borrow_mut().push(runtime_id.clone());
+            let complete = self.collect_answered(element, parent_index, runtime_id);
+            self.path.borrow_mut().pop();
+            complete
+        }
+    }
+
+    /// Whether `child` is a window that has nothing to do with the one read.
+    /// Some toolkits' combo boxes list their open drop-down list as a child;
+    /// it is a window of the desktop, so what comes next to it are the other
+    /// windows there, of any application.
+    fn is_elsewhere(&self, child: &IUIAutomationElement) -> bool {
+        use crate::window;
+        let Ok(handle) = (unsafe { child.CachedNativeWindowHandle() }) else {
+            return false;
+        };
+        let top = window::root_window(handle.0 as isize);
+        !handle.0.is_null()
+            && top != self.root
+            && !window::owned_by(top, self.root)
+            && (window::process_id(top) != window::process_id(self.root)
+                || window::has_caption(top))
+    }
+
+    /// [`Self::collect_children`] of an element that is asked for them.
+    fn collect_answered(
+        &self,
+        element: &IUIAutomationElement,
+        parent_index: Option<usize>,
+        runtime_id: Vec<i32>,
+    ) -> bool {
+        unsafe {
             *lock(&self.progress.asking) = Some(runtime_id);
             // A list holds its items whether they are scrolled into view or
             // not, and the ones out of view are not shown to the caller.
@@ -1021,6 +1064,9 @@ impl Level<'_> {
                 let Ok(child) = array.GetElement(index) else {
                     continue;
                 };
+                if self.is_elsewhere(&child) {
+                    continue;
+                }
                 let mut raw = read_element(&child, self.mode);
                 let hidden = raw.is_offscreen
                     && (raw.rect.right <= raw.rect.left || raw.rect.bottom <= raw.rect.top);

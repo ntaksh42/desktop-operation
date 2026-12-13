@@ -179,6 +179,15 @@ pub fn observed(confirmed: bool) {
     });
 }
 
+/// Records that the result of an action [`observed`] without one showed after
+/// all, and with it that those before it took, which had to come first.
+pub fn seen_after_all() {
+    update(|record| {
+        record.confirmed = true;
+        record.unconfirmed = false;
+    });
+}
+
 /// Records what a UI Automation action did: an element that was in the
 /// requested state already was sent nothing, and a state read back, a window
 /// that opened or a dialog that waits all answer the action.

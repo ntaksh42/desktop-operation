@@ -26,7 +26,7 @@ Every tool call costs a model round trip, far more than the call itself (0.1–0
 
 0. **Read the app's notes first.** Before operating an application, look for its notes file (see [App notes](#app-notes)) and read it if there is one.
 1. **Act on a control you can name, without observing first.** `InvokeElement(window="Notepad", find="File", role="menuitem")` scans the window and acts when one control fits (exact name beats substring). When several fit, nothing is sent and candidate ids are listed for the next call. Omitting `window` targets the latest Snapshot's window.
-   - Use `window="pid:1234 Editor"` to restrict same-title windows by PID. Snapshot with find includes offscreen native list rows and their values without scrolling. For duplicate names, check the section and use a visible row id. Use Sequence step `verify` with a window and find/count or title_excludes to check the outcome before continuing.
+   - Use `window="pid:1234 Editor"` to restrict same-title windows by PID. Snapshot with find includes offscreen native list rows and their values without scrolling. For duplicate names, check the section and use a visible row id. Use Sequence step `verify` with a window and find/count or title_excludes to check the outcome before continuing; add `find_value` to count rows by their other columns.
    - For standard Windows lists, InvokeElement can reveal a unique offscreen row by exact name after a visible miss. For menus use one Sequence step with `{"tool":"Menu","window":"Editor","path":["File","Save"]}` and exact names.
    - A window can be named by its program (`window="notepad"`) when its title is unknown or in another language.
    - If InvokeElement returns `status=processing`, verify the result with WaitFor or Snapshot before proceeding. Do not resend the action.
@@ -98,7 +98,7 @@ Prefer non-UI tools whenever they accomplish the goal: editing files via `FileSy
 | Launch or resize an app | `App` (`snapshot=true` returns element ids in one call; `switch` needs `headed=true` and is rarely needed) |
 | Run commands, scripts, or system queries | `PowerShell` |
 | Read, write, uniquely edit, list, or grep files | `FileSystem` (relative paths resolve from Desktop; sensitive files like `.env*` / keys are blocked by default) |
-| Wait for UI state | `WaitFor` (not `Wait`); `condition="window_closed"` with `exact=true` for a dialog or progress window to go |
+| Wait for UI state | `WaitFor` (not `Wait`); `condition="window_closed"` with `exact=true` for a dialog or progress window to go; `this_window_only=true` to leave out the dialogs of the window named |
 | Several inputs in a row without looking between them | `Sequence` (Click, Type, Keys, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot, Settle, Pause steps) |
 | Keyboard shortcut | Prefer menu item / button via `InvokeElement`; else `Shortcut` with `headed=true` (use `plus`/`minus` for `+`/`-` keys) |
 | Fetch a web page as Markdown | `Scrape` |

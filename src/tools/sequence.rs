@@ -336,6 +336,9 @@ pub struct Verify {
     pub window: String,
     /// Match names and automation ids as Snapshot does. Requires count.
     pub find: Option<String>,
+    /// Let find also match what a control holds, as in Snapshot: a field's
+    /// text, or a list row's other columns.
+    pub find_value: Option<bool>,
     pub role: Option<String>,
     pub count: Option<usize>,
     /// The window must still be open and its title must not contain this text.
@@ -350,7 +353,10 @@ impl Verify {
         window::pid_query(&self.window)?;
         if self.window.trim().is_empty()
             || self.find.is_some() != self.count.is_some()
-            || (self.count.is_none() && (self.title_excludes.is_none() || self.role.is_some()))
+            || (self.count.is_none()
+                && (self.title_excludes.is_none()
+                    || self.role.is_some()
+                    || self.find_value.is_some()))
             || [&self.find, &self.role, &self.title_excludes]
                 .into_iter()
                 .flatten()
@@ -386,7 +392,13 @@ impl Verify {
             if !result.scanned_windows.contains(&target.handle) {
                 return Err("Target changed during verification".into());
             }
-            let count = snapshot::count_matches(&result, find, self.role.as_deref())?;
+            let count = snapshot::count_matches(
+                &result,
+                target.handle,
+                find,
+                self.role.as_deref(),
+                self.find_value.unwrap_or(false),
+            )?;
             *last_count = Some(count);
             if count != expected {
                 return Err("Count mismatch".into());
@@ -395,6 +407,13 @@ impl Verify {
                 "{find:?}: {count} {}",
                 if count == 1 { "match" } else { "matches" }
             ));
+            if !result.unread.is_empty() {
+                let others: Vec<_> = result.unread.iter().map(|w| w.describe()).collect();
+                details.push(format!(
+                    "not counting other windows of the application: {}",
+                    others.join("; ")
+                ));
+            }
         }
         Ok(details.join(", "))
     }

@@ -58,26 +58,28 @@ pub(in crate::tools) fn hidden_list_matches(
 }
 
 /// Verification uses the same name, role and offscreen rules as Snapshot.
-/// An unread window or an interrupted native scan cannot prove an exact count.
+/// An unread window or an interrupted native scan cannot prove an exact count,
+/// except that of another window of the application than `window`, the one
+/// counted in, and its dialogs and lists.
 pub(in crate::tools) fn count_matches(
     result: &SnapshotResult,
+    window: isize,
     find: &str,
     role: Option<&str>,
+    find_value: bool,
 ) -> Result<usize, String> {
-    if !result.complete {
-        let reason = result.text.lines().find(|line| {
-            line.starts_with("UI Tree Scan: truncated")
-                || line.starts_with("Not responding")
-                || line.starts_with("Could not be read")
-                || line.starts_with(READ_BY_MESSAGES)
-                || line.contains(TAKES_NO_INPUT)
-        });
-        return Err(match reason {
-            Some(line) => format!("Window read incomplete: {line}"),
-            None => "Window read incomplete".into(),
-        });
+    if let Some(unread) = result
+        .unread
+        .iter()
+        .find(|unread| unread.belongs_to(window))
+    {
+        return Err(format!("Window read incomplete: {}", unread.describe()));
+    }
+    if !result.complete && result.unread.is_empty() {
+        return Err("Window read incomplete".into());
     }
     let filter = Narrowing {
+        find_value,
         find: Some(display_name(find).to_lowercase()),
         role: role.map(str::to_lowercase),
         summary: true,
@@ -260,16 +262,13 @@ impl Narrowing {
         } else {
             format!("Matches: at least {count} (incomplete read)")
         }];
-        // Counted before any are left out below, and among the fields alone: a
-        // label often has the name of its field.
-        let edits = matched
-            .iter()
-            .filter(|(node, _)| node.control_type == "edit")
-            .count();
-        if self.full_value && edits != 1 {
+        let nodes: Vec<_> = matched.iter().map(|(node, _)| *node).collect();
+        let fields = fields_meant(&nodes);
+        if self.full_value && fields.len() != 1 {
             lines.push(format!(
-                "Full value is given for a single matching edit; {edits} match. Narrow find, role \
-                 or window to one."
+                "Full value is given for a single matching edit or combobox; {} match. Narrow \
+                 find, role or window to one.",
+                fields.len()
             ));
         }
         if count == 0
@@ -365,17 +364,13 @@ impl Narrowing {
                 };
                 let identity = format!(
                     "{identity}{}",
-                    setting_with_value(
-                        node,
-                        self.full_value && edits == 1 && node.control_type == "edit"
-                    )
+                    setting_with_value(node, self.full_value && fields[..] == [node.element_id])
                 );
                 format!(
-                    "  {id}{} \"{}\"{identity} ({},{}){covered}{}",
+                    "  {id}{} \"{}\"{identity} {}{covered}{}",
                     node.control_type,
                     display_name(&node.name),
-                    node.center.0,
-                    node.center.1,
+                    place(node),
                     branch_note(node, &listed, &all)
                 )
             }));
@@ -394,6 +389,29 @@ impl Narrowing {
         append_element_limit_note(&mut text, omitted, max_elements);
         text
     }
+}
+
+/// The fields among the `matched` controls, by id, counted before any are left
+/// out of the report. A label often has the name of its field and is none, a
+/// combo box and the text field in it are one, and a text field goes before a
+/// combo box that matches as well.
+fn fields_meant(matched: &[&state::ElementNode]) -> Vec<u64> {
+    let of_kind = |kind: &str| -> Vec<&state::ElementNode> {
+        matched
+            .iter()
+            .copied()
+            .filter(|node| node.control_type == kind)
+            .collect()
+    };
+    let combos = of_kind("combobox");
+    let mut edits = of_kind("edit");
+    edits.retain(|edit| {
+        !combos
+            .iter()
+            .any(|combo| edit.parent_id == Some(combo.element_id))
+    });
+    let fields = if edits.is_empty() { combos } else { edits };
+    fields.iter().map(|field| field.element_id).collect()
 }
 
 /// The names of the tree items `node` is below, outermost first.
@@ -438,5 +456,30 @@ pub(crate) fn branch_note(
                 .collect::<Vec<_>>()
                 .join(" > ")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_combo_box_and_the_field_in_it_are_one_field() {
+        let node = |id: u64, kind: &str, parent: Option<u64>| state::ElementNode {
+            element_id: id,
+            control_type: kind.into(),
+            name: "File name".into(),
+            parent_id: parent,
+            ..Default::default()
+        };
+        let label = node(1, "text", None);
+        let combo = node(2, "combobox", None);
+        let inside = node(3, "edit", Some(2));
+        let edit = node(4, "edit", None);
+        assert_eq!(fields_meant(&[&label, &combo, &inside]), [2]);
+        assert_eq!(fields_meant(&[&label, &combo]), [2]);
+        assert_eq!(fields_meant(&[&combo, &inside, &edit]), [4]);
+        assert_eq!(fields_meant(&[&combo, &node(5, "combobox", None)]), [2, 5]);
+        assert!(fields_meant(&[&label]).is_empty());
     }
 }

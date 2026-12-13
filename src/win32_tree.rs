@@ -230,6 +230,40 @@ fn close_button(window: HWND) -> Option<RawElement> {
     })
 }
 
+/// State of a grid's row whose place the grid does not tell: the bounds it has
+/// are the whole grid's.
+pub(crate) const ROW_UNPLACED: &str = "row position unknown";
+/// State of a grid's row that is scrolled out of view. Its bounds are the
+/// whole grid's.
+pub(crate) const ROW_NOT_IN_VIEW: &str = "not in view";
+
+/// Where each row of a grid at `grid` is, from what the grid tells of it. A
+/// place is taken only when it is a part of the grid no other row claims.
+fn row_places(grid: RECT, told: Vec<Option<RECT>>) -> Vec<(RECT, Vec<&'static str>)> {
+    let area = |rect: &RECT| {
+        i64::from(rect.right - rect.left).max(0) * i64::from(rect.bottom - rect.top).max(0)
+    };
+    let twice = |rect: &RECT| told.iter().flatten().filter(|other| *other == rect).count() > 1;
+    told.iter()
+        .map(|rect| match rect {
+            Some(rect) if area(rect) > 0 && area(rect) < area(&grid) && !twice(rect) => {
+                let seen = RECT {
+                    left: rect.left.max(grid.left),
+                    top: rect.top.max(grid.top),
+                    right: rect.right.min(grid.right),
+                    bottom: rect.bottom.min(grid.bottom),
+                };
+                if seen.right > seen.left && seen.bottom > seen.top {
+                    (seen, Vec::new())
+                } else {
+                    (grid, vec![ROW_NOT_IN_VIEW])
+                }
+            }
+            _ => (grid, vec![ROW_UNPLACED]),
+        })
+        .collect()
+}
+
 /// How long one control gets to answer a message.
 const MESSAGE_TIMEOUT_MS: u32 = 500;
 
@@ -428,6 +462,9 @@ pub(crate) struct Win32Read {
     /// Where the window shows child windows of a kind this cannot read, which
     /// can be controls the application draws itself, and their classes.
     pub unlisted: Vec<(RECT, String)>,
+    /// Where lists are whose items say less than the list shows, and what is
+    /// missing.
+    pub partial_lists: Vec<(RECT, String)>,
 }
 
 /// Reads the visible standard controls of `window`. `None` when it has none
@@ -473,6 +510,10 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         .collect();
     let mut has_control = false;
     let mut unlisted = Vec::new();
+    // The open list of a combo box is a window of its own.
+    if class_name(window) == "ComboLBox" {
+        push_items(window, window, &labels, &mut elements, &mut index_of);
+    }
     for child in children {
         if !unsafe { IsWindowVisible(child) }.as_bool() {
             continue;
@@ -521,8 +562,11 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
                 "Grid ({status}) screen bounds [{},{},{},{}]",
                 bounds.left, bounds.top, bounds.right, bounds.bottom
             );
-            for (index, name) in std::iter::once(caption)
-                .chain(rows.unwrap_or_default())
+            let rows = rows.unwrap_or_default();
+            let places = row_places(bounds, rows.iter().map(|(_, rect)| *rect).collect());
+            let caption = (caption, (bounds, Vec::new()));
+            for (index, (name, (rect, states))) in std::iter::once(caption)
+                .chain(rows.into_iter().map(|(name, _)| name).zip(places))
                 .enumerate()
             {
                 elements.push(RawElement {
@@ -532,7 +576,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
                     control_type: UIA_TextControlTypeId.0,
                     name,
                     automation_id: String::new(),
-                    rect: bounds,
+                    rect,
                     is_enabled: true,
                     is_offscreen: false,
                     has_keyboard_focus: false,
@@ -541,7 +585,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
                     is_scrollable: false,
                     scroll_position: Default::default(),
                     value: String::new(),
-                    states: Vec::new(),
+                    states,
                     native_window: None,
                     list_view: None,
                 });
@@ -549,10 +593,33 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
             has_control = true;
             continue;
         }
+        if is_slider(&class) {
+            elements.push(slider(
+                child,
+                index_of.get(&(parent.0 as isize)).copied(),
+                {
+                    let labels = labels
+                        .iter()
+                        .filter(|(owner, _, _)| *owner == parent.0 as isize)
+                        .map(|(_, rect, text)| (*rect, text.as_str()));
+                    label_beside(rect_of(child), labels)
+                        .unwrap_or_default()
+                        .to_string()
+                },
+            ));
+            has_control = true;
+            continue;
+        }
         let Some(mut role) = role_of(&class, style) else {
             // A container is read through the controls inside it.
             let rect = rect_of(child);
-            if !has_visible_child(child) && rect.right > rect.left && rect.bottom > rect.top {
+            // The buttons that step a number field's value, which is listed.
+            let steps_a_field = class.eq_ignore_ascii_case("msctls_updown32");
+            if !has_visible_child(child)
+                && !steps_a_field
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
                 unlisted.push((rect, class));
             }
             continue;
@@ -689,11 +756,99 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         native_window: Some(window.0 as isize),
         list_view: None,
     };
+    let partial_lists = elements
+        .iter()
+        .filter(|element| element.control_type == UIA_ListControlTypeId.0)
+        .filter_map(|element| {
+            let list = HWND(element.native_window? as *mut _);
+            Some((element.rect, crate::item_list::left_out(list)?))
+        })
+        .collect();
     Some(Win32Read {
         root,
         elements,
         unlisted,
+        partial_lists,
     })
+}
+
+/// Whether a window of this class is a slider (a trackbar).
+fn is_slider(class: &str) -> bool {
+    class
+        .split('.')
+        .any(|part| part.eq_ignore_ascii_case("msctls_trackbar32"))
+}
+
+/// The visible slider whose box is `rect` in `window`.
+fn slider_at(window: HWND, rect: RECT) -> Option<HWND> {
+    struct Search {
+        rect: RECT,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn look(child: HWND, search: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        if rect_of(child) == search.rect
+            && is_slider(&class_name(child))
+            && unsafe { IsWindowVisible(child) }.as_bool()
+        {
+            search.found = Some(child);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { rect, found: None };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(window),
+            Some(look),
+            LPARAM(&mut search as *mut Search as isize),
+        );
+    }
+    search.found
+}
+
+/// Where the slider `window` stands and its ends, as a value. What a position
+/// means, such as an amount shown beside it, only the application knows.
+fn slider_value(window: HWND) -> Option<String> {
+    const TBM_GETPOS: u32 = 0x0400;
+    const TBM_GETRANGEMIN: u32 = 0x0401;
+    const TBM_GETRANGEMAX: u32 = 0x0402;
+    let ask = |message| send(window, message, 0, 0).map(|answer| f64::from(answer as i32));
+    Some(crate::uia::format_range(
+        ask(TBM_GETPOS)?,
+        ask(TBM_GETRANGEMIN),
+        ask(TBM_GETRANGEMAX),
+    ))
+}
+
+/// The slider `window` as an element.
+fn slider(window: HWND, parent_index: Option<usize>, name: String) -> RawElement {
+    use windows::Win32::UI::Accessibility::UIA_SliderControlTypeId;
+    let value = slider_value(window);
+    RawElement {
+        parent_index,
+        runtime_id: vec![RUNTIME_ID_MARK, window.0 as isize as i32],
+        supported_actions: Vec::new(),
+        control_type: UIA_SliderControlTypeId.0,
+        name,
+        automation_id: String::new(),
+        rect: rect_of(window),
+        is_enabled: unsafe { IsWindowEnabled(window) }.as_bool(),
+        is_offscreen: false,
+        has_keyboard_focus: false,
+        is_modal: false,
+        clickable_point: None,
+        is_scrollable: false,
+        scroll_position: Default::default(),
+        states: if value.is_some() {
+            Vec::new()
+        } else {
+            vec!["value unavailable"]
+        },
+        value: value.unwrap_or_default(),
+        native_window: Some(window.0 as isize),
+        list_view: None,
+    }
 }
 
 /// Most rows of one list view listed.
@@ -742,6 +897,7 @@ fn push_list_view(
         if crate::list_view::is_row_selected(list, row) == Some(true) {
             states.push("selected");
         }
+        states.extend(crate::list_view::row_check(list, row));
         elements.push(RawElement {
             parent_index: Some(list_index),
             runtime_id: vec![RUNTIME_ID_MARK, handle as i32, row as i32],
@@ -841,17 +997,18 @@ fn push_items(
         if item.selected {
             element.states.push("selected");
         }
+        element.states.extend(item.check);
         elements.push(element);
     }
 }
 
 /// Adds what a standard control of `window` holds but UI Automation did not
-/// tell: the items of a tree view it lists as an empty one, and the number in
-/// a field with up and down buttons. A toolkit that answers for its controls
-/// itself can leave these out, while the control still knows them. With
-/// `part`, only what is inside that area.
+/// tell: the items of a tree view it lists as an empty one, the number in a
+/// field with up and down buttons, and where a slider stands in its range. A
+/// toolkit that answers for its controls itself can leave these out, while the
+/// control still knows them. With `part`, only what is inside that area.
 pub(crate) fn complete_controls(window: HWND, part: Option<RECT>, elements: &mut Vec<RawElement>) {
-    use windows::Win32::UI::Accessibility::UIA_SpinnerControlTypeId;
+    use windows::Win32::UI::Accessibility::{UIA_SliderControlTypeId, UIA_SpinnerControlTypeId};
     unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> BOOL {
         if crate::tree_view::is_tree_view(child) && unsafe { IsWindowVisible(child) }.as_bool() {
             unsafe { (*(list.0 as *mut Vec<HWND>)).push(child) };
@@ -876,6 +1033,15 @@ pub(crate) fn complete_controls(window: HWND, part: Option<RECT>, elements: &mut
         });
         if !listed {
             push_tree_view(tree, window, elements, &mut HashMap::new());
+        }
+    }
+    // Without the ends of its range, a slider's value can be a percentage
+    // where the control itself counts otherwise.
+    for element in elements.iter_mut().filter(|element| {
+        element.control_type == UIA_SliderControlTypeId.0 && !element.value.contains('(')
+    }) {
+        if let Some(value) = slider_at(window, element.rect).and_then(slider_value) {
+            element.value = value;
         }
     }
     for element in elements.iter_mut().filter(|element| {
@@ -1108,6 +1274,8 @@ pub(crate) struct Dialog {
     /// Its static text, lines joined with spaces.
     pub text: String,
     pub buttons: Vec<String>,
+    /// Its check boxes and radio buttons, each with its role and state.
+    pub choices: Vec<String>,
     /// Whether it shows a progress bar.
     pub progress: bool,
     /// Whether a part of it did not answer, so that it may say more.
@@ -1170,6 +1338,7 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
     }
     let mut text = Vec::new();
     let mut buttons = Vec::new();
+    let mut choices = Vec::new();
     let mut progress = false;
     let mut unread = false;
     for child in children {
@@ -1190,9 +1359,27 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
         if label.is_empty() {
             continue;
         }
-        match role_of(&class, style(child)) {
+        let mut role = role_of(&class, style(child));
+        if role == Some(Role::Button) && style(child) & BS_TYPEMASK == BS_OWNERDRAW {
+            role = drawn_button(child).map_or(role, |(drawn, _)| Some(drawn));
+        }
+        match role {
             Some(Role::Button) => buttons.push(label),
             Some(Role::Label) => text.push(label),
+            Some(kind @ (Role::CheckBox | Role::Radio)) => {
+                let (kind, off, on) = if kind == Role::CheckBox {
+                    ("checkbox", "unchecked", "checked")
+                } else {
+                    ("radiobutton", "not selected", "selected")
+                };
+                let state = match check_state(child) {
+                    Some(0) => off,
+                    Some(1) => on,
+                    Some(_) => "partly checked",
+                    None => "state unknown",
+                };
+                choices.push(format!("{kind} {label:?} ({state})"));
+            }
             _ => {}
         }
     }
@@ -1202,6 +1389,7 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
         title: crate::window::window_title(window),
         text: shorten(&text.join(" ")),
         buttons,
+        choices,
         progress,
         unread,
     }
@@ -1218,6 +1406,33 @@ mod tests {
         }
         for title in ["", "Editor", "Loading failed", "保存しますか"] {
             assert!(!is_progress_title(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_grid_row_is_placed_only_where_the_grid_tells_its_place() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let grid = rect(0, 0, 100, 60);
+        let first = rect(0, 0, 100, 20);
+        let last = rect(0, 50, 100, 70);
+        let places = row_places(
+            grid,
+            vec![Some(first), Some(last), Some(rect(0, 80, 100, 100)), None],
+        );
+        assert_eq!(places[0], (first, vec![]));
+        assert_eq!(places[1], (rect(0, 50, 100, 60), vec![]));
+        assert_eq!(places[2], (grid, vec![ROW_NOT_IN_VIEW]));
+        assert_eq!(places[3], (grid, vec![ROW_UNPLACED]));
+        // The same bounds for every row, or the grid's own, place none.
+        for told in [first, grid] {
+            for (_, states) in row_places(grid, vec![Some(told), Some(told)]) {
+                assert_eq!(states, [ROW_UNPLACED]);
+            }
         }
     }
 

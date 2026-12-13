@@ -104,10 +104,12 @@ UI accessibility tree with element ids and semantic actions.
 | summary | bool | false | only element counts per window and control type; requires use_ui_tree=true |
 | find | string? | null | only elements with this text in their name or automation id; requires use_ui_tree=true |
 | find_value | bool | false | let `find` also match what a control holds: a field's text, a choice, a list row's other columns, including offscreen ListView rows. When nothing matches, labels whose field could not be read are named |
-| full_value | bool | false | read one matched edit in full, JSON-escaped. Use find or role without summary. Passwords are excluded. Native fields over 65,536 UTF-16 units report unavailable |
+| full_value | bool | false | read one matched edit or combo box in full, JSON-escaped. A combo box and the text field in it count as one. Use find or role without summary. Passwords are excluded. Native fields over 65,536 UTF-16 units report unavailable |
 | role | string? | null | only elements of this control type, such as `button`; combines with `find`; requires use_ui_tree=true |
 
 UI Tree lines look like `(x,y) controltype "name" [action: click]` with element ids. The server retains up to 16 active Snapshots plus up to 16 superseded ones. When a new scan overlaps an earlier Snapshot's windows, the older Snapshot moves to superseded retention and its ids hand over to the matching control in the newer scan (matched by owner window/process, control type, automation id, and name, plus runtime id or uniqueness). Only controls not found again, evicted past the 16-entry retention cap, or belonging to a closed window (even if another process later received the same HWND) become stale and are rejected.
+
+States tell a list row's check box (`checked` / `unchecked`) apart from its selection (`selected`). A slider's value reads `position (minimum-maximum)`; what a position stands for is the application's. A list read through window messages says which of its items are in view, and that check boxes are unknown when its application draws the items and tells nothing of them. A grid row with `row position unknown` or `not in view` prints the grid's bounds in place of a point to click. While a drop-down list is open, its items are listed and can be waited for.
 
 Owner-drawn rows with no accessible label can show `name-unavailable`. A blank label alone cannot establish a heading. On the window-message path, XTPGrid tables show cells in column order, with numbered columns where labels are missing. Inspect the reported screen bounds in Screenshot if rows are unavailable.
 
@@ -165,6 +167,10 @@ The result also comes as structured content:
 | message | the text of the response, without the disposition line and without the list of new controls, which is in `new_elements` |
 | disposition, retry_safe | as above, from the elements' `sent` and `confirmed` |
 
+Candidates in more than one window are listed with the window each is in, and `[covered]` where another window is over them. An item of an open drop-down list that the window behind lists as well is taken from the list. Choosing one answers `The drop-down list closed`, names the window still open and gives what the combo box now holds.
+
+For `double_click`, the response says whether the row was selected before, and apart from that whether anything opened or changed. `delivered_unverified` with only the selection changed does not show that the double-click did anything: look at its target before sending it again.
+
 The response also names the other controls whose state the action changed (`Other controls changed: checkbox "Manual" checked -> unchecked`), and says when only a small part of the window's picture changed.
 
 `confirmed` is true when the state was read back, a window opened, a wait was met by text that had not been there before, a modal dialog blocked the window, or pressing a window's Close button (`automation_id="close"`) hid/closed the window. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.
@@ -194,7 +200,7 @@ Without `headed`, the control at the point in the last Snapshot's windows is pre
 | press_enter | bool | false | needs `headed` |
 | report_text | bool | false | with background combo box selection and no Enter, report newly visible text in the same window |
 
-Number fields with up and down buttons take and show their value like a text field. A field that is read-only or disabled is refused before anything is sent.
+Number fields with up and down buttons take and show their value like a text field. A field that is read-only or disabled is refused before anything is sent. Reading a one-line field back shows its text only: many applications check or apply it when the field is left or Enter is pressed, and the answer says so. Where the up and down buttons tell their range, it gives that too, and whether the number is outside it.
 
 Without `headed`, the value is set and read back: `Field now holds "..."` (a long text is cut and says so), or `Input warning` when the field holds something else. Non-Win32 UIA password fields require `clear=true`, and passwords are never read back. Sliders (`RangeValuePattern`) move to the numeric value in `text`. UIA combo boxes (including XAML combo boxes and web `<select>`) pick the item matching `text` when **`clear=true`** (native Win32 fixed-list combo boxes also pick with `clear=false`), or error listing available items.
 
@@ -248,12 +254,12 @@ With `headed`, `labels` entries validate their Snapshot target (window, process,
 
 ### Sequence
 
-Use `verify` after a step to check a fresh observation without repeating the action. Give a window and either a Snapshot-style find with exact count (optional role), a title_excludes substring, or both. Timeout defaults to 10 seconds (max 120). Runs after until. A failed check stops the batch. Read structuredContent.verifications for the result of each check and the last complete count. Delivery describes the action separately. Use a stable window selector that still matches after saving.
+Use `verify` after a step to check a fresh observation without repeating the action. Give a window and either a Snapshot-style find with exact count (optional role; `find_value: true` counts rows by what their other columns hold), a title_excludes substring, or both. Timeout defaults to 10 seconds (max 120). Runs after until. A failed check stops the batch. Read structuredContent.verifications for the result of each check and the last complete count. Delivery describes the action separately. Use a stable window selector that still matches after saving. The count is that of the named window, its dialogs and open lists: another window of the application that does not answer is named as not counted and does not fail the check.
 
 - `{"tool":"InvokeElement","window":"pid:1234 Editor","find":"OK","verify":{"window":"pid:1234 Main","role":"treeitem","find":"Model-X","count":1}}`
 - `{"tool":"Menu","window":"pid:1234 Main","path":["File","Save"],"verify":{"window":"pid:1234 Main","title_excludes":"*"}}`
 
-Use a Menu step to follow 2–10 exact menu item names in one call, e.g. `{"tool":"Menu","window":"Editor","path":["File","Save"]}`. Each level is read after opening the previous one. A missing or ambiguous item stops the batch.
+Use a Menu step to follow 2–10 exact menu item names in one call, e.g. `{"tool":"Menu","window":"Editor","path":["File","Save"]}`. Each level is read after opening the previous one. A missing or ambiguous item stops the batch. A path that ends at a submenu opens it and lists its items with their ids.
 
 | param | type | default | notes |
 |---|---|---|---|
@@ -315,11 +321,12 @@ Control names match Snapshot whitespace. Field values and window titles keep the
 | automation_id | string? | | for the element conditions: the whole automation id, instead of or along with `text` |
 | exact | bool | false | for the window conditions: match the whole title, so that `Export` does not mean `Export - Options` |
 | window_name | string? | | the title for active_window, window_open and window_closed; for the others, the window to look in, which need not be in front (default: the foreground window) |
+| this_window_only | bool | false | look only in the window named by `window_name`, leaving out its dialogs and the application's other windows, e.g. to wait until the window behind a dialog takes input again |
 | timeout | float | 10.0 | 0 < timeout ≤ 120 |
 | interval | float | 0.1 | 0 < interval ≤ 5 (`element_exists`/`element_enabled` with `use_dom=false` use UIA notifications and back off up to 0.4 s at default) |
 | use_dom | bool | false | |
 
-Polls without screenshots; returns as soon as the condition holds. Timeout returns an error result. A text wait in an application that puts up a dialog asking something ends early with the dialog's text and buttons.
+Polls without screenshots; returns as soon as the condition holds. The element conditions name the window the element is in. Timeout returns an error result, which tells what was not found from what could not be read: a window that did not answer, why, in how many of the looks, and the application's other windows, such as one showing progress. A text wait in an application that puts up a dialog asking something ends early with the dialog's text and buttons.
 
 ## Apps and windows
 

@@ -131,6 +131,151 @@ elseif ($Scene -eq 'closing') {
     $form.Add_FormClosed({ & $say 'closed' })
 }
 
+elseif ($Scene -in 'settings', 'modal') {
+    # Choices of many kinds: in the window itself, or in a dialog it opens.
+    Add-Type -ReferencedAssemblies Accessibility, System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+// A button an assistive program presses itself: the press returns, and its
+// window answers UI Automation again, only when what it opened is closed.
+public class HeldButton : Control {
+    public event EventHandler Pressed;
+    class Spoken : ControlAccessibleObject {
+        HeldButton owner;
+        public Spoken(HeldButton owner) : base(owner) { this.owner = owner; }
+        public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+        public override string DefaultAction { get { return "Press"; } }
+        public override void DoDefaultAction() { owner.Pressed(owner, EventArgs.Empty); }
+    }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new Spoken(this); }
+}
+public static class Native {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowExW(int ex, string cls, string name, int style, int x, int y, int w, int h, IntPtr parent, IntPtr id, IntPtr instance, IntPtr data);
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr wparam, IntPtr lparam);
+    // Up and down buttons attached to a field, from 0 to 30.
+    public static void Attach(IntPtr parent, IntPtr field) {
+        IntPtr buttons = CreateWindowExW(0, "msctls_updown32", "", 0x50000000 | 0x4, 0, 0, 16, 24, parent, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        SendMessageW(buttons, 0x469, field, IntPtr.Zero);
+        SendMessageW(buttons, 0x46F, IntPtr.Zero, (IntPtr)30);
+    }
+}
+'@
+    function Add-Settings($target) {
+        $add = {
+            param($type, $text, $bounds)
+            $control = New-Object "System.Windows.Forms.$type"
+            $control.Text = $text
+            $control.SetBounds($bounds[0], $bounds[1], $bounds[2], $bounds[3])
+            $target.Controls.Add($control)
+            $control
+        }
+        [void](& $add Label 'Share' (20, 24, 90, 20))
+        $share = & $add TrackBar '' (120, 20, 200, 40)
+        $share.Maximum = 200
+        $share.Value = 40
+        [void](& $add Label 'Kind' (20, 74, 90, 20))
+        $kind = & $add ComboBox '' (120, 70, 200, 24)
+        $kind.DropDownStyle = 'DropDownList'
+        [void]$kind.Items.AddRange(@('Every scan', 'Startup module', 'Fixed cycle', 'Standby'))
+        $kind.SelectedIndex = 0
+        $kind.Add_SelectedIndexChanged({ & $say "kind $($this.SelectedItem)" })
+        [void](& $add Label 'File name' (20, 114, 90, 20))
+        $file = & $add ComboBox '' (120, 110, 200, 24)
+        $file.Text = ('long' * 24) + '.ext'
+        [void](& $add Label 'Margin' (20, 154, 90, 20))
+        $margin = & $add TextBox '16' (120, 150, 80, 24)
+        [Native]::Attach($target.Handle, $margin.Handle)
+        $reset = & $add CheckBox 'Reset all' (20, 190, 150, 24)
+        $reset.Checked = $true
+        $rows = & $add ListView '' (350, 20, 250, 120)
+        $rows.View = 'Details'
+        $rows.CheckBoxes = $true
+        [void]$rows.Columns.Add('Name', 120)
+        [void]$rows.Columns.Add('Use', 100)
+        foreach ($row in @('Main', 'output'), @('Main', 'input'), @('Sub', 'output')) {
+            [void]$rows.Items.Add((New-Object System.Windows.Forms.ListViewItem (, [string[]]$row)))
+        }
+        $rows.Items[1].Checked = $true
+        $bars = & $add CheckedListBox '' (350, 160, 250, 100)
+        [void]$bars.Items.Add('Print bar', $true)
+        [void]$bars.Items.Add('Draw bar', $false)
+        $bars
+        $done = & $add Button 'OK' (20, 300, 100, 30)
+        $done.DialogResult = 'OK'
+    }
+    if ($Scene -eq 'settings') {
+        [void](Add-Settings $form)
+        $menu = New-Object System.Windows.Forms.MenuStrip
+        $tools = $menu.Items.Add('Tools')
+        $customize = $tools.DropDownItems.Add('Customize')
+        foreach ($name in 'Keys', 'Toolbars') {
+            $item = $customize.DropDownItems.Add($name)
+            $item.Add_Click({ & $say "chose $($this.Text)" })
+        }
+        $menu.Dock = 'Bottom'
+        $form.Controls.Add($menu)
+    }
+    else {
+        $press = New-Object HeldButton
+        $press.Name = 'press'
+        $press.Text = 'Open'
+        $press.SetBounds(20, 20, 100, 30)
+        $form.Controls.Add($press)
+        $cancel = Add-Control Button 'cancel' (140, 20, 100, 30)
+        $cancel.Text = 'OK'
+        $press.Add_Pressed({
+                $dialog = New-Object System.Windows.Forms.Form
+                $dialog.Text = 'Settings dialog'
+                $dialog.StartPosition = 'Manual'
+                $dialog.SetBounds(260, 260, 640, 400)
+                [void](Add-Settings $dialog)
+                [void]$dialog.ShowDialog($form)
+                & $say 'dialog closed'
+            })
+    }
+}
+elseif ($Scene -eq 'progress') {
+    # Shows how far it is in a window of another thread while its own window
+    # works and answers nothing.
+    Add-Type -ReferencedAssemblies Accessibility, System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System.Threading;
+using System.Windows.Forms;
+public class ProgressForm : Form {
+    // Of another window class than the form it belongs to, as the progress
+    // window of an application usually is.
+    protected override CreateParams CreateParams {
+        get { CreateParams asked = base.CreateParams; asked.ClassStyle |= 0x20000; return asked; }
+    }
+}
+public static class Progress {
+    public static void Show(string title) {
+        ManualResetEvent shown = new ManualResetEvent(false);
+        Thread thread = new Thread(delegate() {
+            Form form = new ProgressForm();
+            form.Text = title;
+            form.StartPosition = FormStartPosition.Manual;
+            form.SetBounds(950, 200, 300, 120);
+            Button cancel = new Button();
+            cancel.Text = "Cancel";
+            form.Controls.Add(cancel);
+            form.Shown += delegate { shown.Set(); };
+            Application.Run(form);
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        shown.WaitOne();
+    }
+}
+'@
+    $press = Add-Control Button 'press' (20, 20, 100, 30)
+    $press.Text = 'Done'
+    $form.Add_Shown({ [Progress]::Show("Working $PID") })
+}
+
 $asked['number'] = { & $say "is $($number.Value)" }
 $asked['hang'] = { & $say 'hanging'; [System.Threading.Thread]::Sleep(8000); & $say 'awake' }
 $form.Add_Shown({ & $say 'shown' })

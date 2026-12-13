@@ -135,7 +135,7 @@ fn list_element(elements: &[RawElement], parent: usize) -> usize {
 /// window `window`. A row's other columns, when they hold text, become its
 /// value, for a named row too. Rows that cannot be read keep what they had.
 pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
-    let rows: Vec<(usize, usize, usize)> = elements
+    let rows: Vec<(usize, Option<usize>, usize)> = elements
         .iter()
         .enumerate()
         .filter(|(_, element)| {
@@ -144,7 +144,10 @@ pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
         })
         .filter_map(|(index, element)| {
             let row = row_of(&element.automation_id)?;
-            Some((index, list_element(elements, element.parent_index?), row))
+            let list = element
+                .parent_index
+                .map(|parent| list_element(elements, parent));
+            Some((index, list, row))
         })
         .take(MAX_ROWS)
         .collect();
@@ -161,9 +164,10 @@ pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
     let mut readers: Vec<(isize, Option<RowReader>)> = Vec::new();
     for (index, parent, row) in rows {
         // A list with nothing to scroll is not among the elements, so the
-        // row's parent can be the pane around it; the row itself is inside
-        // its list view.
-        let Some(list) = list_for(&lists, &elements[parent].rect)
+        // row's parent can be the pane around it, or none for a list right in
+        // its window; the row itself is inside its list view.
+        let Some(list) = parent
+            .and_then(|parent| list_for(&lists, &elements[parent].rect))
             .or_else(|| list_around(&lists, &elements[index].rect))
         else {
             continue;
@@ -347,6 +351,22 @@ pub(crate) fn is_row_selected(list: HWND, row: usize) -> Option<bool> {
         .map(|state| state as u32 & LVIS_SELECTED != 0)
 }
 
+/// Whether the box of row `row` is checked, in a list view that shows boxes.
+pub(crate) fn row_check(list: HWND, row: usize) -> Option<&'static str> {
+    const LVM_GETEXTENDEDLISTVIEWSTYLE: u32 = 0x1037;
+    const LVS_EX_CHECKBOXES: usize = 0x4;
+    const LVIS_STATEIMAGEMASK: isize = 0xF000;
+    if send(list, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0)? & LVS_EX_CHECKBOXES == 0 {
+        return None;
+    }
+    // The box is one of the state pictures, counted from one: off, then on.
+    match send(list, LVM_GETITEMSTATE, row, LVIS_STATEIMAGEMASK)? >> 12 & 0xF {
+        1 => Some("unchecked"),
+        2 => Some("checked"),
+        _ => None,
+    }
+}
+
 /// Makes row `row` the only selected row of the list view `list`, the way a
 /// click on it does, and scrolls it into view. The list view tells its window
 /// of the change itself.
@@ -366,7 +386,8 @@ pub(crate) fn select_row(list: HWND, row: usize) -> Result<(), String> {
 /// Where row `row` of the list view `list` is on the screen.
 pub(crate) fn row_rect(list: HWND, row: usize) -> Option<RECT> {
     let reader = RowReader::open(list)?;
-    let mut rect = reader.item_rect(row)?;
+    const LVIR_BOUNDS: i32 = 0;
+    let mut rect = reader.item_rect(row, LVIR_BOUNDS)?;
     let mut corners = [
         windows::Win32::Foundation::POINT {
             x: rect.left,
@@ -387,6 +408,54 @@ pub(crate) fn row_rect(list: HWND, row: usize) -> Option<RECT> {
         bottom: corners[1].y,
     };
     Some(rect)
+}
+
+/// Where on the screen the list view `list` takes a press as one on its row at
+/// `(x, y)`. A list view that does not select whole rows takes only its icon
+/// and text so: a press beside them clears the selection instead.
+pub(crate) fn pressable_point(list: HWND, x: i32, y: i32) -> (i32, i32) {
+    text_point(list, x, y).unwrap_or((x, y))
+}
+
+fn text_point(list: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+    const LVM_HITTEST: u32 = 0x1012;
+    const LVIR_BOUNDS: i32 = 0;
+    const LVIR_LABEL: i32 = 2;
+    /// `LVHT_ONITEMICON` and `LVHT_ONITEMLABEL`, but not the check box.
+    const ON_ROW: i32 = 0x2 | 0x4;
+    /// From the label's edge to inside its first character.
+    const INTO_TEXT: i32 = 6;
+    let reader = RowReader::open(list)?;
+    // pt, flags, iItem, iSubItem, iGroup.
+    let on_row = |at: POINT| {
+        let mut asked = [0u8; 24];
+        asked[0..4].copy_from_slice(&at.x.to_le_bytes());
+        asked[4..8].copy_from_slice(&at.y.to_le_bytes());
+        reader.remote.write(&asked)?;
+        reader.remote.ask(list, LVM_HITTEST, 0)?;
+        reader.remote.read(0, &mut asked)?;
+        Some(i32::from_le_bytes(asked[8..12].try_into().unwrap()) & ON_ROW != 0)
+    };
+    let mut at = POINT { x, y };
+    unsafe { ScreenToClient(list, &mut at) }.ok().ok()?;
+    if on_row(at)? {
+        return None;
+    }
+    // Rows under one another are of one height. Where they are not under one
+    // another, what is found below is not on a row and the point stays.
+    let top = send(list, LVM_GETTOPINDEX, 0, 0)?;
+    let first = reader.item_rect(top, LVIR_BOUNDS)?;
+    let below = usize::try_from(at.y - first.top).ok()?;
+    let height = usize::try_from(first.bottom - first.top).ok()?;
+    let row = top + below.checked_div(height)?;
+    at.x = reader.item_rect(row, LVIR_LABEL)?.left.max(0) + INTO_TEXT;
+    if !on_row(at)? {
+        return None;
+    }
+    unsafe { ClientToScreen(list, &mut at) }.ok().ok()?;
+    Some((at.x, at.y))
 }
 
 /// The first cell with text, and the cells with text after it joined.
@@ -487,10 +556,12 @@ impl RowReader {
         }
     }
 
-    /// Row `row`'s box in the list view's client area.
-    fn item_rect(&self, row: usize) -> Option<RECT> {
-        // The box's left asks for the whole row (`LVIR_BOUNDS`, 0).
-        self.remote.write(&[0u8; 16])?;
+    /// The box of row `row`'s `part` in the list view's client area.
+    fn item_rect(&self, row: usize, part: i32) -> Option<RECT> {
+        // The box's left says which part is asked for.
+        let mut asked = [0u8; 16];
+        asked[0..4].copy_from_slice(&part.to_le_bytes());
+        self.remote.write(&asked)?;
         if self.remote.ask(self.list, LVM_GETITEMRECT, row)? == 0 {
             return None;
         }
@@ -858,6 +929,16 @@ mod tests {
         let shown = rect_of(list);
         assert!(first.top >= shown.top && first.left >= shown.left);
         assert!(third.top > first.top && third.bottom <= shown.bottom);
+
+        // Beside the text, a press would clear the selection.
+        let (x, y) = (third.right - 5, (third.top + third.bottom) / 2);
+        let (on_text, same_row) = pressable_point(list, x, y);
+        assert!(on_text < x && on_text > third.left, "{on_text} {third:?}");
+        assert_eq!(same_row, y);
+        assert_eq!(pressable_point(list, on_text, y), (on_text, y));
+        crate::native::post_double_click(list.0 as isize, x, y).unwrap();
+        send(list, LVM_GETITEMCOUNT, 0, 0);
+        assert_eq!(is_row_selected(list, 2), Some(true));
         close(top);
     }
 }

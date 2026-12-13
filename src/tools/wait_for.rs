@@ -50,6 +50,11 @@ pub struct WaitForParams {
     /// For the window conditions, match the whole title only, as when a
     /// dialog's title is the beginning of its main window's.
     pub exact: Option<bool>,
+    /// Look only in the window window_name names, not in its dialogs and the
+    /// other windows of its application: for a button that a dialog over the
+    /// window has as well, such as Cancel. Defaults to false; the answer names
+    /// the window either way.
+    pub this_window_only: Option<bool>,
     #[schemars(description = "Maximum seconds to wait (0 < timeout <= 120). Defaults to 10.")]
     pub timeout: Option<f64>,
     #[schemars(
@@ -452,14 +457,20 @@ fn evaluate_condition(
             .iter()
             .chain(result.scrollable_nodes.iter())
             .find(|n| is_meant(params, n))
-            .map(|n| format!("element {} found", n.called()))
+            .map(|n| format!("element {} found{}", n.called(), place(result, n)))
             // One that takes no input now is there all the same.
             .or_else(|| {
                 result
                     .informative_nodes
                     .iter()
                     .find(|n| is_control(n) && is_meant(params, n))
-                    .map(|n| format!("element {} found, which cannot be used now", n.called()))
+                    .map(|n| {
+                        format!(
+                            "element {} found{}, which cannot be used now",
+                            n.called(),
+                            place(result, n)
+                        )
+                    })
             }),
         Condition::ElementEnabled => {
             // interactive_nodes only ever contains IsEnabled elements
@@ -468,15 +479,57 @@ fn evaluate_condition(
                 .interactive_nodes
                 .iter()
                 .find(|n| is_meant(params, n))
-                .map(|n| format!("enabled element {} found", n.called()))
+                .map(|n| format!("enabled element {} found{}", n.called(), place(result, n)))
         }
         Condition::FocusedElement => result
             .interactive_nodes
             .iter()
             .chain(result.scrollable_nodes.iter())
             .find(|n| n.has_focus && is_meant(params, n))
-            .map(|n| format!("focused element {} found", n.called())),
+            .map(|n| format!("focused element {} found{}", n.called(), place(result, n))),
     }
+}
+
+/// Names the window `node` is in, for a message. A dialog's controls are
+/// listed in the window behind it as well, and they are the dialog's.
+fn place(result: &snapshot::SnapshotResult, node: &crate::state::ElementNode) -> String {
+    let owner = result
+        .interactive_nodes
+        .iter()
+        .chain(&result.scrollable_nodes)
+        .chain(&result.informative_nodes)
+        .find(|other| {
+            other.owner_handle != node.owner_handle
+                && other.name == node.name
+                && other.bounding_box == node.bounding_box
+                && crate::window::owned_by(other.owner_handle, node.owner_handle)
+        })
+        .map_or(node.owner_handle, |other| other.owner_handle);
+    format!(" in {:?}", crate::window::shown_name(owner))
+}
+
+/// Says which windows the last look could not read, of what application they
+/// are and how often that was so: what is not listed then can still be there.
+fn unread_note(unread: &[snapshot::UnreadWindow], looks: u32, attempts: u32) -> String {
+    let Some(first) = unread.first() else {
+        return String::new();
+    };
+    let names: Vec<_> = unread.iter().map(|window| window.describe()).collect();
+    let others: Vec<_> = crate::window::titled_windows_of(crate::window::process_id(first.handle))
+        .into_iter()
+        .filter(|window| unread.iter().all(|unread| unread.handle != window.handle))
+        .map(|window| format!("{:?}", window.title))
+        .collect();
+    format!(
+        " Whether it is there is not known: at the last look {}, and {looks} of {attempts} looks \
+         left a window unread.{}",
+        names.join("; "),
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!(" Other windows of that application: {}.", others.join(", "))
+        }
+    )
 }
 
 /// Whether `node` is one the element conditions ask for: its name contains
@@ -786,6 +839,13 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     if params.exact.is_some() && !condition.is_of_window() {
         return Err("exact goes with active_window, window_open and window_closed".to_string());
     }
+    let this_window_only = params.this_window_only == Some(true);
+    if this_window_only && (condition.is_of_window() || !given(&params.window_name)) {
+        return Err(
+            "this_window_only goes with the text and element conditions and a window_name"
+                .to_string(),
+        );
+    }
     if condition.is_of_window() {
         if window_needle(&params).is_empty() {
             return Err(format!(
@@ -822,7 +882,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         role: None,
         max_elements: None,
         summary: None,
-        alone: false,
+        alone: this_window_only,
     };
 
     let started = Instant::now();
@@ -834,6 +894,9 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     let mut attempts = 0;
     let mut failures = 0;
     let mut last_error = None;
+    // The windows the last look could not read, and how many looks had some.
+    let mut unread = Vec::new();
+    let mut unread_looks = 0;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(snapshot_timeout_ms) = snapshot_timeout_ms(remaining) else {
@@ -844,8 +907,9 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
             } else {
                 timeout_hint(condition, &params)
             };
+            let unread = unread_note(&unread, unread_looks, attempts);
             return Err(format!(
-                "Timed out after {elapsed:.2}s waiting for '{}': {hint}. {detail}",
+                "Timed out after {elapsed:.2}s waiting for '{}': {hint}. {detail}{unread}",
                 params.condition
             ));
         };
@@ -857,6 +921,10 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         } else {
             snapshot::capture_for_polling(&snapshot_params)
         };
+        if let Ok(result) = &captured {
+            unread.clone_from(&result.unread);
+            unread_looks += u32::from(!unread.is_empty());
+        }
         let matched = match captured {
             Ok(result) => evaluate_condition(condition, &params, &result).or_else(|| {
                 if !watch_elements || Instant::now() >= deadline {
@@ -1080,6 +1148,7 @@ mod tests {
             focused_window_title: None,
             window_titles: Vec::new(),
             complete: true,
+            unread: Vec::new(),
             actionable_complete: true,
         }
     }

@@ -434,3 +434,232 @@ fn a_program_launched_by_name_comes_with_its_window() {
     let (ok, answer, _) = session.call("App", json!({"mode": "close", "name": window}));
     assert!(ok && answer.contains("closed"), "{answer}");
 }
+
+/// What a window that answers UI Automation shows of its choices, and what
+/// changing them answers.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn choices_are_read_and_made_for_what_they_are() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("settings");
+    let window = app.title.clone();
+    let full = format!("{}.ext", "long".repeat(24));
+
+    // The whole text of a combo box with a field in it.
+    let (_, text, _) = session.call(
+        "Snapshot",
+        json!({"window": window, "find": "File name", "full_value": true}),
+    );
+    assert!(text.contains(&full), "{text}");
+
+    // A row's box is told apart from its selection.
+    let (_, text, _) = session.call("Snapshot", json!({"window": window, "find": "bar"}));
+    assert!(line_of(&text, "Print bar").contains("checked"), "{text}");
+    assert!(line_of(&text, "Draw bar").contains("unchecked"), "{text}");
+
+    // Rows of one name are counted by what their other columns hold.
+    let verify = |find: &str, count: u32| {
+        json!({"steps": [{"tool": "Pause", "ms": 0, "verify": {
+            "window": window, "role": "listitem", "find": find, "find_value": true,
+            "count": count, "timeout": 2,
+        }}]})
+    };
+    let (ok, text, _) = session.call("Sequence", verify("output", 2));
+    assert!(ok, "{text}");
+    let (ok, text, _) = session.call("Sequence", verify("output", 3));
+    assert!(!ok && text.contains("count 2"), "{text}");
+
+    // A number out of the range of its buttons is held, and said to be.
+    let margin = {
+        let (_, text, _) = session.call("Snapshot", json!({"window": window, "role": "edit"}));
+        id_of(&text, "\"Margin\"")
+    };
+    let (ok, text, _) = session.call(
+        "Type",
+        json!({"label": margin, "text": "31", "clear": true}),
+    );
+    assert!(ok && text.contains("from 0 to 30"), "{text}");
+    assert!(text.contains("outside"), "{text}");
+    assert!(text.contains("may check or apply it later"), "{text}");
+
+    // A double-click that only selects its row does not read as more.
+    let (_, text, _) = session.call(
+        "Snapshot",
+        json!({"window": window, "role": "listitem", "find": "Sub"}),
+    );
+    let row = id_of(&text, "\"Sub\"");
+    let (_, text, _) = session.call(
+        "InvokeElement",
+        json!({"element_id": row, "action": "double_click"}),
+    );
+    assert!(
+        text.contains("was not selected before and now is"),
+        "{text}"
+    );
+    let (_, text, _) = session.call(
+        "InvokeElement",
+        json!({"element_id": row, "action": "double_click"}),
+    );
+    assert!(text.contains("was selected already"), "{text}");
+
+    // Choosing in an open list closes the list, not the window.
+    let (ok, text, _) = session.call(
+        "InvokeElement",
+        json!({"window": window, "find": "Kind", "role": "combobox", "action": "expand"}),
+    );
+    assert!(ok, "{text}");
+    let (_, text, _) = session.call(
+        "Snapshot",
+        json!({"window": window, "role": "listitem", "find": "Startup module"}),
+    );
+    assert!(text.contains("Startup module"), "{text}");
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "text_exists", "text": "Fixed cycle", "window_name": window, "timeout": 3}),
+    );
+    assert!(ok, "{text}");
+    let (ok, text, _) = session.call(
+        "InvokeElement",
+        json!({"window": window, "find": "Startup module", "role": "listitem", "action": "select"}),
+    );
+    assert!(ok, "{text}");
+    app.says("kind Startup module");
+    assert!(!text.contains("The window closed."), "{text}");
+    assert!(text.contains("Startup module"), "{text}");
+    let (_, text, _) = session.call(
+        "Snapshot",
+        json!({"window": window, "role": "listitem", "find": "Fixed cycle"}),
+    );
+    assert!(text.contains("Matches: 0"), "{text}");
+}
+
+/// A menu path that ends at a menu of its own opens it and says so.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_menu_path_that_ends_at_a_submenu_lists_it() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("settings");
+    let (ok, text, _) = session.call(
+        "Sequence",
+        json!({"steps": [{"tool": "Menu", "window": app.title, "path": ["Tools", "Customize"]}]}),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("none of its items was chosen"), "{text}");
+    assert!(text.contains("delivered_verified"), "{text}");
+    let toolbars = id_of(&text, "\"Toolbars\"");
+    let (ok, text, _) = session.call("InvokeElement", json!({"element_id": toolbars}));
+    assert!(ok, "{text}");
+    app.says("chose Toolbars");
+}
+
+/// The same choices in a dialog that holds up UI Automation.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn choices_of_a_dialog_are_read_without_ui_automation() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("modal");
+    let (_, text, _) = session.call(
+        "InvokeElement",
+        json!({"window": app.title, "find": "Open", "role": "button"}),
+    );
+    if let Some(described) = text.lines().find(|line| line.contains("with buttons")) {
+        let buttons = described.split("It also has").next().unwrap();
+        assert!(!buttons.contains("Reset all"), "{described}");
+        assert!(
+            described.contains("checkbox \"Reset all\" (checked)"),
+            "{described}"
+        );
+    }
+    let dialog = "Settings dialog";
+    let (_, text, _) = session.call("Snapshot", json!({"window": dialog, "role": "slider"}));
+    assert!(text.contains("40 (0-200)"), "{text}");
+    let (_, text, _) = session.call("Snapshot", json!({"window": dialog, "role": "listitem"}));
+    assert!(line_of(&text, "input").contains("checked"), "{text}");
+    let (_, text, _) = session.call(
+        "Snapshot",
+        json!({"window": dialog, "find": "File name", "full_value": true}),
+    );
+    assert!(
+        text.contains(&format!("{}.ext", "long".repeat(24))),
+        "{text}"
+    );
+    let (ok, text, _) = session.call(
+        "InvokeElement",
+        json!({"window": dialog, "find": "Kind", "role": "combobox", "action": "expand"}),
+    );
+    assert!(ok, "{text}");
+    let (_, text, _) = session.call(
+        "Snapshot",
+        json!({"window": dialog, "find": "Startup module", "role": "listitem"}),
+    );
+    let (ok, text, _) = session.call(
+        "InvokeElement",
+        json!({"element_id": id_of(&text, "Startup module")}),
+    );
+    assert!(ok, "{text}");
+    app.says("kind Startup module");
+    assert!(!text.contains("The window closed."), "{text}");
+
+    // Which of two buttons of one name a wait found, and only the one meant.
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "element_enabled", "text": "OK", "window_name": app.title, "timeout": 3}),
+    );
+    assert!(ok && text.contains("in \"Settings dialog\""), "{text}");
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "element_enabled", "text": "OK", "window_name": app.title,
+               "this_window_only": true, "timeout": 1}),
+    );
+    assert!(!ok, "{text}");
+    let (ok, text, _) = session.call(
+        "InvokeElement",
+        json!({"window": dialog, "find": "OK", "role": "button"}),
+    );
+    assert!(ok, "{text}");
+    app.says("dialog closed");
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "element_enabled", "text": "OK", "window_name": app.title,
+               "this_window_only": true, "timeout": 3}),
+    );
+    assert!(ok && text.contains(&app.title), "{text}");
+}
+
+/// A window that answers is judged by itself while another window of its
+/// application does not, and one that does not is not said to lack something.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_busy_window_does_not_hide_what_the_progress_window_shows() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let mut app = FormApp::launch("progress");
+    let progress = format!("Working {}", app.child.id());
+    app.ask("hang");
+    app.says("hanging");
+    let (ok, text, _) = session.call(
+        "Sequence",
+        json!({"steps": [{"tool": "Pause", "ms": 0, "verify": {
+            "window": progress, "role": "button", "find": "Cancel", "count": 1, "timeout": 2,
+        }}]}),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("is not responding"), "{text}");
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "element_exists", "text": "Done",
+               "window_name": format!("pid:{} Form App", app.child.id()), "timeout": 2}),
+    );
+    assert!(!ok && text.contains("is not responding"), "{text}");
+    assert!(text.contains(&progress), "{text}");
+    app.says("awake");
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "element_exists", "text": "Done",
+               "window_name": format!("pid:{} Form App", app.child.id()), "timeout": 5}),
+    );
+    assert!(ok, "{text}");
+}

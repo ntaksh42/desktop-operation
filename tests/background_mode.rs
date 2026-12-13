@@ -157,26 +157,17 @@ fn input_only_tools_refuse_instead_of_sending_input() {
     let title = "Background Refusals";
     let app = TestApp::launch_behind(title);
     let _mode = BackgroundMode::on();
-    let edit = edit_nodes(&app, title).remove(0);
     app.drain_events();
 
     let error = click::click(ClickParams {
         loc: Some(ListOrString::List(vec![10, 10])),
         label: None,
-        button: Some(ClickButton::Right),
+        button: Some(ClickButton::Middle),
         clicks: Some(1),
         modifier: None,
     })
     .unwrap_err();
     assert!(error.to_lowercase().contains("background mode"), "{error}");
-
-    let mut enter = type_params(edit.element_id, "x", true, CaretPosition::Idle);
-    enter.press_enter = Some(BoolOrString::Bool(true));
-    assert!(
-        typing::type_text(enter)
-            .unwrap_err()
-            .contains("press_enter")
-    );
 
     let error = scroll::scroll(ScrollParams {
         named_target: Default::default(),
