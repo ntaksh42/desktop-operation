@@ -36,6 +36,7 @@ Fast capture: text summary + PNG. No UI tree.
 |---|---|---|---|
 | use_annotation | bool | false | currently a no-op — accepted but ignored (unlike Snapshot's) |
 | width_reference_line / height_reference_line | int? | null | grid lines; both required to take effect |
+| format | png \| jpeg \| webp | png | jpeg is the smallest for photos and drawings; webp is lossless and smaller than png |
 | display | [int]? | null | restrict capture to display indices (see DisplayInventory) |
 | window | string? | null | fuzzy title match; capture only that window, even when covered. Incompatible with `display` |
 
@@ -77,6 +78,8 @@ Records the screen, displays, or one window to an animated GIF. Two calls: `star
 
 ### Process targeting
 
+A name that fits no title is looked up among the names of open menu popups, then among executable and package names (`window="notepad"` works whatever language the title is in). When several windows fit equally well, nothing is done and the answer lists each as `"pid:N title"`, ready to pass. When one was chosen among several, the answer names the others. A name that fits only a hidden window, or one on another virtual desktop, says so.
+
 Use `window="pid:1234 Editor"` to restrict a title search to one process. Use `pid:1234` alone only for a process with one titled window. Title matching in this mode is a case-insensitive substring with exact names preferred. Ambiguous targets fail. Snapshot window tables include PID. The same selector works in InvokeElement, Screenshot, Menu, and WaitFor's window_name. Window existence waits accept any matching title in the specified PID.
 
 ### Snapshot
@@ -89,6 +92,8 @@ UI accessibility tree with element ids and semantic actions.
 |---|---|---|---|
 | scope | "foreground" \| "all" | foreground | `all` = whole-desktop discovery |
 | window | string? | null | fuzzy title match for one app; incompatible with scope=all |
+| root_id | uint64? | null | read only the element with this id, or the one other elements name as their `parent=` (a tree, list, table or pane), and what is inside it. Faster and shorter than the whole window; ids given before stay usable. Takes the place of `window`, `scope` and `display` |
+| max_elements | int? | null | most element lines listed, after `find` and `role`; says how many were left out |
 | timeout_ms | int | 2000 (8000 for `scope=all`) | 100-30000; soft scan budget; slow provider calls may overrun it; partial trees are marked truncated |
 | use_vision | bool | false | adds an annotated screenshot of the named window if `window` is set and `display` is omitted |
 | use_dom | bool | false | browser DOM extraction (Chrome/Edge/Firefox); requires use_ui_tree=true |
@@ -98,7 +103,7 @@ UI accessibility tree with element ids and semantic actions.
 | width_reference_line / height_reference_line | int? | null | |
 | summary | bool | false | only element counts per window and control type; requires use_ui_tree=true |
 | find | string? | null | only elements with this text in their name or automation id; requires use_ui_tree=true |
-| find_value | bool | false | include list item descriptions in `find`, including offscreen ListView rows. Use the returned model name or visible id to act |
+| find_value | bool | false | let `find` also match what a control holds: a field's text, a choice, a list row's other columns, including offscreen ListView rows. When nothing matches, labels whose field could not be read are named |
 | full_value | bool | false | read one matched edit in full, JSON-escaped. Use find or role without summary. Passwords are excluded. Native fields over 65,536 UTF-16 units report unavailable |
 | role | string? | null | only elements of this control type, such as `button`; combines with `find`; requires use_ui_tree=true |
 
@@ -132,7 +137,7 @@ For a single delivered action, `status="processing"` means a new progress dialog
 |---|---|---|---|
 | element_id | uint64? | null | from a retained Snapshot or an earlier InvokeElement's new controls; give ids or find/role, not both |
 | element_ids | [uint64]? | null | several ids invoked in order, after element_id; stops at the first failure and reports what ran |
-| action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse / double_click; check, uncheck, expand and collapse do nothing when the element is already so. `double_click` is for a row or picture that acts only when double-clicked, such as a parts list that adds the part to a layout: it selects the row when it can, then posts the double-click message and the release to the window under the element's center. It does not move the cursor, and sends no press first, because a list that gets a posted press starts a drag. A window whose class does not take double-clicks is refused |
+| action | string | auto | auto / invoke / select / add_to_selection / toggle / check / uncheck / expand / collapse / context_menu / double_click; check, uncheck, expand and collapse do nothing when the element is already so. `double_click` is for a row or picture that acts only when double-clicked, such as a parts list that adds the part to a layout: it selects the row when it can, then posts the double-click message and the release to the window under the element's center. It does not move the cursor, and sends no press first, because a list that gets a posted press starts a drag. A window whose class does not take double-clicks is refused |
 | wait_for | string? | null | then wait until the application shows this text |
 | wait_for_gone | string? | null | then wait until it no longer does |
 | wait_for_window | string? | null | wait for a new window in the target process by case-insensitive title substring (one action only). Existing windows do not count. Check the dialog text for success or failure. |
@@ -151,7 +156,7 @@ The result also comes as structured content:
 
 | field | meaning |
 |---|---|
-| outcome | `completed`; `stopped` at an element that failed; `wait_timed_out`; `refused` before anything was done, with only `message` and an empty `elements` besides |
+| outcome | `completed`; `dialog_opened` when a dialog that asks something came up and ended the wait early (`message` has its text and buttons); `stopped` at an element that failed; `wait_timed_out`; `refused` before anything was done, with only `message` and an empty `elements` besides |
 | elements[] | one per requested element, in order: `element_id`, `sent` (`yes` / `no` / `unknown`), `confirmed`, and when known `action` and `state` |
 | waits[] | `text`, `gone`, `met` |
 | opened_windows[] | titles |
@@ -159,6 +164,8 @@ The result also comes as structured content:
 | new_elements_not_listed | how many more appeared, when over 25 |
 | message | the text of the response, without the disposition line and without the list of new controls, which is in `new_elements` |
 | disposition, retry_safe | as above, from the elements' `sent` and `confirmed` |
+
+The response also names the other controls whose state the action changed (`Other controls changed: checkbox "Manual" checked -> unchecked`), and says when only a small part of the window's picture changed.
 
 `confirmed` is true when the state was read back, a window opened, a wait was met by text that had not been there before, a modal dialog blocked the window, or pressing a window's Close button (`automation_id="close"`) hid/closed the window. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.
 
@@ -181,13 +188,15 @@ Without `headed`, the control at the point in the last Snapshot's windows is pre
 | param | type | default | notes |
 |---|---|---|---|
 | text | string | required | |
-| loc / label | | one required | |
+| loc / label | | one required without `headed` | with `headed`, leave both out to type into what has the keyboard focus (refused when another application than the last Snapshot's is in front) |
 | clear | bool | false | replace the content |
 | caret_position | start \| idle \| end | idle | without `headed`, start prepends and the others append |
 | press_enter | bool | false | needs `headed` |
 | report_text | bool | false | with background combo box selection and no Enter, report newly visible text in the same window |
 
-Without `headed`, the value is set and read back: `Field now holds "..."`, or `Input warning` when the field holds something else. Non-Win32 UIA password fields require `clear=true`, and passwords are never read back. Sliders (`RangeValuePattern`) move to the numeric value in `text`. UIA combo boxes (including XAML combo boxes and web `<select>`) pick the item matching `text` when **`clear=true`** (native Win32 fixed-list combo boxes also pick with `clear=false`), or error listing available items.
+Number fields with up and down buttons take and show their value like a text field. A field that is read-only or disabled is refused before anything is sent.
+
+Without `headed`, the value is set and read back: `Field now holds "..."` (a long text is cut and says so), or `Input warning` when the field holds something else. Non-Win32 UIA password fields require `clear=true`, and passwords are never read back. Sliders (`RangeValuePattern`) move to the numeric value in `text`. UIA combo boxes (including XAML combo boxes and web `<select>`) pick the item matching `text` when **`clear=true`** (native Win32 fixed-list combo boxes also pick with `clear=false`), or error listing available items.
 
 With `headed`, the field is clicked and typed into, and `clear=true` tries UIA `ValuePattern::SetValue("")` first, falling back to Ctrl+A then Backspace when no writable `ValuePattern` exists. If the click does not bring the keyboard to the clicked window, as when another program's floating button lies over the field, nothing is typed and the call fails; with an id, a part of the field that is not covered is clicked instead. Text of 20+ UTF-8 bytes containing none of `\n`, `\t`, `\r` uses clipboard paste only when the clipboard has no non-text formats; otherwise it is sent per keystroke. The prior text is restored unless another application changed the clipboard. Partial paste delivery returns an error without resending; unverifiable delivery returns a warning. `\n` becomes Enter, `\t` becomes Tab.
 
@@ -200,6 +209,8 @@ With `headed`, the field is clicked and typed into, and `clear=true` tries UIA `
 | direction | up \| down \| left \| right | down | must match type (mismatch returns `not_delivered`) |
 | wheel_times | int | 1 | 0–100; 1 wheel ≈ 3-5 lines |
 | modifier | string? | null | shift / ctrl / alt / win — e.g. ctrl+wheel to zoom; needs `headed` |
+
+Without `headed`, the nearest container that scrolls moves through UI Automation. A drawing area without one gets the wheel as a message, and the answer says whether its picture changed and, when it did not, that `headed` is needed.
 
 `type` is the wire name for the axis parameter; send `type`, not `scroll_type`.
 
@@ -229,7 +240,7 @@ Passing from_loc/duration with drag=false is an error.
 | locs | [[x,y,text],...]? | | at least one of locs/labels; may combine (`locs` run first, then `labels`) |
 | labels | [[id,text],...]? | | |
 
-Applies Type with clear=true to each field in order.
+Applies Type with clear=true to each field in order. Fields known to take no text are found before the first is written, and then nothing is written. When a later field fails, the answer says which ones were written.
 
 Without `headed`, each field is written and read back as by Type.
 
@@ -260,7 +271,7 @@ What a step can wait for before the next one runs:
 
 An InvokeElement step with `wait_for_window` binds the exact matching window to `@opened`. It takes precedence if you also pass `opens_window: true`. If that window closes, inspect the result instead of repeating the action.
 
-The batch disposition describes delivery. Read `structuredContent.steps` for the actions that ran. Each entry has a one-based `step`, `tool` and `action_ok` (the tool returned successfully before any additional step checks). InvokeElement also reports its own `disposition`, `outcome` and, when requested, `window_wait.met` and `waits[].met`. Check `opened`, `until_met` and `verified` for additional conditions that ran. A matched title does not establish that the operation succeeded. Read the result dialog.
+The batch disposition describes delivery. Read `structuredContent.steps` for the actions that ran. Each entry has a one-based `step`, `tool` and `action_ok` (the tool returned successfully before any additional step checks). Every step that acts has its own `disposition`; InvokeElement adds `outcome` and, when requested, `window_wait.met` and `waits[].met`. Check `opened`, `until_met` and `verified` for additional conditions that ran. A matched title does not establish that the operation succeeded. Read the result dialog.
 
 After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (also in Menu and `verify`, and as `window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
 
@@ -273,6 +284,7 @@ After an `opens_window` step, later steps of the same call name that window with
 ```
 
 - `find` / `role` look only in that window and popups shown since, and wait up to 3 s for a control that is not there yet. Several that fit are listed and nothing is done, as usual.
+- A window that holds nothing to operate (a helper an editor puts up beside its input) is answered with the selector of the window it belongs to, the keyboard focus and a picture.
 - Nothing runs when no earlier step has `opens_window`. The batch stops when the window has closed.
 - Click, Move and Keys take no `window`; WaitFor's `window_open` and `active_window` do not take `@opened`.
 
@@ -298,14 +310,16 @@ Control names match Snapshot whitespace. Field values and window titles keep the
 
 | param | type | default | notes |
 |---|---|---|---|
-| condition | string | required | text_exists / text_gone / active_window (in front) / window_open (in front or not) / element_exists / element_enabled / focused_element (aliases: text / gone / window / open / element / enabled / focused) |
+| condition | string | required | text_exists / text_gone / active_window (in front) / window_open (in front or not) / window_closed / element_exists (a disabled one counts) / element_enabled / focused_element (aliases: text / gone / window / open / closed / element / enabled / focused) |
 | text | string? | | casefold substring for text/element conditions; optional for `focused_element` (any focused element); fallback title for `active_window`/`window_open` if `window_name` is omitted |
-| window_name | string? | | the title for active_window and window_open; for the others, the window to look in, which need not be in front (default: the foreground window) |
+| automation_id | string? | | for the element conditions: the whole automation id, instead of or along with `text` |
+| exact | bool | false | for the window conditions: match the whole title, so that `Export` does not mean `Export - Options` |
+| window_name | string? | | the title for active_window, window_open and window_closed; for the others, the window to look in, which need not be in front (default: the foreground window) |
 | timeout | float | 10.0 | 0 < timeout ≤ 120 |
 | interval | float | 0.1 | 0 < interval ≤ 5 (`element_exists`/`element_enabled` with `use_dom=false` use UIA notifications and back off up to 0.4 s at default) |
 | use_dom | bool | false | |
 
-Polls without screenshots; returns as soon as the condition holds. Timeout returns an error result.
+Polls without screenshots; returns as soon as the condition holds. Timeout returns an error result. A text wait in an application that puts up a dialog asking something ends early with the dialog's text and buttons.
 
 ## Apps and windows
 
@@ -313,16 +327,19 @@ Polls without screenshots; returns as soon as the condition holds. Timeout retur
 
 | param | type | default | notes |
 |---|---|---|---|
-| mode | launch \| launch_executable \| resize \| switch | launch | |
-| name | string? | | launch/switch (required) and resize (optional, defaults to foreground window): fuzzy match on Start Menu name or window title. For absolute paths use mode=launch_executable and executable instead |
-| executable | string? | | launch_executable: path to exe (expands `~` and resolves relative paths), must exist |
+| mode | launch \| launch_executable \| resize \| switch \| close \| minimize \| maximize \| restore | launch | |
+| name | string? | | launch/switch/close (required) and resize/minimize/maximize/restore (optional, defaults to foreground window): fuzzy match on Start Menu name or window title. For absolute paths use mode=launch_executable and executable instead |
+| executable | string? | | launch_executable: path to exe (expands `~` and resolves relative paths), or a program name found on the PATH |
 | args | [string]? | | launch_executable only; separated argv, no shell |
 | cwd | string? | | launch_executable only; expands `~` and relative paths, must be an existing dir |
 | window_loc | [x,y]? | | resize |
 | window_size | [w,h]? | | resize |
-| snapshot | bool | false | launch/resize/switch: append the window's Snapshot (with element ids) to the response |
+| snapshot | bool | false | append the window's Snapshot (with element ids) to the response |
 
-Mixing parameters across modes is an error. `launch` resolves the name via Start Menu apps and waits up to 10 s for the window, which opens behind the user's unless `headed`. `switch` needs `headed`. `launch_executable` returns JSON `{pid, executable, args, cwd}`. A call that did nothing, such as an unknown name or a resize of a maximized window, is a tool error (`isError`).
+Mixing parameters across modes is an error. `launch` resolves the name via Start Menu apps and waits up to 10 s for the window, which opens behind the user's unless `headed`. `switch` needs `headed`. `launch_executable` returns JSON `{pid, executable, args, cwd, window}`; `window` is the selector of the window that came up within 10 s, null for a command-line program.
+
+`close` asks the window to close as its close button does and answers with one of: closed, hidden (the application keeps running), the dialog it put up (`Save the changes?` with its buttons), or still open after 1.5 s. Prefer it to `Process` kill, which loses unsaved work. `minimize`, `maximize` and `restore` leave the user's window in front, and are read back.
+ A call that did nothing, such as an unknown name or a resize of a maximized window, is a tool error (`isError`).
 
 ## System
 
@@ -332,12 +349,13 @@ Mixing parameters across modes is an error. `launch` resolves the name via Start
 |---|---|---|
 | command | string | required |
 | timeout | int seconds | 30 (clamped to 0–3600) |
+| cwd | string? | user home |
 
-Response is always `Response: {output}\nStatus Code: {code}`. Runs with -NoProfile, cwd = user home, UTF-8 output. On timeout the process tree is killed and status code 1 returned. Each output stream retains at most 1 MiB; omitted output is marked. Failed commands include both stdout and stderr.
+Response is always `Response: {output}\nStatus Code: {code}`. Runs with -NoProfile and UTF-8 output. A `cwd` that is not a folder is refused before the command runs. On timeout the process tree is killed and status code 1 returned. Each output stream retains at most 1 MiB; omitted output is marked. Failed commands include both stdout and stderr.
 
 ### FileSystem
 
-`read`, `write`, `edit`, `copy`, `move`, and `delete` reject sensitive filenames (`.env*`, `id_rsa*`, `credentials*`, `*.pem`, `*.key`, `*.pfx`, including canonicalized targets) unless `WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1`. Copy/move reject identical paths, hard-link aliases, and overlapping directory trees. Copies are staged before replacing an existing destination. Edit preserves BOMs and refuses invalid decoding or unmappable output characters. Recursive scans stop at 100,000 entries and report unreadable/truncated scans; content search skips sensitive, unreadable, and >10 MiB files. Matching lines are limited to 1,000 characters.
+`read`, `write`, `edit`, `copy`, `move`, and `delete` reject sensitive filenames (`.env*`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `credentials*`, `.git-credentials*`, `.htpasswd*`, `.npmrc`, `.netrc`, `_netrc`, `.pypirc`, `.pgpass`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.ppk`, including canonicalized targets) unless `WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1`. Copy/move reject identical paths, hard-link aliases, and overlapping directory trees. Copies are staged before replacing an existing destination. Edit preserves BOMs and refuses invalid decoding or unmappable output characters. Recursive scans stop at 100,000 entries and report unreadable/truncated scans; content search skips sensitive, unreadable, and >10 MiB files. Matching lines are limited to 1,000 characters.
 
 | param | type | default | notes |
 |---|---|---|---|
@@ -393,7 +411,13 @@ set creates missing keys automatically.
 
 ### Notification
 
-`title`, `message`, `app_id` — all required. Sends a Windows toast.
+| param | type | default | notes |
+|---|---|---|---|
+| mode | send \| list | send | |
+| title / message | string? | | send (both required) |
+| app_id | string? | Windows PowerShell's | send: Application User Model ID the toast is shown under |
+
+`list` reads up to 50 toasts now in the notification center, newest first: time, application, text. It needs the user's permission in Windows settings, and says so when that is missing.
 
 ### Doctor
 

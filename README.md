@@ -4,7 +4,7 @@ Windows desktop automation MCP server (Rust).
 
 ## Install (Claude Code)
 
-When the Codex CLI is available, the installer warns if an existing Codex desktop-operation registration points to a different executable. It leaves the Codex configuration unchanged.
+When the Codex CLI is available, the installer warns if an existing Codex desktop-operation registration points to a different executable. It leaves the Codex configuration unchanged unless you pass `-Codex`, which registers the server in Codex as well and installs the skill to `%USERPROFILE%\.agents\skills`. `-AgentSkills` installs only the skill there.
 
 No Rust toolchain required - this downloads a prebuilt binary from GitHub
 Releases:
@@ -77,9 +77,9 @@ keep image context and memory usage bounded.
 
 | Environment variable | Description |
 | --- | --- |
-| `WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1` | Allows FileSystem access to sensitive names such as `.env*`, `id_rsa*`, `*.pem`, `*.key`, `*.pfx`, and `credentials*`. Access is denied by default. |
+| `WINDOWS_MCP_ALLOW_SENSITIVE_FILES=1` | Allows FileSystem access to sensitive names such as `.env*`, SSH private keys (`id_rsa*`, `id_ed25519*`, ...), `.npmrc`, `.netrc`, `*.pem`, `*.key`, `*.pfx`, and `credentials*`. Access is denied by default. |
 | `WINDOWS_MCP_DISABLED_TOOLS` | Comma-separated tool names to disable, matched case-insensitively. |
-| `WINDOWS_MCP_AUDIT_LOG` | JSONL audit-log path. Each call records only its timestamp, session label, tool name, and success status. |
+| `WINDOWS_MCP_AUDIT_LOG` | JSONL audit-log path. Each call records only its timestamp, session label, tool name, success status, and duration. `scripts/trace_report.ps1` turns it into an HTML table. |
 | `WINDOWS_MCP_SESSION_LABEL` | The name this server shows on its session badge and writes to the audit log. Defaults to the folder the server started in, followed by the start of the client's session id (or the process id). |
 | `WINDOWS_MCP_SESSION_BADGE` | Set to `0`, `false`, or `off` to hide the badge that names the session and tool while a UI tool runs. It sits on the upper edge of the window being acted on, or in the lower right corner when a call names no window, and stays dimmed for 15 seconds after the last call, or until that window closes. Each session gets its own color. Like the input border, it never appears in Screenshot or Snapshot output. |
 | `WINDOWS_MCP_INPUT_SETTLE_MS` | Delay in milliseconds after input actions. Defaults to `20`; values are clamped to `0`–`5000`. |

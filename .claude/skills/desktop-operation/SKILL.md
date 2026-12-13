@@ -28,9 +28,10 @@ Every tool call costs a model round trip, far more than the call itself (0.1–0
 1. **Act on a control you can name, without observing first.** `InvokeElement(window="Notepad", find="File", role="menuitem")` scans the window and acts when one control fits (exact name beats substring). When several fit, nothing is sent and candidate ids are listed for the next call. Omitting `window` targets the latest Snapshot's window.
    - Use `window="pid:1234 Editor"` to restrict same-title windows by PID. Snapshot with find includes offscreen native list rows and their values without scrolling. For duplicate names, check the section and use a visible row id. Use Sequence step `verify` with a window and find/count or title_excludes to check the outcome before continuing.
    - For standard Windows lists, InvokeElement can reveal a unique offscreen row by exact name after a visible miss. For menus use one Sequence step with `{"tool":"Menu","window":"Editor","path":["File","Save"]}` and exact names.
+   - A window can be named by its program (`window="notepad"`) when its title is unknown or in another language.
    - If InvokeElement returns `status=processing`, verify the result with WaitFor or Snapshot before proceeding. Do not resend the action.
 2. **Otherwise observe, narrowly:**
-   - `Snapshot` — UI accessibility tree with element ids and supported semantic actions. Scans the foreground app by default; pass `window` (fuzzy title) for one app, or `scope="all"` for whole-desktop discovery. Narrow output with `find` (name or automation id substring), `role` (control type), or `summary=true` (counts per window/type), e.g. `Snapshot(window="Notepad", find="Save", role="button")`. Request an unfiltered tree only when layout hierarchy matters.
+   - `Snapshot` — UI accessibility tree with element ids and supported semantic actions. Scans the foreground app by default; pass `window` (fuzzy title) for one app, or `scope="all"` for whole-desktop discovery. Narrow output with `find` (name or automation id substring), `role` (control type), or `summary=true` (counts per window/type), e.g. `Snapshot(window="Notepad", find="Save", role="button")`. Request an unfiltered tree only when layout hierarchy matters. To read one part again (a tree, list or pane), pass its id, or the `parent=` of its items, as `root_id`.
    - `Screenshot` — PNG + cursor position + window summaries, no element ids. Use for visual inspection or checking what the user sees. Pass `window` to capture a single window even while covered.
 3. **Act** semantically rather than by coordinates:
    - `InvokeElement` with `element_id` / `element_ids` — activates controls via UIA patterns (`Invoke` / `Select` / `Toggle` / `ExpandCollapse` / `LegacyIAccessible`) with no screen coordinates. `action="check"`, `"uncheck"`, `"expand"`, and `"collapse"` are idempotent no-ops when already in that state. `action="double_click"` double-clicks a row or picture that does something only when double-clicked (a parts list that adds to a layout), still in the background.
@@ -92,10 +93,12 @@ Prefer non-UI tools whenever they accomplish the goal: editing files via `FileSy
 | Record a sequence of actions as an animated GIF | `Record` (`action="start"`, act, then `action="stop"`) |
 | Press / toggle / expand a control you can name | `InvokeElement` with `window`, `find`, `role` |
 | Discover controls you cannot name yet | `Snapshot` with `window` + `find` / `role` / `summary` |
+| Close a window without losing work | `App` with `mode="close"`: answers with the dialog when it asks whether to save. Not `Process` kill |
+| Minimize, maximize or restore a window behind the user's | `App` with `mode="minimize"` / `"maximize"` / `"restore"` |
 | Launch or resize an app | `App` (`snapshot=true` returns element ids in one call; `switch` needs `headed=true` and is rarely needed) |
 | Run commands, scripts, or system queries | `PowerShell` |
 | Read, write, uniquely edit, list, or grep files | `FileSystem` (relative paths resolve from Desktop; sensitive files like `.env*` / keys are blocked by default) |
-| Wait for UI state | `WaitFor` (not `Wait`) |
+| Wait for UI state | `WaitFor` (not `Wait`); `condition="window_closed"` with `exact=true` for a dialog or progress window to go |
 | Several inputs in a row without looking between them | `Sequence` (Click, Type, Keys, Scroll, Move, Shortcut, InvokeElement, WaitFor, Snapshot, Screenshot, Settle, Pause steps) |
 | Keyboard shortcut | Prefer menu item / button via `InvokeElement`; else `Shortcut` with `headed=true` (use `plus`/`minus` for `+`/`-` keys) |
 | Fetch a web page as Markdown | `Scrape` |
@@ -130,6 +133,7 @@ InvokeElement(element_id=8589934609)
 - **`Type` behavior by control kind**:
   - **Text fields**: `clear=true` replaces content; `clear=false` (default) appends, or prepends with `caret_position="start"`. Background `Type` reads the value back (`Input warning` if it differs).
   - **Combo boxes, web `<select>`, and password fields**: Pass **`clear=true`**. UIA combo boxes and web `<select>` elements only select matching item text when `clear=true` (and `<select>` popups do not stay open in the background, making `Type(..., clear=true)` the right way to choose an option). Non-Win32 UIA password fields also require `clear=true` without `headed=true`, and passwords are never echoed back.
+  - **Number fields with up and down buttons**: read and written like a text field, with `clear=true`.
   - **Sliders (`RangeValuePattern`)**: Background `Type` sets the slider to the given number.
   - **Submitting & headed typing**: `press_enter=true` requires `headed=true`; invoke the form's submit button instead. With `headed=true`, strings of 20+ UTF-8 bytes without `\n`/`\t`/`\r` paste via clipboard when the clipboard holds no non-text formats, and otherwise type keystroke by keystroke. To fill cells of a grid, pass the entries of a row in one `Type` at its first cell, separated by the key that moves on (`"Name\nBOOL\n"`), and put the rows in one `Sequence`: each entry is taken before the next is typed, so no `Settle` is needed between them. Typing stops when a dialog rejects an entry.
 - **Headed click/scroll modifiers**: With `headed=true`, `Click` and `Scroll` accept `modifier` (`"shift"` / `"ctrl"` / `"alt"` / `"win"`) held atomically for the action (use for Ctrl+Click or Ctrl+Wheel zoom rather than racing `Shortcut` + `Click`), and `Click` supports `clicks=0` (hover), `2` (double), and `3` (select line).
