@@ -194,7 +194,32 @@ pub(crate) fn name_rows(window: HWND, elements: &mut [RawElement]) {
                 element.value = rest.chars().take(MAX_VALUE_CHARS).collect();
             }
             element.list_view = Some(list.0 as isize);
+        } else if element.name.trim().is_empty() {
+            // A blank, owner-drawn row is not necessarily a group header.
+            // Only use a heading supplied by the accessibility provider.
+            let heading = elements
+                .iter()
+                .find(|child| {
+                    use windows::Win32::UI::Accessibility::{
+                        UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+                    };
+                    child.parent_index == Some(index)
+                        && !child.name.trim().is_empty()
+                        && [UIA_HeaderItemControlTypeId.0, UIA_HeaderControlTypeId.0]
+                            .contains(&child.control_type)
+                })
+                .map(|child| child.name.clone());
+            mark_unnamed_row(&mut elements[index], heading);
         }
+    }
+}
+
+fn mark_unnamed_row(row: &mut RawElement, heading: Option<String>) {
+    if let Some(title) = heading {
+        row.name = title;
+        row.states.push("heading");
+    } else {
+        row.states.push("name-unavailable");
     }
 }
 
@@ -210,7 +235,7 @@ pub(crate) fn row_name(list: isize, row: usize) -> Option<String> {
 }
 
 /// The rows of the list view `list` it shows, at most `limit` of them, as
-/// `(row, name, the other cells)`. Rows with no text are left out.
+/// Visible rows including those whose custom label cannot be read.
 pub(crate) fn shown_rows(list: HWND, limit: usize) -> Vec<(usize, String, String)> {
     let top = send(list, LVM_GETTOPINDEX, 0, 0).unwrap_or(0);
     // One more row than fits whole: the last one may show in part.
@@ -220,7 +245,7 @@ pub(crate) fn shown_rows(list: HWND, limit: usize) -> Vec<(usize, String, String
     };
     (top..reader.rows.min(top + shown.min(limit)))
         .filter_map(|row| {
-            let (name, rest) = name_and_rest(&reader.row(row)?)?;
+            let (name, rest) = name_and_rest(&reader.row(row)?).unwrap_or_default();
             Some((row, name, rest))
         })
         .collect()
@@ -493,7 +518,8 @@ impl RowReader {
             }
             cells.push(self.cell(row, column).unwrap_or_default());
         }
-        cells.iter().any(|cell| !cell.is_empty()).then_some(cells)
+        // An existing row with no text still needs a name-unavailable marker.
+        Some(cells)
     }
 }
 
@@ -509,6 +535,17 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn missing_labels_are_not_assumed_to_be_headings() {
+        let mut row = unnamed_row(0, 0);
+        mark_unnamed_row(&mut row, None);
+        assert!(row.states.contains(&"name-unavailable"));
+        let mut heading = unnamed_row(0, 1);
+        mark_unnamed_row(&mut heading, Some("Inputs".into()));
+        assert_eq!(heading.name, "Inputs");
+        assert!(heading.states.contains(&"heading"));
     }
 
     #[test]
@@ -681,7 +718,12 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
     fn unnamed_rows_are_named_from_the_list_view() {
-        static ROWS: [[&str; 2]; 3] = [["", "見出し"], ["Model-B", "Second item"], ["Model-C", ""]];
+        static ROWS: [[&str; 2]; 4] = [
+            ["", "見出し"],
+            ["Model-B", "Second item"],
+            ["Model-C", ""],
+            ["", ""],
+        ];
         let (list, top) = show_list(&ROWS);
         let list_rect = rect_of(HWND(list as *mut _));
         let mut elements = vec![
@@ -696,6 +738,7 @@ mod tests {
             unnamed_row(0, 1),
             unnamed_row(0, 2),
             unnamed_row(0, 7),
+            unnamed_row(0, 3),
         ];
         name_rows(HWND(top as *mut _), &mut elements);
         let named = |index: usize| {
@@ -710,6 +753,7 @@ mod tests {
         assert_eq!(named(3), ("Model-C", "", Some(list)));
         // A row past the end keeps its empty name.
         assert_eq!(named(4), ("", "", None));
+        assert!(elements[5].states.contains(&"name-unavailable"));
         assert_eq!(row_name(list, 1).as_deref(), Some("Model-B"));
         assert_eq!(row_name(list, 9), None);
         close(top);

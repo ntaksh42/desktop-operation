@@ -564,6 +564,9 @@ fn push_list_view(
             continue;
         };
         let mut states = Vec::new();
+        if name.is_empty() {
+            states.push("name-unavailable");
+        }
         if crate::list_view::is_row_selected(list, row) == Some(true) {
             states.push("selected");
         }
