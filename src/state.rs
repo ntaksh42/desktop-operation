@@ -358,7 +358,7 @@ pub fn resolve_element(id: u64) -> Result<ElementNode, String> {
                 element_id: id,
                 ..node.clone()
             })
-            .ok_or_else(stale);
+            .ok_or_else(|| format!("Element id {id} is stale: its Snapshot is retained, but the control cannot be uniquely identified in the current view. Call Snapshot for that window."));
     };
     state
         .nodes()
@@ -635,6 +635,7 @@ mod tests {
         assert_eq!((open.element_id, open.center), (old[1], (31, 31)));
         assert_eq!(resolve_element(new[1]).unwrap().center, (11, 11));
         let error = resolve_element(old[2]).unwrap_err();
+        assert!(error.contains("cannot be uniquely identified"));
         assert!(
             error.starts_with(&format!("Element id {} is stale", old[2])),
             "{error}"
@@ -667,7 +668,7 @@ mod tests {
         assert!(
             resolve_element(observed[0])
                 .unwrap_err()
-                .contains("is stale")
+                .contains("no longer retained")
         );
         assert_eq!(resolve_element(observed[1]).unwrap().center, (37, 37));
 
