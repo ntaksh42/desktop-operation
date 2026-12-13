@@ -384,6 +384,8 @@ pub struct SnapshotParams {
     pub find: Option<String>,
     /// Read one matched edit in full. Requires find or role, without summary. Passwords stay hidden.
     pub full_value: Option<bool>,
+    /// Include list item values (descriptions) in find, including offscreen native rows.
+    pub find_value: Option<bool>,
     #[schemars(
         description = "Return only elements of this control type, such as button or edit (case-insensitive), instead of the full report. Combines with find."
     )]
@@ -1303,6 +1305,7 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
 #[derive(Default)]
 struct Narrowing {
     full_value: bool,
+    find_value: bool,
     find: Option<String>,
     role: Option<String>,
     summary: bool,
@@ -1409,6 +1412,7 @@ impl Narrowing {
         Ok(
             (summary || find.is_some() || role.is_some()).then_some(Self {
                 full_value,
+                find_value: params.find_value.unwrap_or(false),
                 find,
                 role,
                 summary,
@@ -1423,6 +1427,9 @@ impl Narrowing {
             && self.find.as_ref().is_none_or(|text| {
                 display_name(&node.name).to_lowercase().contains(text)
                     || node.automation_id.to_lowercase().contains(text)
+                    || (self.find_value
+                        && node.control_type == "listitem"
+                        && display_name(&node.value).to_lowercase().contains(text))
             })
     }
 
@@ -1447,15 +1454,22 @@ impl Narrowing {
         let mut rows = Vec::new();
         let lists = owners.keys().copied().collect::<Vec<_>>();
         let complete = crate::list_view::visit_names(&lists, |list, row, name, read_value| {
-            if !visible.contains(&(list, row))
-                && (display_name(name).to_lowercase().contains(find)
-                    || crate::list_view::row_id(row).to_lowercase().contains(find))
-            {
-                let value = if self.summary {
+            if visible.contains(&(list, row)) {
+                return true;
+            }
+            let named = display_name(name).to_lowercase().contains(find)
+                || crate::list_view::row_id(row).to_lowercase().contains(find);
+            if named || self.find_value {
+                let value = if self.summary && named {
                     String::new()
+                } else if let Some(value) = read_value() {
+                    value
                 } else {
-                    read_value().unwrap_or_default()
+                    return false;
                 };
+                if !named && !display_name(&value).to_lowercase().contains(find) {
+                    return true;
+                }
                 rows.push(HiddenRow {
                     owner: owners[&list],
                     row,
@@ -3460,6 +3474,21 @@ mod tests {
         assert!(Narrowing::from_params(&params).is_err());
         let field = named_node("Secret", "edit", (0, 0));
         assert!(setting_with_value(&field, false).is_empty());
+    }
+
+    #[test]
+    fn value_search_is_opt_in_and_limited_to_list_items() {
+        let mut row = named_node("KV-B8RC", "listitem", (1, 2));
+        row.value = "8点リレー出力ユニット".into();
+        let mut filter = Narrowing {
+            find: Some("リレー出力".into()),
+            ..Default::default()
+        };
+        assert!(!filter.matches(&row));
+        filter.find_value = true;
+        assert!(filter.matches(&row));
+        row.control_type = "edit".into();
+        assert!(!filter.matches(&row));
     }
 
     #[test]

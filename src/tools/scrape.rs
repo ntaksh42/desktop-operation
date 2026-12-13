@@ -77,6 +77,7 @@ pub async fn scrape(
 async fn scrape_dom(url: &str) -> Result<(String, bool), String> {
     let params = SnapshotParams {
         full_value: None,
+        find_value: None,
         scope: None,
         window: None,
         timeout_ms: None,
