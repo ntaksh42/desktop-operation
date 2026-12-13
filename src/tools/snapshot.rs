@@ -47,6 +47,8 @@ struct ScanOptions {
     /// A window already known by handle, from a tool acting on it. Takes
     /// precedence over `window` and `scope`.
     handle: Option<isize>,
+    /// Only the window `handle`, without the rest of its application.
+    alone: bool,
     timeout: Duration,
 }
 
@@ -81,6 +83,7 @@ impl ScanOptions {
             scope,
             window,
             handle: None,
+            alone: false,
             timeout: Duration::from_millis(timeout_ms),
         })
     }
@@ -281,6 +284,9 @@ fn select_scan_targets<'a>(
             .ok_or_else(|| "The window is no longer open".to_string())?;
         crate::deadline::involve(target.pid);
         let mut application_windows = vec![target];
+        if options.alone {
+            return Ok(application_windows);
+        }
         application_windows.extend(
             windows
                 .iter()
@@ -398,6 +404,11 @@ pub struct SnapshotParams {
         description = "Return only element counts per window and control type, as a cheap first look before narrowing with find or role. Defaults to false."
     )]
     pub summary: Option<BoolOrString>,
+    /// From this server only: reads the window known by handle without the
+    /// rest of its application.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub alone: bool,
 }
 
 /// Text + optional PNG bytes making up a successful `Snapshot` response.
@@ -503,6 +514,25 @@ pub(crate) fn capture_window_with_ids(handle: isize) -> Result<SnapshotResult, S
         use_dom: Some(BoolOrString::Bool(state::last_used_dom(handle))),
         summary: Some(BoolOrString::Bool(true)),
         timeout_ms: Some(ACTION_SCAN_BUDGET_MS),
+        ..Default::default()
+    };
+    capture_inner(
+        &params,
+        uia::ReadMode::Snapshot,
+        Some(handle),
+        None,
+        Duration::ZERO,
+        true,
+    )
+}
+
+/// [`capture_window_with_ids`] of the popup `handle` alone, without the
+/// windows of the application it belongs to.
+pub(crate) fn capture_popup_with_ids(handle: isize) -> Result<SnapshotResult, String> {
+    let params = SnapshotParams {
+        summary: Some(BoolOrString::Bool(true)),
+        timeout_ms: Some(ACTION_SCAN_BUDGET_MS),
+        alone: true,
         ..Default::default()
     };
     capture_inner(
@@ -2384,6 +2414,7 @@ fn capture_inner_with_format(
     let mut scan_options =
         ScanOptions::resolve(params.scope, params.window.clone(), params.timeout_ms)?;
     scan_options.handle = handle;
+    scan_options.alone = params.alone;
     let use_vision = opt_bool(&params.use_vision, false)?;
     let use_dom = opt_bool(&params.use_dom, false)?;
     let use_annotation = opt_bool(&params.use_annotation, true)?;

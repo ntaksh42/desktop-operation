@@ -436,7 +436,9 @@ unsafe impl Send for WorkerCall {}
 /// the one acted on.
 fn send(owner: isize, call: impl FnOnce() -> WinResult<()> + 'static) -> Result<Sent, String> {
     let watch = OpenedWindows::since_now(window::root_window(owner));
-    send_watched(&watch, call)
+    let sent = send_watched(&watch, call)?;
+    crate::delivery::landed();
+    Ok(sent)
 }
 
 /// Processes with a pattern call that has not returned, once for each call.

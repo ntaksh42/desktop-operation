@@ -92,6 +92,7 @@ async fn scrape_dom(url: &str) -> Result<(String, bool), String> {
         role: None,
         max_elements: None,
         summary: None,
+        alone: false,
     };
     let result = tokio::task::spawn_blocking(move || snapshot::capture(&params))
         .await

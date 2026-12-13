@@ -44,6 +44,8 @@ fn should_paste(text: &str) -> bool {
     text.len() >= LONG_TEXT_PASTE_THRESHOLD && !text.contains(['\n', '\t', '\r'])
 }
 
+use crate::tools::cells;
+
 const KEY_WAIT: Duration = Duration::from_millis(50);
 /// Gap between characters on the per-character route. `KEYEVENTF_UNICODE`
 /// events queue in order and nothing is lost by sending them close together;
@@ -99,15 +101,10 @@ pub fn type_text(mut params: TypeParams) -> Result<String, String> {
     let press_enter = opt_bool(&params.press_enter, false)?;
     let caret_position = params.caret_position.unwrap_or(CaretPosition::Idle);
 
-    let warning = type_at_report(x, y, &params.text, caret_position, clear, press_enter)?;
-    let warning = warning
-        .map(|warning| format!("\n{warning}"))
-        .unwrap_or_default();
+    let note = type_at_report(x, y, &params.text, caret_position, clear, press_enter)?;
+    let note = note.map(|note| format!("\n{note}")).unwrap_or_default();
     let front = brought_note(brought);
-    Ok(format!(
-        "Typed {} at ({x},{y}).{front}{warning}",
-        params.text
-    ))
+    Ok(format!("Typed {} at ({x},{y}).{front}{note}", params.text))
 }
 
 pub(super) const CELL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -384,7 +381,9 @@ pub(crate) fn type_at_report(
     caret_position: CaretPosition,
     clear: bool,
     press_enter: bool,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<String>, String> {
+    let host = window::root_window_at(x, y);
+    let field = host.and_then(|host| crate::native::window_at(host, x, y).ok());
     click_to_focus(x, y)?;
 
     match caret_position {
@@ -405,8 +404,7 @@ pub(crate) fn type_at_report(
     let warning = match outcome {
         PasteOutcome::Landed => None,
         PasteOutcome::NotLanded => {
-            input_sim::type_text_char_by_char(text, TYPE_INTERVAL, KEY_WAIT)?;
-            None
+            return cells::type_entries(field, text, press_enter, TYPE_INTERVAL, KEY_WAIT);
         }
         PasteOutcome::Partial => {
             return Err(
@@ -414,9 +412,9 @@ pub(crate) fn type_at_report(
                     .to_string(),
             );
         }
-        PasteOutcome::Unverified => {
-            Some("Input warning: paste delivery could not be verified; text was not resent.")
-        }
+        PasteOutcome::Unverified => Some(
+            "Input warning: paste delivery could not be verified; text was not resent.".to_string(),
+        ),
     };
 
     if press_enter {

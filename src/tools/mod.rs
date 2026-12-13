@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod caret_info;
+pub(crate) mod cells;
 pub mod click;
 pub mod clipboard;
 pub mod cursor_position;

@@ -613,6 +613,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         role: None,
         max_elements: None,
         summary: None,
+        alone: false,
     };
 
     let started = Instant::now();

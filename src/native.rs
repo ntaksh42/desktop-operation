@@ -453,6 +453,7 @@ pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), Strin
             ));
         }
     }
+    crate::delivery::landed();
     Ok(())
 }
 
@@ -541,6 +542,7 @@ pub(crate) fn post_click(
     if button == PostedButton::Left && captured_before.is_none() {
         release_press(target, x, y);
     }
+    crate::delivery::landed();
     Ok(target)
 }
 
@@ -655,6 +657,20 @@ pub(crate) fn thread_focus(window: HWND) -> Option<HWND> {
         .filter(|focus| !focus.0.is_null())
 }
 
+/// Whether `window` itself shows a text caret, as a field that is typed into
+/// does while it has the focus.
+pub(crate) fn has_caret(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.hwndCaret == window
+}
+
 /// Whether `window` is `inside` or one of its descendants.
 pub(crate) fn is_within(window: HWND, inside: HWND) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::IsChild;
@@ -691,6 +707,7 @@ pub(crate) fn post_typing(window: HWND, text: &str, enter: bool) -> Result<(), S
             false,
         )?;
     }
+    crate::delivery::landed();
     Ok(())
 }
 
@@ -794,7 +811,7 @@ fn client_point(window: HWND, x: i32, y: i32) -> Result<LPARAM, String> {
 
 /// The innermost shown child of `window` at the screen point `(x, y)`: the
 /// window that would get a click there if nothing covered it.
-fn deepest_window_at(window: HWND, x: i32, y: i32) -> HWND {
+pub(crate) fn deepest_window_at(window: HWND, x: i32, y: i32) -> HWND {
     let mut current = window;
     for _ in 0..32 {
         let mut point = POINT { x, y };

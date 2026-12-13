@@ -66,6 +66,11 @@ pub struct InvokeElementParams {
     /// Fuzzy title of the window find and role look in. Defaults to the
     /// window of the latest Snapshot.
     pub window: Option<String>,
+    /// Instead of an id, from this server only: a control just read that is
+    /// not worth keeping a Snapshot for.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub node: Option<Box<ElementNode>>,
 }
 
 impl InvokeElementParams {
@@ -563,13 +568,14 @@ pub(super) fn invoke_and_wait(params: InvokeElementParams) -> Outcome {
 
 /// A popup may be a separate window (WinForms) or a subtree of the
 /// original menu. A sibling on the menu bar is never a submenu command.
-fn in_submenu(node: &ElementNode, parent: &ElementNode, nodes: &[ElementNode]) -> bool {
+fn in_submenu(
+    node: &ElementNode,
+    parent: &ElementNode,
+    shown_before: &[isize],
+    nodes: &[ElementNode],
+) -> bool {
     if node.owner_handle != parent.owner_handle {
-        return window::is_captionless_popup(node.owner_handle)
-            && crate::uia::window_root_name(node.owner_handle).is_some_and(|name| {
-                snapshot::display_name(&name).to_lowercase()
-                    == snapshot::display_name(&parent.name).to_lowercase()
-            });
+        return is_popup_of(node.owner_handle, parent, shown_before);
     }
     // Use this capture's ids: the parent was opened in an older generation.
     let mut ancestor = node.parent_id;
@@ -588,17 +594,78 @@ fn in_submenu(node: &ElementNode, parent: &ElementNode, nodes: &[ElementNode]) -
     false
 }
 
+/// The popups of the process `pid` shown now.
+fn shown_popups(pid: u32) -> Vec<isize> {
+    window::all_top_level()
+        .into_iter()
+        .filter(|&handle| {
+            window::is_shown(handle)
+                && window::process_id(handle) == pid
+                && window::is_captionless_popup(handle)
+        })
+        .collect()
+}
+
+/// Whether `popup` is what `parent` opened: it came up since, or goes by the
+/// name of `parent`, as some toolkits call it.
+fn is_popup_of(popup: isize, parent: &ElementNode, shown_before: &[isize]) -> bool {
+    popup != parent.owner_handle
+        && window::is_captionless_popup(popup)
+        && (!shown_before.contains(&popup)
+            || crate::uia::window_root_name(popup).is_some_and(|name| {
+                snapshot::display_name(&name).to_lowercase()
+                    == snapshot::display_name(&parent.name).to_lowercase()
+            }))
+}
+
+/// The item `name` of the popup `parent` opened, read from that popup alone:
+/// the rest of the application need not be read again for it. `None` when it
+/// opened none of its own, or the item is not the only one of that name.
+fn popup_item(
+    name: &str,
+    expected: &str,
+    parent: &ElementNode,
+    shown_before: &[isize],
+    pid: u32,
+) -> Option<ElementNode> {
+    shown_popups(pid)
+        .into_iter()
+        .filter(|&handle| is_popup_of(handle, parent, shown_before))
+        .find_map(|handle| {
+            let capture = snapshot::capture_popup_with_ids(handle).ok()?;
+            let exact: Vec<_> = fitting(
+                capture.interactive_nodes.iter(),
+                Some(name),
+                Some("menuitem"),
+            )
+            .into_iter()
+            .filter(|node| snapshot::display_name(&node.name).to_lowercase() == expected)
+            .collect();
+            match exact[..] {
+                [only] if capture.actionable_complete => Some(only.clone()),
+                _ => None,
+            }
+        })
+}
+
 /// Re-read after opening each parent. Only retry lookups, never an action.
 fn menu_item(
     window: &str,
     name: &str,
     root: Option<(isize, u32)>,
-    parent: Option<&ElementNode>,
+    parent: Option<(&ElementNode, &[isize])>,
 ) -> Result<ElementNode, String> {
     let expected = snapshot::display_name(name).to_lowercase();
     let in_opened = opened::is_reference(Some(window));
     let deadline = Instant::now() + Duration::from_millis(650);
     loop {
+        if !in_opened
+            && let Some(((parent, shown_before), (handle, pid))) = parent.zip(root)
+            && window::process_id(handle) == pid
+            && let Some(item) = popup_item(name, &expected, parent, shown_before, pid)
+        {
+            return Ok(item);
+        }
         let capture = snapshot::capture_named_window_with_ids(Some(window))
             .map_err(|e| format!("{e}. {NOT_SENT}"))?;
         if let Some((handle, pid)) = root
@@ -616,7 +683,9 @@ fn menu_item(
             snapshot::display_name(&node.name).to_lowercase() == expected
                 && (!in_opened || opened::includes(node.owner_handle))
                 && root.is_none_or(|(_, pid)| window::process_id(node.owner_handle) == pid)
-                && parent.is_none_or(|parent| in_submenu(node, parent, &capture.interactive_nodes))
+                && parent.is_none_or(|(parent, shown_before)| {
+                    in_submenu(node, parent, shown_before, &capture.interactive_nodes)
+                })
         })
         .collect();
         if !exact.is_empty() || parent.is_none() || Instant::now() >= deadline {
@@ -639,11 +708,14 @@ pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
     }
     let mut report = Vec::new();
     let mut root = None;
-    let mut parent = None;
+    let mut parent: Option<(ElementNode, Vec<isize>)> = None;
     let started = crate::delivery::attempts();
     for (level, name) in path.iter().enumerate() {
         let before = crate::delivery::attempts();
-        let result = menu_item(window, name, root, parent.as_ref()).and_then(|item| {
+        let opened_by = parent
+            .as_ref()
+            .map(|(item, shown_before)| (item, shown_before.as_slice()));
+        let result = menu_item(window, name, root, opened_by).and_then(|item| {
             if root.is_none() {
                 root = Some((item.owner_handle, window::process_id(item.owner_handle)));
             }
@@ -658,13 +730,14 @@ pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
             } else {
                 ElementAction::Auto
             };
+            let shown_before = shown_popups(window::process_id(item.owner_handle));
             let message = invoke_element(InvokeElementParams {
-                element_id: Some(item.element_id),
+                node: Some(Box::new(item.clone())),
                 action: Some(action),
                 report_text: Some(BoolOrString::Bool(false)),
                 ..Default::default()
             })?;
-            parent = Some(item);
+            parent = Some((item, shown_before));
             Ok(message)
         });
         match result {
@@ -787,6 +860,8 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         ));
     }
     let by_name = has_named_target(params.find.as_deref(), params.role.as_deref())?;
+    let read = params.node.map(|node| *node);
+    ids.extend(read.iter().map(|node| node.element_id));
     if by_name && !ids.is_empty() {
         return Err("Pass element ids or find/role, not both".to_string());
     }
@@ -860,7 +935,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("{}. {NOT_SENT}", error.trim_end_matches('.')))
     };
-    let mut elements = match resolve(&ids) {
+    let mut elements = match read.map_or_else(|| resolve(&ids), |node| Ok(vec![node])) {
         Err(_) if quick => {
             quick = false;
             ids = vec![named()?];
@@ -2165,8 +2240,8 @@ mod tests {
             ..fresh.clone()
         };
         let nodes = [fresh, sibling, child];
-        assert!(!in_submenu(&nodes[1], &parent, &nodes));
-        assert!(in_submenu(&nodes[2], &parent, &nodes));
+        assert!(!in_submenu(&nodes[1], &parent, &[], &nodes));
+        assert!(in_submenu(&nodes[2], &parent, &[], &nodes));
     }
 
     #[test]

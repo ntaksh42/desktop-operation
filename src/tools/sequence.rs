@@ -268,13 +268,17 @@ impl Step {
             Self::Keys { text } => {
                 crate::background::ensure_input_allowed("Keys")?;
                 let _overlay = crate::overlay::InputOverlay::show();
-                crate::input_sim::type_text_char_by_char(
+                let note = super::cells::type_entries(
+                    super::cells::focused_field(),
                     &text,
+                    false,
                     KEYS_INTERVAL,
                     crate::input_sim::input_settle_delay(),
-                )?;
+                )?
+                .map(|note| format!("\n{note}"))
+                .unwrap_or_default();
                 Ok(format!(
-                    "Typed {} characters into the focused window.",
+                    "Typed {} characters into the focused window.{note}",
                     text.chars().count()
                 ))
             }

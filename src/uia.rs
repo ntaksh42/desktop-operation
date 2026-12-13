@@ -1048,9 +1048,19 @@ pub(crate) fn find_matching_element(
             .map_err(|_| "Element owner window is closed".to_string())?;
         let by_runtime_id = || {
             let id = variant_i4_array(&identity.runtime_id);
-            automation
-                .CreatePropertyCondition(UIA_RuntimeIdPropertyId, &id)
-                .and_then(|condition| root.FindFirst(TreeScope_Subtree, &condition))
+            let condition = automation.CreatePropertyCondition(UIA_RuntimeIdPropertyId, &id)?;
+            // The child window the control was seen in is mostly a small part
+            // of the tree. A runtime id names one element, so what is found
+            // there is what the whole tree would give.
+            let (x, y) = identity.center;
+            let child = crate::native::deepest_window_at(hwnd, x, y);
+            if child != hwnd
+                && let Ok(part) = automation.ElementFromHandle(child)
+                && let Ok(element) = part.FindFirst(TreeScope_Subtree, &condition)
+            {
+                return Ok(element);
+            }
+            root.FindFirst(TreeScope_Subtree, &condition)
         };
         if !identity.runtime_id.is_empty()
             && let Ok(element) = by_runtime_id()

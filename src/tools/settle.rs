@@ -14,6 +14,11 @@ use crate::{capture, window};
 /// takes to begin drawing after an input, and shorter than the half second
 /// between two blinks of a text caret.
 const QUIET: Duration = Duration::from_millis(300);
+/// How long the picture has to stay the same when the application has had
+/// [`QUIET`] since the latest input to begin drawing, and nothing has changed
+/// since the wait began. The step that sent the input often spends that time
+/// itself, watching for what it did.
+const BRIEF: Duration = Duration::from_millis(100);
 /// Time between two looks.
 const POLL: Duration = Duration::from_millis(40);
 
@@ -26,24 +31,40 @@ enum Look {
     Busy(&'static str),
 }
 
-/// Says when the same picture has been seen for [`QUIET`].
+/// Says when the same picture has been seen for long enough.
 #[derive(Default)]
 struct Stillness {
     last: Option<(Look, Duration)>,
+    /// Whether two looks have differed.
+    changed: bool,
+    /// How long before the first look the latest input went out, if known;
+    /// [`QUIET`] for one the application was seen to be through with.
+    input_age: Option<Duration>,
 }
 
 impl Stillness {
     /// Takes in what was seen `at`, and says whether the window is still.
     fn see(&mut self, look: Look, at: Duration) -> bool {
         match &self.last {
-            Some((last, since)) if *last == look => {
-                matches!(look, Look::Shown(..)) && at.saturating_sub(*since) >= QUIET
+            Some((last, _)) if *last == look => {
+                matches!(look, Look::Shown(..)) && self.due().is_some_and(|due| at >= due)
             }
-            _ => {
+            last => {
+                self.changed |= last.is_some();
                 self.last = Some((look, at));
                 false
             }
         }
+    }
+
+    /// When the window is still if it goes on looking as it did last.
+    fn due(&self) -> Option<Duration> {
+        let (_, since) = self.last.as_ref()?;
+        let quiet = match self.input_age {
+            Some(age) if !self.changed => QUIET.saturating_sub(age).max(BRIEF),
+            _ => QUIET,
+        };
+        Some(*since + quiet)
     }
 }
 
@@ -92,7 +113,14 @@ fn look(name: Option<&str>) -> Result<Look, String> {
 /// pause of that length would.
 pub(crate) fn settle(name: Option<&str>, limit: Duration) -> Result<String, String> {
     let started = Instant::now();
-    let mut stillness = Stillness::default();
+    let mut stillness = Stillness {
+        input_age: if crate::delivery::latest_answered() {
+            Some(QUIET)
+        } else {
+            crate::delivery::latest_input().map(|sent| sent.elapsed())
+        },
+        ..Stillness::default()
+    };
     loop {
         let at = started.elapsed();
         if stillness.see(look(name)?, at) {
@@ -127,7 +155,15 @@ pub(crate) fn settle(name: Option<&str>, limit: Duration) -> Result<String, Stri
                 started.elapsed().as_millis()
             ));
         }
-        std::thread::sleep(POLL);
+        // A look that begins shortly before the last one is due only puts that
+        // one off.
+        let now = started.elapsed();
+        let looked = now.saturating_sub(at);
+        let left = stillness
+            .due()
+            .and_then(|due| due.checked_sub(now))
+            .filter(|left| *left <= POLL + looked);
+        std::thread::sleep(left.unwrap_or(POLL));
     }
 }
 
@@ -149,6 +185,31 @@ mod tests {
         assert!(!stillness.see(shown(1), at(250)));
         assert!(!stillness.see(shown(1), at(500)));
         assert!(stillness.see(shown(1), at(550)));
+    }
+
+    #[test]
+    fn time_since_the_latest_input_counts_until_something_changes() {
+        let shown = |pixel| Look::Shown(1, vec![pixel]);
+        let after = |age| Stillness {
+            input_age: Some(at(age)),
+            ..Stillness::default()
+        };
+        // The rest of the time the application gets to begin drawing.
+        let mut stillness = after(120);
+        assert!(!stillness.see(shown(0), at(0)));
+        assert!(!stillness.see(shown(0), at(179)));
+        assert!(stillness.see(shown(0), at(180)));
+        // One look is never enough.
+        let mut stillness = after(5000);
+        assert!(!stillness.see(shown(0), at(0)));
+        assert!(!stillness.see(shown(0), at(99)));
+        assert!(stillness.see(shown(0), at(100)));
+        // A window still drawing gets the whole time again.
+        let mut stillness = after(5000);
+        assert!(!stillness.see(shown(0), at(0)));
+        assert!(!stillness.see(shown(1), at(50)));
+        assert!(!stillness.see(shown(1), at(200)));
+        assert!(stillness.see(shown(1), at(350)));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! and the tool's result into a [`Disposition`].
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -99,6 +100,10 @@ struct Record {
     confirmed: bool,
     /// Some action's result was not read back, or showed something else.
     unconfirmed: bool,
+    /// When the latest action had gone out in full, where its sender says so.
+    landed: Option<Instant>,
+    /// The application was seen to be through with the latest action.
+    answered: bool,
 }
 
 thread_local! {
@@ -118,7 +123,33 @@ fn update(change: impl FnOnce(&mut Record)) {
 /// reach an application: an input event, a UI Automation pattern call, a
 /// window message, a process launch.
 pub fn attempt() {
-    update(|record| record.attempts += 1);
+    update(|record| {
+        record.attempts += 1;
+        record.landed = None;
+        record.answered = false;
+    });
+}
+
+/// Records that the action under way has gone out in full. A sender that does
+/// not say so leaves the time of the latest input unknown.
+pub fn landed() {
+    update(|record| record.landed = Some(Instant::now()));
+}
+
+/// When the latest input of the running call had gone out, if that is known.
+pub fn latest_input() -> Option<Instant> {
+    RECORD.with(|cell| cell.get().and_then(|record| record.landed))
+}
+
+/// Records that the application was seen to take the latest action and to be
+/// through with it, so that nothing of it is left to wait for.
+pub fn answered() {
+    update(|record| record.answered = true);
+}
+
+/// Whether the latest action of the running call was [`answered`].
+pub fn latest_answered() -> bool {
+    RECORD.with(|cell| cell.get().is_some_and(|record| record.answered))
 }
 
 /// How many actions the running call has started so far.
@@ -129,7 +160,11 @@ pub fn attempts() -> u32 {
 /// [`attempt`] for input that replaces an earlier way that sent nothing: the
 /// two are one attempt, so that a failure of both still reads as not sent.
 pub fn attempt_instead() {
-    update(|record| record.attempts = record.attempts.max(1));
+    update(|record| {
+        record.attempts = record.attempts.max(1);
+        record.landed = None;
+        record.answered = false;
+    });
 }
 
 /// Records whether the result of an action was read back and showed what was
@@ -178,6 +213,25 @@ mod tests {
 
     fn run(tool: impl FnOnce() -> Result<String, String>) -> Disposition {
         track(tool).1
+    }
+
+    #[test]
+    fn the_time_of_an_input_is_known_only_once_it_went_out() {
+        let _ = track(|| {
+            assert!(latest_input().is_none());
+            attempt();
+            assert!(latest_input().is_none());
+            landed();
+            assert!(latest_input().is_some());
+            assert!(!latest_answered());
+            answered();
+            assert!(latest_answered());
+            attempt();
+            assert!(latest_input().is_none());
+            assert!(!latest_answered());
+            Ok(String::new())
+        });
+        assert!(latest_input().is_none());
     }
 
     #[test]

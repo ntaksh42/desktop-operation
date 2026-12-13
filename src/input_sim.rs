@@ -21,8 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN,
-    VK_SHIFT, VK_TAB,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -157,6 +156,7 @@ fn send_one_input(input: INPUT, what: &str) -> Result<(), String> {
     let mut last_error = None;
     for attempt in 0..CURSOR_RETRY_ATTEMPTS {
         if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 1 {
+            crate::delivery::landed();
             return Ok(());
         }
         last_error = Some(windows::core::Error::from_thread());
@@ -623,28 +623,6 @@ fn send_unicode_unit(unit: u16, flags: KEYBD_EVENT_FLAGS) -> Result<(), String> 
         },
     };
     send_one_input(input, "keyboard")
-}
-
-/// Types `text` one character at a time, waiting `interval` between
-/// characters. `\n` and `\t` are sent as Enter/Tab key taps (so form
-/// navigation still works); `\r` is skipped; everything else goes through
-/// `send_unicode_char`.
-pub fn type_text_char_by_char(
-    text: &str,
-    interval: Duration,
-    wait_after: Duration,
-) -> Result<(), String> {
-    for ch in text.chars() {
-        match ch {
-            '\n' => key_tap(VK_RETURN.0, Duration::ZERO)?,
-            '\t' => key_tap(VK_TAB.0, Duration::ZERO)?,
-            '\r' => {}
-            other => send_unicode_char(other)?,
-        }
-        sleep(interval);
-    }
-    sleep(wait_after);
-    Ok(())
 }
 
 /// How long to keep trying to open the clipboard.
