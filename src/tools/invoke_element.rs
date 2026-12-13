@@ -52,7 +52,8 @@ pub struct InvokeElementParams {
     /// string (case-insensitive). One action only. Does not dismiss the window.
     pub wait_for_window: Option<String>,
     /// Shared deadline for the requested waits, in seconds (up to
-    /// 120). Defaults to 10.
+    /// 120). Defaults to 10. For double_click this also extends the tool deadline
+    /// for row lookup and confirmation. An explicit timeout allows longer text polling.
     pub wait_timeout: Option<f64>,
     /// Instead of an id: the control whose name or automation id is this text
     /// (an exact match wins over a partial one). The window is read afresh,
@@ -69,7 +70,10 @@ pub struct InvokeElementParams {
 
 impl InvokeElementParams {
     pub(crate) fn has_wait(&self) -> bool {
-        self.wait_for.is_some() || self.wait_for_gone.is_some() || self.wait_for_window.is_some()
+        self.action == Some(ElementAction::DoubleClick)
+            || self.wait_for.is_some()
+            || self.wait_for_gone.is_some()
+            || self.wait_for_window.is_some()
     }
 }
 
@@ -684,6 +688,7 @@ pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
 
 /// Actions that were carried out, and what is needed to see their effect.
 pub struct Acted {
+    double_click_timing: Option<(Duration, Duration, Instant)>,
     messages: Vec<String>,
     steps: Vec<Step>,
     /// Why not every element was acted on.
@@ -768,6 +773,7 @@ pub fn act(params: InvokeElementParams) -> Result<Acted, Outcome> {
 
 fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     crate::deadline::track_sending();
+    let started = Instant::now();
     let mut ids: Vec<u64> = params.element_id.into_iter().collect();
     if let Some(more) = params.element_ids {
         ids.extend(more.into_list()?);
@@ -789,7 +795,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         return Err("Provide element_id, element_ids, or find/role".to_string());
     }
     let fallback_to_click = opt_bool(&params.fallback_to_click, false)?;
-    let text_poll_budget =
+    let mut text_poll_budget =
         opt_bool(&params.report_text, true)?.then_some(if params.report_text.is_some() {
             TEXT_CHANGE_TIMEOUT
         } else {
@@ -807,6 +813,14 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         })
         .collect();
     let wait_timeout = wait_for::validate_timeout(params.wait_timeout)?;
+    if action == ElementAction::DoubleClick
+        && params.wait_timeout.is_some()
+        && text_poll_budget.is_some()
+        && waits.is_empty()
+        && window_title.is_none()
+    {
+        text_poll_budget = Some(wait_timeout);
+    }
     let named = || {
         find_by_name(
             params.window.as_deref(),
@@ -834,6 +848,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     }
     // Read before acting: measure changes against the retained Snapshot of
     // each window being acted on.
+    let located = Instant::now();
     let before = (text_poll_budget.is_some() || !waits.is_empty())
         .then(state::combined_state)
         .flatten();
@@ -963,6 +978,13 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut processes: Vec<u32> = owners.iter().map(|(_, pid)| *pid).collect();
     processes.dedup();
     Ok(Acted {
+        double_click_timing: (action == ElementAction::DoubleClick).then(|| {
+            (
+                located.duration_since(started),
+                located.elapsed(),
+                Instant::now(),
+            )
+        }),
         messages,
         steps,
         stopped,
@@ -1378,6 +1400,14 @@ impl Acted {
             }
         }
         let titles = WindowTitles::of(&controls);
+        if let Some((lookup, delivery, since)) = self.double_click_timing {
+            self.messages.push(format!(
+                "Double-click timing (ms): lookup/reveal={}, delivery={}, observation={}",
+                lookup.as_millis(),
+                delivery.as_millis(),
+                since.elapsed().as_millis()
+            ));
+        }
         let message = self.messages.join("\n");
         let text = match describe_new_controls(&controls, &titles) {
             Some(controls) => format!("{message}\n{controls}"),
@@ -2307,6 +2337,16 @@ mod tests {
         assert!(normal_watch.is_none());
         assert!(matches!(popup_watch, Some(ClosureWatch::Menu)));
         assert!(ClosureWatch::before(popup.0 as isize, &item).is_none());
+    }
+
+    #[test]
+    fn double_click_budgets_include_lookup_and_observation() {
+        let params = InvokeElementParams {
+            action: Some(ElementAction::DoubleClick),
+            ..Default::default()
+        };
+        assert!(params.has_wait());
+        assert!(!InvokeElementParams::default().has_wait());
     }
 
     #[test]
