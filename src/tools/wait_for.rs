@@ -597,6 +597,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
         );
     let window_name = params.window_name.as_ref();
     let mut snapshot_params = SnapshotParams {
+        full_value: None,
         scope: None,
         window: window_name.filter(|name| !name.is_empty()).cloned(),
         timeout_ms: Some(100),

@@ -1522,6 +1522,28 @@ fn native_control(identity: &ElementNode, window: isize) -> Result<Control, Stri
     Ok(control)
 }
 
+/// Fetch a single edit on demand. Never fall back to reading a secret as text.
+pub(crate) fn full_edit_value(identity: &ElementNode) -> Option<String> {
+    if identity.control_type != "edit" || identity.ia2_target.is_some() {
+        return None;
+    }
+    if let Some(handle) = identity.native_window {
+        let field = native_control(identity, handle).ok()?;
+        if field.kind != Kind::Edit || field.is_password() {
+            return None;
+        }
+        return crate::win32_tree::full_window_text(windows::Win32::Foundation::HWND(
+            handle as *mut _,
+        ));
+    }
+    let element = ready_element(&client().ok()?, identity).ok()?;
+    if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
+        return None;
+    }
+    let value = pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId)?;
+    unsafe { value.CurrentValue() }.ok().map(|s| s.to_string())
+}
+
 fn check_name(state: isize) -> &'static str {
     match state {
         1 => "checked",

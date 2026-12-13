@@ -382,6 +382,8 @@ pub struct SnapshotParams {
         description = "Return only elements whose name or automation id contains this text (case-insensitive), instead of the full report. Offscreen Windows list rows are included by name without ids. Use InvokeElement with their exact names."
     )]
     pub find: Option<String>,
+    /// Read one matched edit in full. Requires find or role, without summary. Passwords stay hidden.
+    pub full_value: Option<bool>,
     #[schemars(
         description = "Return only elements of this control type, such as button or edit (case-insensitive), instead of the full report. Combines with find."
     )]
@@ -1106,8 +1108,11 @@ pub(crate) fn display_name(name: &str) -> String {
 /// Longest field value printed on an element line.
 const MAX_SHOWN_VALUE_CHARS: usize = 60;
 
-/// What a control is set to and holds, as a suffix for its line.
 fn setting(node: &state::ElementNode) -> String {
+    setting_with_value(node, false)
+}
+
+fn setting_with_value(node: &state::ElementNode, full: bool) -> String {
     let mut text = String::new();
     if !node.states.is_empty() {
         text += &format!(", state={}", node.states.join("+"));
@@ -1118,7 +1123,14 @@ fn setting(node: &state::ElementNode) -> String {
     if let Some(percent) = node.scroll_position.horizontal {
         text += &format!(", scroll_x={percent:.0}%");
     }
-    text += &shown_value(&node.name, &node.value);
+    if full {
+        match crate::semantic::full_edit_value(node) {
+            Some(value) => text += &format!(", value={}", serde_json::Value::String(value)),
+            None => text += ", full value unavailable or protected",
+        }
+    } else {
+        text += &shown_value(&node.name, &node.value);
+    }
     text
 }
 
@@ -1269,7 +1281,9 @@ fn dedupe_stacked_nodes(nodes: &mut Vec<state::ElementNode>) {
 /// The short report `find`, `role` and `summary` return instead of the desktop
 /// tables and the full tree. Every element line costs the caller reading, so it
 /// carries only what choosing an id needs.
+#[derive(Default)]
 struct Narrowing {
+    full_value: bool,
     find: Option<String>,
     role: Option<String>,
     summary: bool,
@@ -1296,6 +1310,7 @@ pub(super) fn hidden_list_matches(
         find: Some(needle.clone()),
         role: Some("listitem".into()),
         summary: true,
+        ..Default::default()
     };
     let nodes = result
         .interactive_nodes
@@ -1341,6 +1356,7 @@ pub(super) fn count_matches(
         find: Some(display_name(find).to_lowercase()),
         role: role.map(str::to_lowercase),
         summary: true,
+        ..Default::default()
     };
     let nodes = result
         .interactive_nodes
@@ -1367,8 +1383,13 @@ impl Narrowing {
         let lowered =
             |value: &Option<String>| value.as_ref().map(|v| display_name(v).to_lowercase());
         let (find, role) = (lowered(&params.find), lowered(&params.role));
+        let full_value = params.full_value.unwrap_or_default();
+        if full_value && (summary || (find.is_none() && role.is_none())) {
+            return Err("full_value requires find or role and no summary".into());
+        }
         Ok(
             (summary || find.is_some() || role.is_some()).then_some(Self {
+                full_value,
                 find,
                 role,
                 summary,
@@ -1453,6 +1474,9 @@ impl Narrowing {
         } else {
             format!("Matches: at least {count} (incomplete read)")
         }];
+        if self.full_value && count != 1 {
+            lines.push("Full value requires a single matching edit.".into());
+        }
         if !complete {
             lines.push(
                 "Offscreen list search incomplete (unreadable list, row limit or time limit)."
@@ -1511,7 +1535,10 @@ impl Narrowing {
                 } else {
                     format!("id={} ", node.element_id)
                 };
-                let identity = format!("{identity}{}", setting(node));
+                let identity = format!(
+                    "{identity}{}",
+                    setting_with_value(node, self.full_value && count == 1)
+                );
                 format!(
                     "  {id}{} \"{}\"{identity} ({},{}){covered}",
                     node.control_type,
@@ -3406,6 +3433,17 @@ mod tests {
     }
 
     #[test]
+    fn full_value_requires_a_narrow_query() {
+        let params = SnapshotParams {
+            full_value: Some(true),
+            ..Default::default()
+        };
+        assert!(Narrowing::from_params(&params).is_err());
+        let field = named_node("Secret", "edit", (0, 0));
+        assert!(setting_with_value(&field, false).is_empty());
+    }
+
+    #[test]
     fn narrowing_keeps_only_matching_elements() {
         let mut equals = named_node("Equals", "button", (1, 2));
         equals.element_id = 7;
@@ -3437,6 +3475,7 @@ window \"Calc\"
             find: Some("unit".into()),
             role: None,
             summary: false,
+            ..Default::default()
         };
         assert_eq!(filter.render(&[], &[], true, None), "Matches: 0");
         assert!(

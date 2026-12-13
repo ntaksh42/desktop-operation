@@ -205,8 +205,21 @@ pub(crate) fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> 
 }
 
 /// A control's text, or `None` when it did not answer.
+pub(crate) fn full_window_text(window: HWND) -> Option<String> {
+    let length = send(window, WM_GETTEXTLENGTH, 0, 0)?;
+    if length > 65536 {
+        return None;
+    }
+    let text = read_text(window, length)?;
+    (send(window, WM_GETTEXTLENGTH, 0, 0)? == length).then_some(text)
+}
+
 pub(crate) fn window_text(window: HWND) -> Option<String> {
     let length = send(window, WM_GETTEXTLENGTH, 0, 0)?.min(MAX_TEXT_CHARS);
+    read_text(window, length)
+}
+
+fn read_text(window: HWND, length: usize) -> Option<String> {
     let mut buffer = vec![0u16; length + 1];
     let copied = send(
         window,
