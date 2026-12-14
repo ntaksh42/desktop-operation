@@ -415,7 +415,7 @@ fn fields_meant(matched: &[&state::ElementNode]) -> Vec<u64> {
 }
 
 /// The names of the tree items `node` is below, outermost first.
-pub(super) fn branch(node: &state::ElementNode, nodes: &[&state::ElementNode]) -> Vec<String> {
+pub(crate) fn branch(node: &state::ElementNode, nodes: &[&state::ElementNode]) -> Vec<String> {
     let mut names = Vec::new();
     let mut parent = node.parent_id;
     while let Some(item) = parent.and_then(|id| nodes.iter().find(|other| other.element_id == id)) {

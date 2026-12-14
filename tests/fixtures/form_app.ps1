@@ -100,6 +100,161 @@ elseif ($Scene -eq 'late') {
     $press.Text = 'Draw'
     $press.Add_Click({ $later.Start() })
 }
+elseif ($Scene -eq 'parts') {
+    # A list whose rows are added to a layout by a double-click. The first one
+    # only redraws the frame in the layout and drops the selection.
+    $list = Add-Control ListView 'parts' (20, 20, 200, 300)
+    $list.View = 'Details'
+    $list.FullRowSelect = $true
+    $list.HideSelection = $false
+    [void]$list.Columns.Add('Part', 180)
+    foreach ($name in 'part one', 'part two', 'part late') { [void]$list.Items.Add($name) }
+    $script:asking = New-Object System.Windows.Forms.Timer
+    $asking.Interval = 200
+    $asking.Add_Tick({ $asking.Stop(); [void][System.Windows.Forms.MessageBox]::Show($form, 'It does not fit there.', 'Parts') })
+    $layout = Add-Control Panel 'layout' (240, 20, 400, 300)
+    $script:presses = 0
+    $layout.Add_Paint({
+            $pen = New-Object System.Drawing.Pen ($(if ($script:presses) { 'Blue' } else { 'Gray' })), 6
+            $_.Graphics.DrawRectangle($pen, 40, 40, 300, 200)
+        })
+    # Raised by the list itself; DoubleClick asks where the real cursor is.
+    $list.Add_ItemActivate({
+            if ($list.SelectedItems.Count -and $list.SelectedItems[0].Text -eq 'part late') { $asking.Start(); return }
+            $script:presses++
+            if ($script:presses -eq 1) {
+                $list.SelectedItems.Clear()
+                $layout.Invalidate()
+                & $say 'redrawn'
+            }
+            else { [void]$list.Items.Add("placed $($script:presses)"); & $say 'placed' }
+        })
+}
+elseif ($Scene -eq 'hiding') {
+    # A dialog that is hidden, not destroyed, when it closes, and then a
+    # window that shows for a while how far the work is.
+    $press = Add-Control Button 'press' (20, 20, 100, 30)
+    $press.Text = 'Edit'
+    $script:editor = New-Object System.Windows.Forms.Form
+    $editor.Text = 'Editor'
+    $editor.StartPosition = 'Manual'
+    $editor.SetBounds(260, 260, 300, 150)
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'OK'
+    $editor.Controls.Add($ok)
+    $script:working = New-Object System.Windows.Forms.Form
+    $working.StartPosition = 'Manual'
+    $working.SetBounds(300, 300, 300, 100)
+    $working.Text = 'Applying changes'
+    $done = New-Object System.Windows.Forms.Timer
+    $done.Interval = 1500
+    $done.Add_Tick({ $done.Stop(); $working.Hide(); & $say 'applied' })
+    $ok.Add_Click({ $editor.Hide(); $working.Show($form); $done.Start() })
+    $press.Add_Click({ $editor.Show($form) })
+}
+elseif ($Scene -eq 'choice') {
+    # Choices that ask before they apply, a title that marks what is unsaved,
+    # and a window with two items of one name.
+    $script:saved = $Title
+    $form.Text = "$Title *"
+    $mode = Add-Control ComboBox 'mode' (20, 20, 200, 24)
+    $mode.AccessibleName = 'Mode'
+    $mode.DropDownStyle = 'DropDownList'
+    foreach ($name in 'Plain', 'Fast', 'Reset') { [void]$mode.Items.Add($name) }
+    $mode.SelectedIndex = 0
+    $mode.Add_SelectedIndexChanged({
+            & $say "mode $($mode.Text)"
+            if ($mode.Text -eq 'Reset') {
+                $answer = [System.Windows.Forms.MessageBox]::Show($form, 'All settings in C:\Work return to their defaults.', 'Reset settings', 'YesNo')
+                & $say "answer $answer"
+            }
+        })
+    $note = Add-Control TextBox 'note' (20, 60, 300, 80)
+    $note.AccessibleName = 'Note'
+    $note.Multiline = $true
+    $note.AcceptsTab = $true
+    $save = Add-Control Button 'save' (20, 160, 100, 30)
+    $save.Text = 'Save'
+    $save.Add_Click({ $form.Text = $script:saved; & $say 'saved' })
+    $press = Add-Control Button 'press' (140, 160, 100, 30)
+    $press.Text = 'Options'
+    $press.Add_Click({
+            $options = New-Object System.Windows.Forms.Form
+            $options.Text = 'All options'
+            $options.StartPosition = 'Manual'
+            $options.SetBounds(260, 260, 320, 300)
+            $ok = New-Object System.Windows.Forms.Button
+            $ok.Text = 'OK'
+            $ok.DialogResult = 'OK'
+            $ok.SetBounds(10, 220, 80, 26)
+            $options.Controls.Add($ok)
+            $tree = New-Object System.Windows.Forms.TreeView
+            $tree.SetBounds(10, 10, 280, 200)
+            foreach ($above in 'Program', 'System') {
+                [void]$tree.Nodes.Add($above).Nodes.Add('Other settings')
+            }
+            $tree.ExpandAll()
+            $options.Controls.Add($tree)
+            [void]$options.ShowDialog($form)
+        })
+    $menu = New-Object System.Windows.Forms.MenuStrip
+    $menu.Dock = 'None'
+    $menu.Location = New-Object System.Drawing.Point 20, 220
+    $tools = $menu.Items.Add('Tools')
+    $slow = $tools.DropDownItems.Add('Slowly')
+    $form.Controls.Add($menu)
+    $slowly = Add-Control Button 'slowly' (260, 160, 100, 30)
+    $slowly.Text = 'Wait'
+    $open = {
+            # Shown, and then busy for a while before it answers anything.
+            $busy = New-Object System.Windows.Forms.Form
+            $busy.Text = 'Slow window'
+            $busy.StartPosition = 'Manual'
+            $busy.SetBounds(260, 260, 320, 200)
+            $ready = New-Object System.Windows.Forms.Button
+            $ready.Text = 'Ready'
+            $busy.Controls.Add($ready)
+            $busy.Add_Shown({ [System.Threading.Thread]::Sleep(1000) })
+            [void]$busy.ShowDialog($form)
+        }
+    $slow.Add_Click($open)
+    $slowly.Add_Click($open)
+}
+elseif ($Scene -eq 'canvas') {
+    # Areas drawn by the application, one window's over the other's.
+    $canvas = Add-Control Panel 'canvas' (20, 20, 400, 300)
+    $canvas.BackColor = 'White'
+    $canvas.Add_MouseDown({ & $say 'canvas' })
+    $press = Add-Control Button 'press' (20, 340, 100, 30)
+    $press.Text = 'Palette'
+    $press.Add_Click({
+            $script:palette = New-Object System.Windows.Forms.Form
+            $palette.Text = 'Palette'
+            $palette.StartPosition = 'Manual'
+            $palette.SetBounds(300, 300, 200, 200)
+            $palette.Add_MouseDown({ & $say 'palette' })
+            $palette.Show($form)
+        })
+}
+elseif ($Scene -eq 'rows') {
+    # A list far longer than it shows, with boxes to check.
+    $list = Add-Control ListView 'rows' (20, 20, 400, 300)
+    $list.View = 'Details'
+    $list.CheckBoxes = $true
+    $list.FullRowSelect = $true
+    $list.HideSelection = $false
+    [void]$list.Columns.Add('Name', 200)
+    [void]$list.Columns.Add('Value', 100)
+    $rows = foreach ($number in 1..20000) {
+        New-Object System.Windows.Forms.ListViewItem (, [string[]]("row $number", "value $number"))
+    }
+    $list.Items.AddRange([System.Windows.Forms.ListViewItem[]]$rows)
+    $list.Items[1].Checked = $true
+    $list.Add_SelectedIndexChanged({
+            if ($list.SelectedItems.Count) { & $say "selected $($list.SelectedItems[0].Text)" }
+        })
+    $asked['middle'] = { $list.TopItem = $list.Items[9999]; & $say 'in the middle' }
+}
 elseif ($Scene -eq 'export') {
     # Asks for options in a dialog named like the progress window after it.
     $press = Add-Control Button 'press' (20, 20, 100, 30)

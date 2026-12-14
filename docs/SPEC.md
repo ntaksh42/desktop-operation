@@ -18,7 +18,7 @@ Windows デスクトップ自動化のための MCP サーバー `desktop-operat
   - 以下の各節にある座標クリックやキー入力の手順は、入力を使う場合のものである。
 - 上記 9 つの操作系ツールは、送った操作がアプリに届いたかを disposition で返す。
   - 表示文の 1 行目に `disposition: <値> (retry: safe|unsafe)` を置き、`structuredContent` に `disposition` と `retry_safe` を入れる。
-  - `Sequence` では、操作を送る手順ごとの disposition を `structuredContent.steps` にも入れる。
+  - `Sequence` では、操作を送る手順ごとの disposition を `structuredContent.steps` にも入れる。操作が戻った後に結果を確認できた手順（`opens_window` で待ったウィンドウが開いた、`title_excludes` の文字が操作前のタイトルにあり操作後に消えた）は `delivered_verified` とし、操作を送る手順がすべて確認済みなら全体も `delivered_verified` とする。
   - 表示文が JSON オブジェクトのとき（`App` の `launch_executable`）は、行を足さずにそのオブジェクトへ同じ 2 つのフィールドを追加する。
   - 値は次の 5 つで、`retry_safe` が `true` になるのは `not_delivered` のみである。
     - `not_delivered`: 何も送っていない。同じ呼び出しをやり直してよい。
@@ -182,7 +182,8 @@ modes: `get` / `set` / `delete` / `list`
 - UIA 走査は既定でフォアグラウンドアプリ（同一アプリケーションに属するポップアップや UWP の Frame/Core ペアを含む）のみを対象とする。`window` 指定時はそのウィンドウと同一アプリのウィンドウを走査し、`scope=all` は全ウィンドウを走査する。
 - ロック中のセッションでは `window` を指定した走査のみ許可する（`scope=foreground` と `use_vision=true` は拒否する）。
 - `timeout_ms` は UIA 走査全体のソフトな期限である。期限切れ時は取得済み要素を返し、UI Tree に truncated 表示を含める。遅いプロバイダの呼び出しは期限を超過し得る（応答に表示する）。IA2 フォールバックも同じ期限と、訪問 5000 件・深さ 128 の上限を使う。
-- 応答は `[テキスト]` または `[テキスト, PNG 画像]`。テキスト構造は次のとおりである。
+- 応答は `[テキスト]` または `[テキスト, PNG 画像]`。テキスト構造は次のとおりである。`window` か `root_id` を指定し、UI ツリーを読むときは、`UI Tree:` より前の行を省く。
+- 値の改行とタブは `␍`・`␊`・`␉` で示し、`\` などのほかの文字はそのまま出す。`Type` と `MultiEdit` が返す値も同じ書き方にする。`full_value` だけは JSON の書式で返す。
 
 ```
 Cursor Position: (x, y)
@@ -235,6 +236,7 @@ UI ツリーを省略して高速にスクリーンショットを取得する�
 |---|---|---|
 | loc | [x,y]? | null（`loc` / `label` どちらか必須） |
 | label | int? | null（保持中 Snapshot の要素 id） |
+| window | string? | null（`loc` を含むウィンドウ。`Sequence` では `@opened` も可。`label` とは併用不可） |
 | button | `left` \| `right` \| `middle` | `"left"` |
 | clicks | int | 1（0=hover, 1=single, 2=double, 3=triple） |
 | modifier | string? | null（`shift` / `ctrl` / `alt` / `win`。クリック中のみ押下し、終了時に必ず解放） |
@@ -244,7 +246,7 @@ UI ツリーを省略して高速にスクリーンショットを取得する�
   - 左クリックは UI Automation で対象要素を押下する。テキスト入力欄は `Type` を使うよう促して拒否する。
   - UI Automation の選択（SelectionItem）がアプリのエラーで終わり、少し待っても項目が選ばれていなければ、効果がなかったものとして `Nothing was sent.` で終える。タブなどでは、これで下のメッセージで送るクリックに切り替わる。
   - UI Automation が何も送らずに失敗し（エラーが `Nothing was sent.` で終わる）、`loc` が指定されている場合は、その点の窓へ `WM_MOUSEMOVE`・ボタンを押す・離すメッセージを送る。右クリックは常にこの方法で送る。カーソルは動かず、窓も前面に出ない。
-  - 送り先は、直近の Snapshot の窓がその点を含めばその窓、なければその点に見える窓の、点の下にある最も深い子ウィンドウとする。窓がダイアログで無効になっていれば送らずにエラーにする。
+  - 送り先は、`window` を指定したときはその窓（点が窓の外なら拒否）、直近の Snapshot の窓がその点を含めばその窓、なければその点に見える窓の、点の下にある最も深い子ウィンドウとする。窓がダイアログで無効になっていれば送らずにエラーにする。
   - 本物のマウスの位置やボタン状態を見るコントロール（KV STUDIO のユニット IO 変数の表など）には効かない。応答は「メッセージで送った」と書き、disposition は `delivered_unverified` とする。
 - `headed=true` では実マウスで入力する。応答は `"{Hover|Single|Double|Triple} {button} clicked at ({x},{y})."`。
 
@@ -273,8 +275,8 @@ UI Automation パターンで要素を直接操作する。
 - `report_text != false` のとき、対象ウィンドウの最後の Snapshot から新たに現れたテキスト（要素名と入力値、入力値は 200 文字まで）を最大 15 件報告する。同時にウィンドウを再取得して Snapshot として保持し、新たに出現した名前付き・AutomationId 付きコントロールを最大 25 件（id 付き）報告する。`wait_for` / `wait_for_gone` の成立時に対象ウィンドウを最後まで読めていればその結果を再利用する。
 - 候補が複数のウィンドウにまたがるときは、それぞれの所属ウィンドウと、覆われているかどうか（`[covered]`）を添える。展開中の一覧の項目を親ウィンドウも挙げているときは、一覧の側の項目を操作する。
 - コンボボックスの一覧から項目を選んで一覧が閉じたときは、開いたままのウィンドウの名前と、コンボボックスの現在の値を返す。
-- `double_click` は行の文字がある位置へ送る。応答では、行の選択が変わったかどうかと、ダブルクリックでウィンドウが開いたか画像が変わったかを分けて示す。
-- 操作した要素のほかに状態が変わったコントロールがあれば、前後の状態とともに挙げる。文字の変化がなくウィンドウの画像が一部だけ変わったときは、その範囲を返す。
+- `double_click` は行の文字がある位置へ送る。応答では、行の選択が変わったかどうかと、ダブルクリックでウィンドウが開いたか画像が変わったかを分けて示す。送る前に選んだ行の選択が外れていれば、それも示す。
+- 操作した要素のほかに状態が変わったコントロールがあれば、前後の状態とともに挙げる。文字の変化がなくウィンドウの画像が変わったときは、その範囲を返す。フォーカスや選択が移っただけでも画像は変わるので、画像の変化では `confirmed` を `true` にしない。
 - `fallback_to_click=true` は明示指定時だけ許可し、保存された中心が現在の所有ウィンドウと要素 bounds 内にあることを検証する。
 - 応答は表示文に加えて `structuredContent` で返す。
 
@@ -284,7 +286,7 @@ UI Automation パターンで要素を直接操作する。
 | elements[] | 要求順に `element_id`、`sent`（`yes` / `no` / `unknown`）、`confirmed`、分かる場合は `action` と `state` |
 | waits[] | `text`、`gone`、`met` |
 | opened_windows[] | 開いたウィンドウのタイトル |
-| new_elements[] | 新たに現れたコントロール（最大 25 件: `element_id`, `control_type`, `name`, 任意で `automation_id`, `state`） |
+| new_elements[] | 新たに現れたコントロール（最大 25 件: `element_id`, `control_type`, `name`, 任意で `automation_id`, `state`。同名のツリー項目には親項目の名前 `under`） |
 | new_elements_not_listed | 25 件を超えた分の件数（超過時のみ） |
 | message | 表示文（disposition 行および新規要素リストを除く） |
 | disposition, retry_safe | 全体方針の disposition。要素ごとの `sent` と `confirmed` から決める |
@@ -314,7 +316,7 @@ UI Automation パターンで要素を直接操作する。
 | press_enter | bool | false |
 | headed | bool | false（共通） |
 
-- `headed=false`: UI Automation で値を設定して読み戻す。`clear=true` で置換、`caret_position=start` で先頭追記、それ以外は末尾追記。パスワード欄の値は読み返さない。コンボボックスは一致する項目を選択し、スライダーは数値へ移動する。上下ボタン付きの数値欄は内側の入力欄へ書く。読み取り専用または無効な欄は、送る前に拒否する。読み戻した値が長いときは、途中で切ったことを示す。1 行の入力欄では、読み戻したのは文字だけで、アプリが後で確認または適用する場合があることを示す。上下ボタンから範囲を取得できる数値欄では、範囲と、入力値が範囲外かどうかを示す。`press_enter=true` では値を設定した後、その点へクリックと Enter キーをメッセージで送る。
+- `headed=false`: UI Automation で値を設定して読み戻す。`clear=true` で置換、`caret_position=start` で先頭追記、それ以外は末尾追記。パスワード欄の値は読み返さない。コンボボックスは一致する項目を選択し、スライダーは数値へ移動する。書き込みでウィンドウが開いたときは、そのタイトル、文、ボタンの id を返す（`MultiEdit` も同じ）。上下ボタン付きの数値欄は内側の入力欄へ書く。読み取り専用または無効な欄は、送る前に拒否する。読み戻した値が長いときは、途中で切ったことを示す。1 行の入力欄では、読み戻したのは文字だけで、アプリが後で確認または適用する場合があることを示す。上下ボタンから範囲を取得できる数値欄では、範囲と、入力値が範囲外かどうかを示す。`press_enter=true` では値を設定した後、その点へクリックと Enter キーをメッセージで送る。
   - UI Automation が何も送らずに失敗し、`loc` が指定されている場合は、その点へクリックをメッセージで送り、0.15 秒後にそのスレッドでフォーカスを持つ窓へ文字を `WM_CHAR` で送る（`press_enter=true` なら続けて Enter の `WM_KEYDOWN` / `WM_KEYUP`）。この経路では `clear=true` を拒否し、`caret_position` は使わない。disposition は `delivered_unverified` とする。
   - 本物のマウスやキーの状態を見るコントロールには効かない。KV STUDIO のユニット IO 変数の表では、セルの選択が動かず、文字は直前に選ばれていたセルに入った。
 - `headed=true`: クリックでフォーカス → キャレット移動（`start`=Home / `end`=End）→ `clear=true` なら Ctrl+A → Backspace → 入力。クリックから 1 秒経ってもアクティブウィンドウが変わらずクリック先アプリにもキー入力が届かない場合は入力せずにエラーにする（`label` 指定時は覆われていない部分をクリックする）。UTF-8 で 20 バイト以上かつ `\n`・`\t`・`\r` を含まない文字列は、クリップボードがテキスト形式のみのときにペーストで入力し（元の内容を保存して復元。外部で変更された場合は上書きしない）、それ以外は 1 文字ずつ `KEYEVENTF_UNICODE` で送信する（間隔 5ms。`\n`→Enter、`\t`→Tab）。部分入力はエラー、確認不能は警告を返し、二重送信を避ける。応答は `"Typed {text} at ({x},{y})."`。

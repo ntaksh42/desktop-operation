@@ -90,6 +90,27 @@ pub(crate) fn resolve() -> Result<isize, String> {
     })
 }
 
+/// How long a window that has just opened gets to answer UI Automation before
+/// it is read. One is shown before the application is through with opening it.
+const READY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Said when it did not: the window may well be read later, which one that UI
+/// Automation never reads is not.
+pub(crate) const NOT_READY: &str = "The window has only just opened and did not answer yet, so \
+     more of it may be read a moment later: take another Snapshot of it.";
+
+/// Waits until the window `handle`, just opened, answers, and says whether it
+/// did. UI Automation is not asked while a call that opened the window from
+/// inside of it is open: that returns only once the window is closed, and the
+/// window is read through its messages until then.
+pub(crate) fn is_ready(handle: isize) -> bool {
+    if crate::semantic::has_unfinished_call(window::process_id(handle)) {
+        window::is_responding(handle, READY_TIMEOUT)
+    } else {
+        crate::semantic::answers_ui_automation(handle, READY_TIMEOUT)
+    }
+}
+
 /// Whether the window `owner` came up with the one [`REFERENCE`] names: it,
 /// or a popup shown since. The application's other windows are read along with
 /// it, and a control of theirs is not one the caller means.

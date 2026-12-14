@@ -22,6 +22,20 @@ pub(crate) fn display_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What a field holds, on one line and otherwise as it is: a break, a tab or
+/// another control character is shown by its picture (`␍`, `␊`, `␉`), which no
+/// ordinary text holds, so that a `\\` is always one the value has.
+pub(crate) fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c as u32 {
+            code @ 0..=0x1F => char::from_u32(0x2400 + code).unwrap_or(c),
+            0x7F => '\u{2421}',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Longest field value printed on an element line.
 pub(super) const MAX_SHOWN_VALUE_CHARS: usize = 60;
 
@@ -73,9 +87,9 @@ pub(super) fn setting_with_value(node: &state::ElementNode, full: bool) -> Strin
 
 pub(super) fn shown_value(name: &str, value: &str) -> String {
     let mut text = String::new();
-    let value = display_name(value);
+    let value = one_line(value.trim());
     // Many controls repeat their name as their value.
-    if !value.is_empty() && value != display_name(name) {
+    if !value.is_empty() && display_name(&value) != display_name(name) {
         let shown: String = value.chars().take(MAX_SHOWN_VALUE_CHARS).collect();
         let more = if shown.len() < value.len() { "…" } else { "" };
         text += &format!(", value=\"{shown}{more}\"");

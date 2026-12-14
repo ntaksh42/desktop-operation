@@ -17,10 +17,10 @@ mod walk;
 
 use annotate::draw_annotations;
 use narrowing::Narrowing;
-pub(crate) use narrowing::branch_note;
+pub(crate) use narrowing::{branch, branch_note};
 pub(super) use narrowing::{count_matches, hidden_list_matches};
 use render::*;
-pub(crate) use render::{control_line, display_name};
+pub(crate) use render::{control_line, display_name, one_line};
 use unread::*;
 use walk::{SINGLE_WINDOW_GRACE, WalkWindowResult, Walker, walk_scan_targets};
 
@@ -2124,8 +2124,15 @@ fn capture_inner_with_format(
         });
     }
 
-    let (cx, cy) = screenshot::cursor_position();
-    let mut text = format!("Cursor Position: ({cx}, {cy})\n");
+    // Of a window that was named, what else is open says nothing.
+    let surroundings = !use_ui_tree
+        || scan_options.scope == SnapshotScope::All
+        || params.window.is_none() && params.root_id.is_none();
+    let mut text = String::new();
+    if surroundings {
+        let (cx, cy) = screenshot::cursor_position();
+        text += &format!("Cursor Position: ({cx}, {cy})\n");
+    }
 
     if let Some(line) = &screenshot_size_line {
         text += line;
@@ -2133,7 +2140,7 @@ fn capture_inner_with_format(
     }
 
     let displays = display::get_displays();
-    if !displays.is_empty() {
+    if surroundings && !displays.is_empty() {
         text += &format!(
             "Visible Displays: {}\n",
             screenshot::display_list_text(&displays)
@@ -2158,21 +2165,22 @@ fn capture_inner_with_format(
         text += screenshot::BLANK_CAPTURE_WARNING;
     }
 
-    let desktops = vdm::desktops();
-    let active_desktops: Vec<_> = desktops
-        .iter()
-        .filter(|desktop| desktop.active)
-        .cloned()
-        .collect();
-    text += "\nActive Desktop:\n";
-    text += &desktop_table(&active_desktops);
-    text += "\n\nAll Desktops:\n";
-    text += &desktop_table(&desktops);
-
     let focused_window_title = foreground.as_ref().map(|w| w.title.clone());
-    text += "\n\nFocused Window:\n";
-    text += &focused_window_text(&foreground);
-    text += "\n\nOpened Windows:\n";
+    if surroundings {
+        let desktops = vdm::desktops();
+        let active_desktops: Vec<_> = desktops
+            .iter()
+            .filter(|desktop| desktop.active)
+            .cloned()
+            .collect();
+        text += "\nActive Desktop:\n";
+        text += &desktop_table(&active_desktops);
+        text += "\n\nAll Desktops:\n";
+        text += &desktop_table(&desktops);
+        text += "\n\nFocused Window:\n";
+        text += &focused_window_text(&foreground);
+        text += "\n\nOpened Windows:\n";
+    }
 
     let mut window_titles = Vec::new();
     let opened_rows: Vec<Vec<String>> = table_windows
@@ -2199,17 +2207,22 @@ fn capture_inner_with_format(
             window_table_row(w, i)
         })
         .collect();
-    if opened_rows.is_empty() {
-        text += "No windows found";
-    } else {
-        text += &format_table(WINDOW_TABLE_HEADERS, &opened_rows);
+    if surroundings {
+        text += &if opened_rows.is_empty() {
+            "No windows found".to_string()
+        } else {
+            format_table(WINDOW_TABLE_HEADERS, &opened_rows)
+        };
     }
     if let Some(title) = &focused_window_title {
         window_titles.push(title.clone());
     }
 
     if use_ui_tree {
-        text += "\n\nUI Tree:\n";
+        if !text.is_empty() {
+            text += "\n\n";
+        }
+        text += "UI Tree:\n";
         text += &render_tree(&window_trees);
         append_element_limit_note(&mut text, omitted_elements, params.max_elements);
         text += &scan_notes;

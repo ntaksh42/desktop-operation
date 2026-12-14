@@ -126,6 +126,7 @@ fn clicking_a_label_from_a_closed_window_is_refused() {
     assert!(wait_until_gone(handle), "the window did not close");
 
     let error = click(ClickParams {
+        window: None,
         loc: None,
         label: Some(button.element_id as i64),
         button: None,
@@ -202,6 +203,7 @@ fn a_coordinate_click_is_still_delivered_after_the_window_closes() {
     // This is allowed to succeed: the caller asked for a point, not an
     // element, and the point is still a point.
     click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
         button: None,

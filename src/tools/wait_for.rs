@@ -283,25 +283,29 @@ pub(crate) fn application_text(
     loop {
         crate::foreground::FrontGuard::keep_watching(pid);
         // The window acted on may have closed and left the result in another.
-        let owner_open = crate::window::exists(owner);
+        // Many are hidden then rather than destroyed, and a hidden window
+        // never reads through.
+        let owner_open = crate::window::is_shown(owner);
         // What a closed window showed is gone with it; another window of the
         // application may show the same words (a menu item naming the
         // dialog), which says nothing about this one. A closed dialog is
         // often hidden rather than destroyed, and a hidden window still reads
         // back its text.
-        if gone && owner_showed && !crate::window::is_shown(owner) {
-            let titled_elsewhere = crate::window::titled_windows_of(pid)
-                .iter()
-                .any(|window| window.handle != owner && casefold_contains(&window.title, text));
-            if !titled_elsewhere {
-                return Ok(Met {
-                    message: format!(
-                        "{text:?} was gone after {:.2}s (its window closed).",
-                        started.elapsed().as_secs_f64()
-                    ),
-                    read: None,
-                });
-            }
+        let titled_elsewhere = (gone && !owner_open)
+            .then(|| {
+                crate::window::titled_windows_of(pid)
+                    .into_iter()
+                    .find(|window| window.handle != owner && casefold_contains(&window.title, text))
+            })
+            .flatten();
+        if gone && owner_showed && !owner_open && titled_elsewhere.is_none() {
+            return Ok(Met {
+                message: format!(
+                    "{text:?} was gone after {:.2}s (its window closed).",
+                    started.elapsed().as_secs_f64()
+                ),
+                read: None,
+            });
         }
         let target = if owner_open {
             Some(owner)
@@ -323,12 +327,17 @@ pub(crate) fn application_text(
                 Some(Err(_)) => last_read = Some((window, false)),
                 _ => {}
             }
+            if let Some(titled) = &titled_elsewhere {
+                last_read = Some((titled.handle, true));
+            }
         }
         let (satisfied, read) = match capture {
             None => (gone, None),
             Some(Err(_)) => (false, None),
             Some(Ok(result)) if gone => (
-                result.complete && shown_text(&result, text).is_none(),
+                result.complete
+                    && titled_elsewhere.is_none()
+                    && shown_text(&result, text).is_none(),
                 Some(result),
             ),
             Some(Ok(result)) if shown_text(&result, text).is_some() => (true, Some(result)),

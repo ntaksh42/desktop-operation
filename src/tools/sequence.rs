@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rmcp::schemars;
 use serde::Deserialize;
 
+use crate::delivery::Disposition;
 use crate::semantic::WAS_SENT;
 use crate::tools::click::{self, ClickParams};
 use crate::tools::invoke_element::{self, InvokeElementParams};
@@ -113,6 +114,9 @@ impl Step {
             return None;
         }
         match self {
+            Self::Click(params) if let Some(name) = &params.window => {
+                click::window_named(name).ok()
+            }
             Self::Click(params) => at(&params.loc, params.label),
             Self::Type(params) => at(&params.loc, params.label),
             Self::Scroll(params) => at(&params.loc, params.label),
@@ -137,6 +141,7 @@ impl Step {
             window::root_window_at(x, y)
         };
         input.or_else(|| match self {
+            Self::Click(p) if let Some(name) = &p.window => click::window_named(name).ok(),
             Self::Click(p) => point(&p.loc, p.label),
             Self::Type(p) => point(&p.loc, p.label),
             Self::Move(p) => point(&p.loc, p.label),
@@ -206,6 +211,7 @@ impl Step {
     /// The window the step names, for the tools that take one.
     fn window(&self) -> Option<&str> {
         match self {
+            Self::Click(params) => params.window.as_deref(),
             Self::Type(params) => params.named_target.window.as_deref(),
             Self::Scroll(params) => params.named_target.window.as_deref(),
             Self::InvokeElement(params) => params.window.as_deref(),
@@ -267,7 +273,15 @@ impl Step {
             Self::WaitFor(params) => wait_for::wait_for(params),
             Self::Snapshot(params) => {
                 snapshot::validate_params(&params)?;
-                snapshot::snapshot(&params).map(|output| output.text)
+                let late = opened::is_reference(params.window.as_deref())
+                    && opened::resolve().is_ok_and(|window| !opened::is_ready(window));
+                snapshot::snapshot(&params).map(|output| {
+                    if late {
+                        format!("{}\n{}", output.text, opened::NOT_READY)
+                    } else {
+                        output.text
+                    }
+                })
             }
             Self::Screenshot(params) => {
                 screenshot::validate_params(&params)?;
@@ -416,6 +430,22 @@ impl Verify {
             }
         }
         Ok(details.join(", "))
+    }
+
+    /// The window meant, when its title has the marker that is to go.
+    fn marked_window(&self) -> Option<isize> {
+        self.title_excludes.as_ref()?;
+        let windows = window::list_snapshot_windows();
+        let target = crate::window_search::find(&self.window, &windows).ok()?;
+        (!self.unmarked(target.handle)).then_some(target.handle)
+    }
+
+    /// Whether the title of `window` is without the marker.
+    fn unmarked(&self, window: isize) -> bool {
+        let title = window::window_title(windows::Win32::Foundation::HWND(window as *mut _));
+        self.title_excludes.as_ref().is_some_and(|marker| {
+            !title.trim().is_empty() && !title.to_lowercase().contains(&marker.to_lowercase())
+        })
     }
 
     fn wait(&self, last_count: &mut Option<usize>) -> Result<String, String> {
@@ -969,6 +999,8 @@ pub(crate) fn run_steps(
             (shown_windows().into_iter().collect(), process)
         });
         let sent_before = crate::delivery::attempts();
+        let before_step = crate::delivery::mark();
+        let marked = verify.as_ref().and_then(Verify::marked_window);
         let mut acted_ms = None;
         let mut matched = None;
         let mut details = serde_json::json!({"step": number, "tool": name});
@@ -979,6 +1011,13 @@ pub(crate) fn run_steps(
             step.run(pictures, wait_for_cell == Some(true), |outcome| {
                 matched = outcome.matched_window;
                 invoked = Some(outcome.disposition);
+                // The record holds how the action looked right after it was
+                // sent; the outcome, what was seen of it since.
+                match outcome.disposition {
+                    Disposition::DeliveredVerified => crate::delivery::seen_after_all(),
+                    Disposition::DeliveredUnverified => crate::delivery::observed(false),
+                    _ => {}
+                }
                 for key in ["outcome", "window_wait", "waits"] {
                     if let Some(value) = outcome.data.get(key) {
                         details[key] = value.clone();
@@ -1046,6 +1085,10 @@ opened window {}.",
                     ));
                     known.insert(new);
                     opened::set(new, shown_before);
+                    // A window that opens is the application's answer.
+                    if crate::delivery::seen_since(before_step) {
+                        details["disposition"] = Disposition::DeliveredVerified.name().into();
+                    }
                     let title =
                         window::window_title(windows::Win32::Foundation::HWND(new as *mut _));
                     if !named_wait
@@ -1119,7 +1162,16 @@ opened window {}.",
 
             }));
             match result {
-                Ok(detail) => report.push_str(&format!("\nverified: {detail}")),
+                Ok(detail) => {
+                    report.push_str(&format!("\nverified: {detail}"));
+                    // A marker that was there before the step and has gone is
+                    // what the step did; one that never was shows nothing.
+                    if marked.is_some_and(|window| check.unmarked(window))
+                        && crate::delivery::seen_since(before_step)
+                    {
+                        details["disposition"] = Disposition::DeliveredVerified.name().into();
+                    }
+                }
                 Err(error) => {
                     let sent = if crate::delivery::attempts() > sent_before {
                         WAS_SENT

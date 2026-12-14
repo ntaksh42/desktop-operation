@@ -118,6 +118,7 @@ fn a_click_at_an_extreme_coordinate_stays_on_the_desktop() {
     move_to(x + width / 2, y + height - 2).expect("move failed");
 
     let _ = click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![i32::MAX, i32::MAX])),
         label: None,
         button: None,
@@ -140,6 +141,7 @@ fn a_coordinate_list_of_the_wrong_length_is_rejected() {
     for loc in [vec![10], vec![10, 20, 30], vec![]] {
         let length = loc.len();
         let error = click(ClickParams {
+            window: None,
             loc: Some(ListOrString::List(loc)),
             label: None,
             button: None,
@@ -159,6 +161,7 @@ fn a_coordinate_list_of_the_wrong_length_is_rejected() {
 #[test]
 fn a_malformed_coordinate_string_is_rejected() {
     let error = click(ClickParams {
+        window: None,
         loc: Some(ListOrString::Str("not a list".to_string())),
         label: None,
         button: None,

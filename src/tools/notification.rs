@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn times_count_from_1601() {
         // 2020-01-01T12:00:00Z, the same year in every time zone.
-        let shown = local_time(132_223_104_000_000_000);
+        let shown = local_time(132_223_536_000_000_000);
         assert!(shown.starts_with("2020-01-0"), "{shown}");
     }
 

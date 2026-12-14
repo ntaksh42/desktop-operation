@@ -160,6 +160,7 @@ fn input_only_tools_refuse_instead_of_sending_input() {
     app.drain_events();
 
     let error = click::click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![10, 10])),
         label: None,
         button: Some(ClickButton::Middle),

@@ -255,6 +255,84 @@ pub(crate) fn shown_rows(list: HWND, limit: usize) -> Vec<(usize, String, String
         .collect()
 }
 
+/// A row a list view shows, with the part of it that shows on the screen.
+pub(crate) struct ShownRow {
+    pub row: usize,
+    pub rect: RECT,
+    pub selected: bool,
+    pub focused: bool,
+    /// Its text, as [`name_rows`] names it.
+    pub name: Option<String>,
+}
+
+/// How many rows the list view `list` has and the ones it shows, read through
+/// its messages. `None` unless its rows are under one another in order, so
+/// that the ones shown are known, and every one shown answered.
+pub(crate) fn rows_in_view(list: HWND) -> Option<(usize, Vec<ShownRow>)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClientRect, GetWindowLongPtrW};
+    const LVS_TYPEMASK: isize = 0x3;
+    const LVS_REPORT: isize = 0x1;
+    const LVM_GETVIEW: u32 = 0x108F;
+    const LVM_ISGROUPVIEWENABLED: u32 = 0x10AF;
+    const LV_VIEW_DETAILS: usize = 1;
+    const LVIR_BOUNDS: i32 = 0;
+    // An older list view knows its view by its style alone, and answers 0.
+    if ![0, LV_VIEW_DETAILS].contains(&send(list, LVM_GETVIEW, 0, 0)?)
+        || unsafe { GetWindowLongPtrW(list, GWL_STYLE) } & LVS_TYPEMASK != LVS_REPORT
+        || send(list, LVM_ISGROUPVIEWENABLED, 0, 0)? != 0
+    {
+        return None;
+    }
+    let reader = RowReader::open(list)?;
+    let mut area = RECT::default();
+    unsafe { GetClientRect(list, &mut area) }.ok()?;
+    let header = HWND(send(list, LVM_GETHEADER, 0, 0)? as *mut _);
+    if !header.0.is_null() && unsafe { IsWindowVisible(header) }.as_bool() {
+        let header = rect_of(header);
+        area.top += header.bottom - header.top;
+    }
+    let mut origin = [windows::Win32::Foundation::POINT::default()];
+    unsafe {
+        windows::Win32::Graphics::Gdi::MapWindowPoints(Some(list), None, &mut origin);
+    }
+    let top = send(list, LVM_GETTOPINDEX, 0, 0)?;
+    // One more row than fits whole: the last one may show in part.
+    let last = reader
+        .rows
+        .min(top + send(list, LVM_GETCOUNTPERPAGE, 0, 0)? + 1);
+    if last - top.min(last) > MAX_ROWS {
+        return None;
+    }
+    let mut shown = Vec::with_capacity(last - top.min(last));
+    for row in top..last {
+        let rect = reader.item_rect(row, LVIR_BOUNDS)?;
+        let rect = RECT {
+            left: rect.left.max(area.left),
+            top: rect.top.max(area.top),
+            right: rect.right.min(area.right),
+            bottom: rect.bottom.min(area.bottom),
+        };
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            continue;
+        }
+        let both = (LVIS_SELECTED | LVIS_FOCUSED) as isize;
+        let state = send(list, LVM_GETITEMSTATE, row, both)? as u32;
+        shown.push(ShownRow {
+            row,
+            rect: RECT {
+                left: rect.left + origin[0].x,
+                top: rect.top + origin[0].y,
+                right: rect.right + origin[0].x,
+                bottom: rect.bottom + origin[0].y,
+            },
+            selected: state & LVIS_SELECTED != 0,
+            focused: state & LVIS_FOCUSED != 0,
+            name: name_and_rest(&reader.row(row)?).map(|(name, _)| name),
+        });
+    }
+    (!reader.remote.is_unanswered()).then_some((reader.rows, shown))
+}
+
 /// Inspect row names without changing selection or paging through the list.
 /// None means the scan was incomplete or the visitor stopped it.
 pub(crate) fn visit_names(

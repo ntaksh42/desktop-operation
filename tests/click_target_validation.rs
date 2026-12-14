@@ -38,6 +38,7 @@ fn snapshot_app(app: &TestApp) -> Vec<ElementNode> {
 
 fn click_label(element: &ElementNode) -> Result<String, String> {
     click::click(ClickParams {
+        window: None,
         loc: None,
         label: Some(element.element_id as i64),
         button: None,
@@ -178,6 +179,7 @@ fn a_coordinate_click_is_still_delivered_verbatim() {
 
     app.drain_events();
     click::click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
         button: None,

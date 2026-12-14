@@ -147,6 +147,7 @@ impl Probe {
 
     fn click(&self, button: Option<ClickButton>, clicks: i64, modifier: Option<&str>) {
         click(ClickParams {
+            window: None,
             loc: Some(ListOrString::List(vec![self.centre.0, self.centre.1])),
             label: None,
             button,
@@ -331,6 +332,7 @@ fn an_unknown_modifier_is_rejected_without_clicking() {
     reset();
 
     let error = click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![probe.centre.0, probe.centre.1])),
         label: None,
         button: None,

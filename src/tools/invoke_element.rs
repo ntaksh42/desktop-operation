@@ -606,6 +606,9 @@ struct Step {
     action: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<&'static str>,
+    /// When a double-click was posted that nothing was seen of yet.
+    #[serde(skip)]
+    posted: Option<Instant>,
 }
 
 impl Step {
@@ -616,6 +619,7 @@ impl Step {
             confirmed: false,
             action: None,
             state: None,
+            posted: None,
         }
     }
 }
@@ -979,6 +983,10 @@ pub struct Acted {
     /// The window acted on, its picture before, and the area of the element
     /// whose own repainting does not count as the action taking effect.
     picture_before: Option<(isize, Picture, Option<ScreenRect>)>,
+    /// Whether that picture was seen to change by more than a little.
+    picture_changed: bool,
+    /// The row or item double-clicked, when that was the action.
+    double_clicked: Option<ElementNode>,
     _observation: Observation,
 }
 
@@ -1308,6 +1316,12 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                         gone()
                     };
                 }
+                // The next element is acted on with nothing looked at between.
+                if index + 1 < elements.len()
+                    && let Some(watch) = watches.last()
+                {
+                    await_late_window(step.posted, owner, || !watch.titles().is_empty());
+                }
                 messages.push(message);
                 steps.push(step);
             }
@@ -1357,6 +1371,10 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         controls: Vec::new(),
         opened_controls: Vec::new(),
         picture_before,
+        picture_changed: false,
+        double_clicked: elements
+            .pop()
+            .filter(|_| action == ElementAction::DoubleClick),
         _observation: Observation::begin(processes),
     })
 }
@@ -1456,6 +1474,14 @@ impl Acted {
                         "{error} The action above was carried out; do not repeat it, look at the \
                          window with Snapshot."
                     ));
+                    // The window acted on going away is an answer all the same.
+                    if !window::is_shown(owner) {
+                        let message = self.closed_message(owner);
+                        self.messages.push(message);
+                        if let Some(last) = self.steps.last_mut() {
+                            last.confirmed |= last.sent == Delivery::Yes;
+                        }
+                    }
                     return self.failed("wait_timed_out");
                 }
             }
@@ -1557,21 +1583,33 @@ impl Acted {
             }
         }
         // Many applications open a window after the action returned.
+        if let Some(last) = self.steps.last().filter(|step| !step.confirmed) {
+            await_late_window(last.posted, owner, || !self.opened().is_empty());
+        }
         let opened = self.opened();
         // A row that is selected now says nothing of what was to open.
-        if self.double_click_timing.is_some()
+        if let Some(row) = &self.double_clicked
             && opened.is_empty()
             && self
                 .steps
                 .last()
                 .is_some_and(|step| step.sent == Delivery::Yes && !step.confirmed)
         {
-            self.messages.push(
-                "Nothing was seen to open or change for the double-click itself; the row being \
-                 selected does not show that it did. Look at what it was to open before sending \
-                 it again."
-                    .to_string(),
-            );
+            if semantic::is_selected(row) == Some(false) {
+                self.messages.push(format!(
+                    "Element {} ({}) was selected for the double-click and is not selected now.",
+                    row.element_id,
+                    row.called()
+                ));
+            }
+            if !self.picture_changed {
+                self.messages.push(
+                    "Nothing was seen to open or change for the double-click itself; the row \
+                     being selected does not show that it did. Look at what it was to open \
+                     before sending it again."
+                        .to_string(),
+                );
+            }
         }
         let unnamed: Vec<String> = opened
             .iter()
@@ -1623,7 +1661,11 @@ impl Acted {
             if let Some(combo) = combo
                 && let semantic::FullValue::Text(value) = semantic::full_value(combo)
             {
-                message += &format!(" combobox {} now holds {value:?}.", combo.called());
+                message += &format!(
+                    " combobox {} now holds \"{}\".",
+                    combo.called(),
+                    snapshot::one_line(&value)
+                );
             }
             message
         } else if !title.is_empty() {
@@ -1747,12 +1789,15 @@ impl Acted {
                     .to_string(),
             );
         } else if changed >= PICTURE_CHANGE_SHARE {
-            if let Some(last) = self.steps.last_mut() {
-                last.confirmed = true;
-            }
+            // A window also repaints for a focus that moved or a selection
+            // that lost it: a change of the picture alone confirms nothing.
+            self.picture_changed = true;
+            let (left, top, right, bottom) = after.small_change(&before).unwrap_or(after.screen);
             self.messages.push(format!(
-                "The window's picture changed ({:.0}% of it), so the action took effect \
-                 where text is not exposed; Screenshot it to see.",
+                "The window's picture changed ({:.0}% of it, within ({left},{top})-({right},\
+                 {bottom}) on the screen). A window also repaints when the focus or a selection \
+                 moves, so this does not show that the action took effect; Screenshot the window \
+                 to see.",
                 (elsewhere * 100.0).max(1.0)
             ));
         } else if let Some((left, top, right, bottom)) = after.small_change(&before) {
@@ -1793,20 +1838,7 @@ impl Acted {
     }
 
     fn read_opened_window(&mut self, handle: isize) {
-        let Ok(capture) = snapshot::capture_window_with_ids(handle) else {
-            return;
-        };
-        self.opened_controls.extend(
-            capture
-                .interactive_nodes
-                .iter()
-                .filter(|node| window::root_window(node.owner_handle) == handle)
-                .filter(|node| {
-                    !node.name.trim().is_empty() || !node.automation_id.trim().is_empty()
-                })
-                .cloned(),
-        );
-        snapshot::retain_observation(capture);
+        self.opened_controls.extend(read_controls_of(handle));
     }
 
     fn opened(&self) -> Vec<String> {
@@ -1920,7 +1952,8 @@ impl Acted {
             ));
         }
         let message = self.messages.join("\n");
-        let text = match describe_new_controls(&controls, &titles) {
+        let known = state::combined_state();
+        let text = match describe_new_controls(&controls, &titles, known.as_ref()) {
             Some(controls) => format!("{message}\n{controls}"),
             None => message.clone(),
         };
@@ -1937,6 +1970,9 @@ impl Acted {
                 });
                 if !control.automation_id.is_empty() {
                     entry["automation_id"] = json!(control.automation_id);
+                }
+                if let Some(above) = twin_branch(control, &controls, known.as_ref()) {
+                    entry["under"] = json!(above);
                 }
                 if !control.states.is_empty() {
                     entry["state"] = json!(control.states.join("+"));
@@ -2052,7 +2088,10 @@ pub(super) fn describe_dialog(dialog: &crate::win32_tree::Dialog) -> String {
         } else {
             ""
         };
-        line += &format!(" says {:?}", format!("{text}{cut}"));
+        line += &format!(
+            " says \"{}\"",
+            crate::tools::snapshot::one_line(&format!("{text}{cut}"))
+        );
     }
     let buttons: Vec<String> = dialog
         .buttons
@@ -2420,6 +2459,23 @@ fn new_controls<'a>(
     controls
 }
 
+/// Gives the application the rest of the time it has to show a window for a
+/// double-click posted at `posted` to the window `owner`. Whatever else was
+/// looked at since counts towards it.
+fn await_late_window(posted: Option<Instant>, owner: isize, opened: impl Fn() -> bool) {
+    let Some(posted) = posted else {
+        return;
+    };
+    let left = semantic::POSTED_CLICK_SETTLE.saturating_sub(posted.elapsed());
+    let gone_on = || opened() || !window::is_shown(owner) || !window::is_enabled(owner);
+    // A window disabled for a dialog shows the dialog a moment later.
+    if poll_until(left, gone_on) && window::is_shown(owner) && !opened() {
+        poll_until(semantic::DIALOG_SETTLE, || {
+            opened() || window::is_enabled(owner)
+        });
+    }
+}
+
 /// Whether acting on `element` this way leaves no state to read back, as a
 /// press or a double-click does: only then is the window's picture needed to
 /// tell whether it did anything.
@@ -2672,9 +2728,92 @@ impl WindowTitles {
     }
 }
 
+/// Says which windows the application opened in answer to what a tool posted
+/// to the window `watch` was begun for, what they say and the ids of their
+/// controls, kept for acting on them. `None` when it opened none.
+pub(super) fn describe_answer(watch: &OpenedWindows) -> Option<String> {
+    let (windows, blocked) = watch.answered();
+    if windows.is_empty() {
+        return blocked.then(|| {
+            " The window stopped taking input, but no dialog of it was found; the application \
+             may be busy."
+                .to_string()
+        });
+    }
+    let titles: Vec<_> = windows.iter().map(|window| window.title.clone()).collect();
+    let mut report = format!("\n{}", semantic::describe_opened(&titles));
+    let mut controls = Vec::new();
+    for window in windows.iter().take(MAX_OPENED_READS) {
+        if let Some(dialog) = crate::win32_tree::dialog_at(window.handle) {
+            report += &format!(" {}", describe_dialog(&dialog));
+        }
+        controls.extend(read_controls_of(window.handle));
+    }
+    let known = state::combined_state();
+    if let Some(listed) =
+        describe_new_controls(&controls, &WindowTitles::of(&controls), known.as_ref())
+    {
+        report += &format!("\n{listed}");
+    }
+    Some(report)
+}
+
+/// The controls of the window `handle` that can be told by a name or an id,
+/// from a read kept as its Snapshot so that their ids work at once.
+fn read_controls_of(handle: isize) -> Vec<ElementNode> {
+    let Ok(capture) = snapshot::capture_window_with_ids(handle) else {
+        return Vec::new();
+    };
+    let controls = capture
+        .interactive_nodes
+        .iter()
+        .filter(|node| window::root_window(node.owner_handle) == handle)
+        .filter(|node| !node.name.trim().is_empty() || !node.automation_id.trim().is_empty())
+        .cloned()
+        .collect();
+    snapshot::retain_observation(capture);
+    controls
+}
+
+/// What tells the new control `control` from others of its name: the controls
+/// of its window, and those with what they can be inside of.
+fn beside<'a>(
+    control: &ElementNode,
+    controls: &'a [ElementNode],
+    known: Option<&'a state::DesktopState>,
+) -> (Vec<&'a ElementNode>, Vec<&'a ElementNode>) {
+    if control.control_type != "treeitem" {
+        return (Vec::new(), Vec::new());
+    }
+    let listed: Vec<_> = controls
+        .iter()
+        .chain(known.into_iter().flat_map(|known| known.nodes()))
+        .filter(|node| node.owner_handle == control.owner_handle)
+        .collect();
+    let mut nodes = listed.clone();
+    nodes.extend(known.into_iter().flat_map(|known| &known.containers));
+    (listed, nodes)
+}
+
+/// The tree items `control` is below, when its window has another tree item of
+/// the same name.
+fn twin_branch(
+    control: &ElementNode,
+    controls: &[ElementNode],
+    known: Option<&state::DesktopState>,
+) -> Option<Vec<String>> {
+    let (listed, nodes) = beside(control, controls, known);
+    (!snapshot::branch_note(control, &listed, &nodes).is_empty())
+        .then(|| snapshot::branch(control, &nodes))
+}
+
 /// Lists the controls that came up, for acting on them without a Snapshot,
 /// under the window each belongs to.
-fn describe_new_controls(controls: &[ElementNode], titles: &WindowTitles) -> Option<String> {
+fn describe_new_controls(
+    controls: &[ElementNode],
+    titles: &WindowTitles,
+    known: Option<&state::DesktopState>,
+) -> Option<String> {
     if controls.is_empty() {
         return None;
     }
@@ -2692,6 +2831,8 @@ fn describe_new_controls(controls: &[ElementNode], titles: &WindowTitles) -> Opt
         }
         report += "\n  ";
         report += &snapshot::control_line(control);
+        let (listed, nodes) = beside(control, controls, known);
+        report += &snapshot::branch_note(control, &listed, &nodes);
     }
     let more = controls.len().saturating_sub(MAX_REPORTED_CONTROLS);
     if more > 0 {
@@ -2737,7 +2878,7 @@ fn describe_new_text(new_text: &[String]) -> String {
         .map(|text| {
             // On one line, as a Snapshot prints it, not with escaped breaks.
             let text = snapshot::display_name(text);
-            format!("{:?}", text.chars().take(120).collect::<String>())
+            format!("\"{}\"", text.chars().take(120).collect::<String>())
         })
         .collect();
     let more = new_text.len().saturating_sub(MAX_REPORTED_TEXT);
@@ -2807,6 +2948,7 @@ fn invoke_one(
                     || !performed.opened.is_empty(),
                 action: Some(performed.action),
                 state: performed.state,
+                posted: performed.posted,
             },
         ));
     }
@@ -2819,6 +2961,7 @@ fn invoke_one(
     let (x, y) = support::validate_element_point(element).map_err(refuse)?;
     crate::background::ensure_input_allowed("The click fallback").map_err(refuse)?;
     click::click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
         button: Some(ClickButton::Left),

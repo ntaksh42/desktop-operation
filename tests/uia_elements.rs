@@ -315,6 +315,7 @@ fn clicking_by_label_reaches_the_named_control() {
 
     app.drain_events();
     click::click(ClickParams {
+        window: None,
         loc: None,
         label: Some(button.element_id as i64),
         button: Some(ClickButton::Left),

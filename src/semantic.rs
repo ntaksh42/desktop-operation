@@ -128,6 +128,9 @@ pub struct Performed {
     /// Whether a double-click selected its row first, for which the
     /// application can have changed what it shows.
     pub selected_first: Option<bool>,
+    /// When a double-click was posted, while nothing has been seen of it: its
+    /// window can still open for [`POSTED_CLICK_SETTLE`] after that.
+    pub posted: Option<Instant>,
 }
 
 impl Performed {
@@ -227,11 +230,11 @@ const BUSY: &str =
     " The window was busy immediately after the action. Check the result before retrying.";
 const CALL_POLL: Duration = Duration::from_millis(30);
 /// How long a window that stopped taking input gets to show its dialog.
-const DIALOG_SETTLE: Duration = Duration::from_millis(1500);
+pub(crate) const DIALOG_SETTLE: Duration = Duration::from_millis(1500);
 /// How long a posted click gets to open a window. The click itself gives no
 /// sign of being done, and an application can take over 50 ms to open a
 /// dialog for it.
-const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(300);
+pub(crate) const POSTED_CLICK_SETTLE: Duration = Duration::from_millis(300);
 /// How long a row selected before a double-click is left to be taken in.
 const SELECTION_SETTLE: Duration = Duration::from_millis(300);
 
@@ -337,6 +340,7 @@ impl Sent {
             busy: self.busy,
             items: Vec::new(),
             selected_first: None,
+            posted: None,
         }
     }
 }
@@ -405,6 +409,25 @@ impl OpenedWindows {
             sent.dialog = window::owned_dialog_of(self.root).map(|window| window.title);
         }
         sent
+    }
+
+    /// The windows the application opened in answer to what was just posted to
+    /// it, and whether the window acted on stopped taking input. Returns as
+    /// soon as the application took what was posted: a message sent to it is
+    /// answered only once it is done with that, or shows a dialog for it.
+    pub(crate) fn answered(&self) -> (Vec<window::WindowInfo>, bool) {
+        /// The first can be answered before what was posted is taken up.
+        const ROUNDS: usize = 3;
+        for round in 0..ROUNDS {
+            if round > 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !window::is_responding(self.root, VERIFY_TIMEOUT) {
+                break;
+            }
+        }
+        let blocked = self.settled().blocked;
+        (self.windows(), blocked)
     }
 
     /// Whether the window acted on is gone, as a dialog is once its button
@@ -682,6 +705,11 @@ pub fn perform_measured(
     if let Some((list, row)) = list_row(identity) {
         return perform_list_row(identity, list, row, action);
     }
+    if action == ElementAction::Select
+        && let Some((list, row)) = row_by_messages(identity)
+    {
+        return perform_list_row(identity, list, row, action);
+    }
     if let Some((tree, item)) = tree_item(identity) {
         return perform_tree_item(identity, tree, item, action);
     }
@@ -913,7 +941,7 @@ fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, St
             }
             Ok(Some(change))
         }
-        Some(_) if let Some((list, row)) = list_row(identity) => {
+        _ if let Some((list, row)) = row_by_messages(identity) => {
             let change = crate::list_view::is_row_selected(list, row) != Some(true);
             if change {
                 crate::list_view::select_row(list, row).map_err(refuse)?;
@@ -936,6 +964,29 @@ fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, St
             select_item_before_double_click(&element, identity)
         }
     }
+}
+
+/// Whether the row or item `identity` is selected now; `None` when it has no
+/// selection or does not tell.
+pub(crate) fn is_selected(identity: &ElementNode) -> Option<bool> {
+    if !identity.owner_is_same() {
+        return None;
+    }
+    if let Some((list, row)) = row_by_messages(identity) {
+        return crate::list_view::is_row_selected(list, row);
+    }
+    if identity.native_window.is_some() {
+        return if let Some((tree, item)) = tree_item(identity) {
+            Some(crate::tree_view::selected_item(tree) == Some(item))
+        } else {
+            let (control, index) = crate::win32_tree::listed_item(identity)?;
+            crate::item_list::is_selected(control, index)
+        };
+    }
+    let automation = client().ok()?;
+    let element = ready_element(&automation, identity).ok()?;
+    let item = pattern::<IUIAutomationSelectionItemPattern>(&element, UIA_SelectionItemPatternId)?;
+    Some(unsafe { item.CurrentIsSelected() }.ok()?.as_bool())
 }
 
 fn select_item_before_double_click(
@@ -989,7 +1040,8 @@ fn double_click(
             })?;
             (window, (rect.left, rect.top, rect.right, rect.bottom))
         }
-        Some(window) if let Some((list, row)) = list_row(identity) => {
+        _ if let Some((list, row)) = row_by_messages(identity) => {
+            let window = list.0 as isize;
             if !identity.owner_is_same() || !window::exists(window) {
                 return Err(refuse(format!("Element {id} ({name}) is gone")));
             }
@@ -999,7 +1051,18 @@ fn double_click(
                     "Element {id} ({name}) is not in the list any more{SELECTED_FIRST}"
                 ))
             })?;
-            (window, (rect.left, rect.top, rect.right, rect.bottom))
+            // A row reaches as far as its columns do, past what its list
+            // shows: its middle is taken in the part that shows.
+            let shown = crate::win32_tree::rect_of(list);
+            let (left, right) = (rect.left.max(shown.left), rect.right.min(shown.right));
+            (
+                window,
+                if left < right {
+                    (left, rect.top, right, rect.bottom)
+                } else {
+                    (rect.left, rect.top, rect.right, rect.bottom)
+                },
+            )
         }
         Some(window) if let Some((control, index)) = crate::win32_tree::listed_item(identity) => {
             selected_first = select_before_double_click(identity)?;
@@ -1064,17 +1127,14 @@ fn double_click(
     before_post(rect);
     let watch = OpenedWindows::since_now(root);
     crate::native::post_double_click(host, x, y)?;
-    let mut sent = Sent::default();
-    poll_until(POSTED_CLICK_SETTLE, || {
-        sent = watch.look();
-        sent.moved_on() || watch.closed()
-    });
-    // A window disabled for a dialog shows the dialog a moment later.
-    if sent.moved_on() {
-        sent = watch.settled();
-    }
+    let posted = Instant::now();
+    // Until the application has taken it. What it shows for it later is
+    // looked for while the window is read for what changed.
+    watch.answered();
+    let sent = watch.settled();
     Ok(Performed {
         selected_first,
+        posted: (!sent.moved_on() && !watch.closed()).then_some(posted),
         ..sent.done("double_click", None)
     })
 }
@@ -1726,6 +1786,27 @@ fn list_row(identity: &ElementNode) -> Option<(windows::Win32::Foundation::HWND,
     }
     let row = crate::list_view::row_of(&identity.automation_id)?;
     Some((windows::Win32::Foundation::HWND(list as *mut _), row))
+}
+
+/// The list view and row of `identity`, when the list view's messages reach
+/// it: one read through them, or one UI Automation gave whose list view still
+/// shows the same text in that row. UI Automation finds a row by going through
+/// those before it, which takes as long as the list is.
+fn row_by_messages(identity: &ElementNode) -> Option<(windows::Win32::Foundation::HWND, usize)> {
+    if let Some(known) = list_row(identity) {
+        return Some(known);
+    }
+    let list = identity
+        .list_view
+        .filter(|_| identity.native_window.is_none() && identity.control_type == "listitem")?;
+    let row = crate::list_view::row_of(&identity.automation_id)?;
+    let usable = identity.owner_is_same()
+        && window::is_shown(list)
+        && window::is_enabled(list)
+        && window::is_enabled(window::root_window(identity.owner_handle));
+    let name = usable.then(|| crate::list_view::row_name(list, row))??;
+    (name == identity.name.trim())
+        .then_some((windows::Win32::Foundation::HWND(list as *mut _), row))
 }
 
 /// The tree view and item of a tree view item read through window messages.
@@ -2759,17 +2840,55 @@ pub fn node_at_point(x: i32, y: i32, target: PointTarget) -> Result<ElementNode,
             .any(|node| window::root_window(node.owner_handle) == *root)
     });
     let Some(root) = visible else {
-        return recorded_node_at(&captured, x, y, target);
+        return recorded_node_at(&captured, None, (x, y), target);
     };
     // Some providers answer a point with the container around the control. The
     // Snapshot's element there is as good, if it has not moved.
     live_node_at(x, y, root, target).or_else(|error| {
-        recorded_node_at(&captured, x, y, target)
+        recorded_node_at(&captured, None, (x, y), target)
             .ok()
             .filter(|node| window::root_window(node.owner_handle) == root && is_at(node, x, y))
             .ok_or(error)
     })
 }
+
+/// The element meant by the screen point `(x, y)` of the window `root`, also
+/// where another window covers it: then it is the one the kept Snapshot of
+/// `root` recorded there. An error that names no element there says that UI
+/// Automation has no way, so that the caller can post to the window instead.
+pub(crate) fn node_in_window_at(
+    x: i32,
+    y: i32,
+    root: isize,
+    target: PointTarget,
+) -> Result<ElementNode, String> {
+    let visible = window::root_window_at(x, y) == Some(root);
+    let live = visible.then(|| live_node_at(x, y, root, target));
+    if let Some(Ok(node)) = live {
+        return Ok(node);
+    }
+    let recorded = state::kept_state_of(root)
+        .map(|kept| recorded_node_at(&kept, Some(root), (x, y), target))
+        .map(|found| {
+            found.and_then(|node| {
+                if is_at(&node, x, y) {
+                    Ok(node)
+                } else {
+                    Err(nothing_at(x, y, target))
+                }
+            })
+        });
+    match (recorded, live) {
+        (Some(Ok(node)), _) => Ok(node),
+        (_, Some(Err(error))) => Err(error),
+        // Its refusals (a text field) stand; nothing recorded is no answer.
+        (Some(Err(error)), _) if !error.starts_with(NOTHING_RECORDED) => Err(error),
+        _ => Err(nothing_at(x, y, target)),
+    }
+}
+
+/// Begins the error for a point where a Snapshot has no control.
+const NOTHING_RECORDED: &str = "The last Snapshot recorded no control";
 
 /// Whether a recorded element still covers the point.
 fn is_at(node: &ElementNode, x: i32, y: i32) -> bool {
@@ -2796,11 +2915,11 @@ fn field_not_pressable(node: &ElementNode, x: i32, y: i32) -> String {
 }
 
 /// The smallest element the Snapshot recorded at the point, when only one
-/// window has any there.
+/// window has any there. With `within`, only that window's count.
 fn recorded_node_at(
     captured: &state::DesktopState,
-    x: i32,
-    y: i32,
+    within: Option<isize>,
+    (x, y): (i32, i32),
     target: PointTarget,
 ) -> Result<ElementNode, String> {
     let area = |node: &ElementNode| {
@@ -2809,6 +2928,7 @@ fn recorded_node_at(
     };
     let mut hits: Vec<&ElementNode> = captured
         .nodes()
+        .filter(|node| within.is_none_or(|root| window::root_window(node.owner_handle) == root))
         .filter(|node| {
             let (left, top, right, bottom) = node.bounding_box;
             (left..right).contains(&x) && (top..bottom).contains(&y)
@@ -2817,7 +2937,8 @@ fn recorded_node_at(
     hits.sort_by_key(|node| area(node));
     let Some(first) = hits.first() else {
         return Err(format!(
-            "The last Snapshot recorded no control at ({x},{y}). Use a label from it. {NOT_SENT}"
+            "{NOTHING_RECORDED} at ({x},{y}). Use a label from it, or pass window with the title \
+             of the window the point is in. {NOT_SENT}"
         ));
     };
     if hits
@@ -3087,7 +3208,7 @@ mod tests {
             ..Default::default()
         };
         let at = |captured: &state::DesktopState, x, y, target| {
-            recorded_node_at(captured, x, y, target).map(|node| node.control_type)
+            recorded_node_at(captured, None, (x, y), target).map(|node| node.control_type)
         };
         assert_eq!(
             at(&captured, 160, 20, PointTarget::Action).unwrap(),

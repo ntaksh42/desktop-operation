@@ -138,9 +138,12 @@ fn multi_edit_in_background(params: MultiEditParams) -> Result<String, String> {
     }
     let mut lines = Vec::with_capacity(total);
     for (index, (node, text)) in fields.iter().enumerate() {
+        let watch =
+            semantic::OpenedWindows::since_now(crate::window::root_window(node.owner_handle));
         let report = typing::set_value_report(node, text, semantic::ValueEdit::Replace)
             .map_err(|error| stopped_at(index, total, &lines, &describe_node(node), &error))?;
-        lines.push(format!("{}: {report}", describe_node(node)));
+        let answer = super::invoke_element::describe_answer(&watch).unwrap_or_default();
+        lines.push(format!("{}: {report}{answer}", describe_node(node)));
     }
     Ok(format!(
         "Multi-edited (background mode):\n{}",
