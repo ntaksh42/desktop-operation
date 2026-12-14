@@ -36,13 +36,18 @@ impl ClickButton {
     }
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ClickParams {
     /// Target coordinates `[x, y]`. Provide either `loc` or `label`.
     pub loc: Option<ListOrString<i32>>,
     /// UI element id from a retained Snapshot. Provide either
     /// `loc` or `label`.
     pub label: Option<i64>,
+    /// The window `loc` is in: its title, `pid:<id> <title>`, or in a Sequence
+    /// `@opened` for the one an earlier step opened. It needs no Snapshot
+    /// first and can be behind others; a point outside it is refused. Without
+    /// it, `loc` is taken in the window of the latest Snapshot.
+    pub window: Option<String>,
     /// Mouse button to use. Defaults to `left`.
     pub button: Option<ClickButton>,
     /// Number of clicks: 0 = hover only, 1 = single, 2 = double, 3 = triple.
@@ -52,6 +57,40 @@ pub struct ClickParams {
     pub modifier: Option<String>,
 }
 
+/// The window `name` names, or the one `@opened` does.
+pub(crate) fn window_named(name: &str) -> Result<isize, String> {
+    let windows = crate::window::list_snapshot_windows();
+    crate::window_search::find(name, &windows)
+        .map(|window| window.handle)
+        .map_err(|error| format!("{}. {}", error.trim_end_matches('.'), semantic::NOT_SENT))
+}
+
+/// The window `params` names, once `loc` is known to be in it.
+fn named_window(params: &ClickParams) -> Result<Option<isize>, String> {
+    let Some(name) = &params.window else {
+        return Ok(None);
+    };
+    let refuse = |error: String| format!("{error}. {}", semantic::NOT_SENT);
+    if params.loc.is_none() || params.label.is_some() {
+        return Err(refuse(
+            "window says which window loc is in; pass it with loc alone".to_string(),
+        ));
+    }
+    let (x, y) = resolve_point_required(params.loc.clone(), None)?;
+    let handle = window_named(name)?;
+    let (left, top, width, height) = crate::window::get_window_rect(handle)
+        .ok_or_else(|| refuse(format!("The window {name:?} is gone")))?;
+    if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
+        return Err(refuse(format!(
+            "({x},{y}) is outside the window {:?}, which is at ({left},{top})-({},{})",
+            crate::window::shown_name(handle),
+            left + width,
+            top + height
+        )));
+    }
+    Ok(Some(handle))
+}
+
 /// Performs `clicks` clicks with `button` at the resolved location.
 pub fn click(params: ClickParams) -> Result<String, String> {
     let button = params.button.unwrap_or(ClickButton::Left);
@@ -59,6 +98,7 @@ pub fn click(params: ClickParams) -> Result<String, String> {
     if !(0..=3).contains(&clicks) {
         return Err("clicks must be 0 (hover), 1 (single), 2 (double), or 3 (triple).".to_string());
     }
+    let window = named_window(&params)?;
     if crate::background::reason().is_some() {
         if button == ClickButton::Middle || clicks != 1 || params.modifier.is_some() {
             crate::background::ensure_input_allowed(
@@ -67,11 +107,18 @@ pub fn click(params: ClickParams) -> Result<String, String> {
         }
         let has_loc = params.loc.is_some();
         if button == ClickButton::Left {
-            let pressed =
-                resolve_node_required(params.loc.clone(), params.label, PointTarget::Action)
-                    .and_then(|node| {
-                        semantic::perform(&node, ElementAction::Auto).map(|done| (node, done))
-                    });
+            let meant = match window {
+                Some(window) => {
+                    let (x, y) = resolve_point_required(params.loc.clone(), None)?;
+                    semantic::node_in_window_at(x, y, window, PointTarget::Action)
+                }
+                None => {
+                    resolve_node_required(params.loc.clone(), params.label, PointTarget::Action)
+                }
+            };
+            let pressed = meant.and_then(|node| {
+                semantic::perform(&node, ElementAction::Auto).map(|done| (node, done))
+            });
             match pressed {
                 Ok((node, performed)) => {
                     crate::delivery::performed(&performed);
@@ -97,11 +144,22 @@ pub fn click(params: ClickParams) -> Result<String, String> {
             }
         }
         let point = resolve_point_required(params.loc, params.label)?;
-        return posted_click(point, button);
+        return posted_click(point, window, button);
     }
     // A hover needs no window in front.
     let brought = if clicks == 0 {
         None
+    } else if let Some(window) = window {
+        let (x, y) = resolve_point_required(params.loc.clone(), None)?;
+        let brought = crate::window::bring_forward_for_click(x, y, Some(window));
+        if crate::window::root_window_at(x, y) != Some(window) {
+            return Err(format!(
+                "Another window covers ({x},{y}) of {:?}. {}",
+                crate::window::shown_name(window),
+                semantic::NOT_SENT
+            ));
+        }
+        brought
     } else {
         bring_forward(params.loc.as_ref(), params.label)?
     };
@@ -155,15 +213,20 @@ pub fn click(params: ClickParams) -> Result<String, String> {
 
 /// Background-mode click on a point UI Automation offers nothing to press at,
 /// such as a cell of a grid drawn by the application: posted to the window
-/// under it, without the mouse.
-fn posted_click((x, y): (i32, i32), button: ClickButton) -> Result<String, String> {
+/// under it, or to `window` when one was named, without the mouse.
+fn posted_click(
+    (x, y): (i32, i32),
+    window: Option<isize>,
+    button: ClickButton,
+) -> Result<String, String> {
     use crate::native::PostedButton;
     let posted = match button {
         ClickButton::Left => PostedButton::Left,
         ClickButton::Right => PostedButton::Right,
         ClickButton::Middle => unreachable!("refused above in background mode"),
     };
-    let host = crate::native::host_at(x, y)
+    let host = window
+        .or_else(|| crate::native::host_at(x, y))
         .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
     crate::badge::set_target(host);
     crate::delivery::attempt_instead();
@@ -184,6 +247,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_click_count_before_input() {
         let result = click(ClickParams {
+            window: None,
             loc: Some(ListOrString::List(vec![10, 20])),
             label: None,
             button: None,
@@ -196,6 +260,7 @@ mod tests {
     #[test]
     fn rejects_unknown_modifier_before_input() {
         let result = click(ClickParams {
+            window: None,
             loc: Some(ListOrString::List(vec![10, 20])),
             label: None,
             button: None,

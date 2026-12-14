@@ -216,6 +216,7 @@ fn type_text(id: u64, text: &str, clear: bool) -> Result<String, String> {
 
 fn click_at(loc: (i32, i32), button: ClickButton) -> Result<String, String> {
     click::click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![loc.0, loc.1])),
         label: None,
         button: Some(button),

@@ -242,6 +242,7 @@ fn coordinate_and_id_calls_mix() {
     let (x, y) = app.center_of(layout::CHECKBOX);
     app.drain_events();
     click(ClickParams {
+        window: None,
         loc: Some(ListOrString::List(vec![x, y])),
         label: None,
         button: None,

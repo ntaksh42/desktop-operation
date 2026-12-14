@@ -600,6 +600,14 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
     }
 }
 
+/// The runtime id of `element`, or an empty one when it has none.
+unsafe fn runtime_id_of(element: &IUIAutomationElement) -> Vec<i32> {
+    unsafe { element.GetRuntimeId() }
+        .ok()
+        .and_then(|array| unsafe { runtime_id_from_safe_array(array) }.ok())
+        .unwrap_or_default()
+}
+
 unsafe fn read_action_details(
     element: &IUIAutomationElement,
 ) -> (
@@ -609,11 +617,7 @@ unsafe fn read_action_details(
 ) {
     use crate::state::SupportedAction;
     unsafe {
-        let runtime_id = element
-            .GetRuntimeId()
-            .ok()
-            .and_then(|array| runtime_id_from_safe_array(array).ok())
-            .unwrap_or_default();
+        let runtime_id = runtime_id_of(element);
         let mut actions = Vec::new();
         let mut states = Vec::new();
         if element
@@ -901,10 +905,12 @@ pub(crate) fn walk_window_by_level(
         let root = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
         *lock(&progress.root) = Some(read_element(&root, mode));
         let pid = crate::window::process_id(hwnd.0 as isize);
+        let walker = automation.RawViewWalker()?;
         let walk = Level {
             everything: &everything,
             shown: &shown,
             cache: &cache,
+            walker: &walker,
             mode,
             include_text,
             deadline,
@@ -972,6 +978,7 @@ struct Level<'a> {
     /// Only the elements on screen, for the items of a list, tree or table.
     shown: &'a IUIAutomationCondition,
     cache: &'a IUIAutomationCacheRequest,
+    walker: &'a IUIAutomationTreeWalker,
     mode: ReadMode,
     include_text: bool,
     deadline: std::time::Instant,
@@ -995,11 +1002,7 @@ impl Level<'_> {
             return false;
         }
         unsafe {
-            let runtime_id = element
-                .GetRuntimeId()
-                .ok()
-                .and_then(|array| runtime_id_from_safe_array(array).ok())
-                .unwrap_or_default();
+            let runtime_id = runtime_id_of(element);
             if !runtime_id.is_empty() && self.unanswered.contains(&runtime_id) {
                 return true;
             }
@@ -1031,6 +1034,125 @@ impl Level<'_> {
                 || window::has_caption(top))
     }
 
+    /// The children of a Win32 list view in a form cheaper to get than by
+    /// asking for them: those that are no rows, and the rows in view, made
+    /// from its first row and what the list view says of each through its
+    /// messages. UI Automation goes through every row to find the ones in
+    /// view, one by one, which takes as long as the list is.
+    ///
+    /// `None` when the list is short, or anything about it is not as expected
+    /// of a list view that answers for itself: it is then asked as any other.
+    unsafe fn list_view_children(
+        &self,
+        list: &IUIAutomationElement,
+    ) -> Option<(Vec<IUIAutomationElement>, Vec<RawElement>)> {
+        /// Rows from which on asking for them takes longer than this does.
+        const MANY_ROWS: usize = 12;
+        /// The header, the scroll bars and the field a cell is edited in.
+        const MAX_OTHERS: usize = 12;
+        if self.mode == ReadMode::ElementPoll {
+            return None;
+        }
+        unsafe {
+            let window = list.CachedNativeWindowHandle().ok()?;
+            if window.0.is_null() || !crate::list_view::is_list_view(window) {
+                return None;
+            }
+            let (count, rows) = crate::list_view::rows_in_view(window)?;
+            if count < MANY_ROWS {
+                return None;
+            }
+            let row_at = |element: &IUIAutomationElement| {
+                element
+                    .CachedAutomationId()
+                    .ok()
+                    .and_then(|id| crate::list_view::row_of(&id.to_string()))
+            };
+            let mut others = Vec::new();
+            let walker = self.walker;
+            let mut first = walker
+                .GetFirstChildElementBuildCache(list, self.cache)
+                .ok()?;
+            while row_at(&first).is_none() {
+                if others.len() >= MAX_OTHERS {
+                    return None;
+                }
+                let next = walker
+                    .GetNextSiblingElementBuildCache(&first, self.cache)
+                    .ok()?;
+                others.push(std::mem::replace(&mut first, next));
+            }
+            // Nothing comes after the rows, and they are the ones counted.
+            let last = walker
+                .GetLastChildElementBuildCache(list, self.cache)
+                .ok()?;
+            if row_at(&first) != Some(0) || row_at(&last) != Some(count - 1) {
+                return None;
+            }
+            let pattern = read_element(&first, self.mode);
+            // Rows are told apart by the last part of their ids: their number.
+            let (first_id, last_id) = (&pattern.runtime_id, runtime_id_of(&last));
+            let of_row = |row: usize| -> Vec<i32> {
+                let mut id = first_id.clone();
+                if let Some(number) = id.last_mut() {
+                    *number = row as i32;
+                }
+                id
+            };
+            if self.mode == ReadMode::Snapshot
+                && (*first_id != of_row(0) || last_id != of_row(count - 1))
+            {
+                return None;
+            }
+            // What only a provider of its own gives a row: a place to press,
+            // a value, or a name other than its text.
+            let named = !pattern.name.trim().is_empty();
+            if pattern.control_type != UIA_ListItemControlTypeId.0
+                || !is_listed(&first, pattern.control_type, self.include_text)
+                || pattern.clickable_point.is_some()
+                || !pattern.value.is_empty()
+                || named
+                    && (crate::list_view::row_name(window.0 as isize, 0).as_deref()
+                        != Some(pattern.name.trim())
+                        || rows.iter().any(|row| row.name.is_none()))
+            {
+                return None;
+            }
+            let checks = pattern
+                .supported_actions
+                .contains(&crate::state::SupportedAction::Toggle);
+            let list_focused = crate::window::foreground_handle() == self.root
+                && crate::native::thread_focus(window) == Some(window);
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    let mut states = Vec::new();
+                    if row.selected {
+                        states.push("selected");
+                    }
+                    if checks {
+                        states.push(crate::list_view::row_check(window, row.row)?);
+                    }
+                    Some(RawElement {
+                        runtime_id: of_row(row.row),
+                        automation_id: crate::list_view::row_id(row.row),
+                        name: if named {
+                            row.name.unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        rect: row.rect,
+                        is_offscreen: false,
+                        has_keyboard_focus: row.focused && list_focused,
+                        states,
+                        ..pattern.clone()
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((others, rows))
+        }
+    }
+
     /// [`Self::collect_children`] of an element that is asked for them.
     fn collect_answered(
         &self,
@@ -1040,6 +1162,19 @@ impl Level<'_> {
     ) -> bool {
         unsafe {
             *lock(&self.progress.asking) = Some(runtime_id);
+            if let Some((others, rows)) = self.list_view_children(element) {
+                *lock(&self.progress.asking) = None;
+                for child in &others {
+                    if !self.collect_child(child, parent_index) {
+                        return false;
+                    }
+                }
+                lock(&self.progress.elements).extend(rows.into_iter().map(|row| RawElement {
+                    parent_index,
+                    ..row
+                }));
+                return true;
+            }
             // A list holds its items whether they are scrolled into view or
             // not, and the ones out of view are not shown to the caller.
             // Asking for those on screen only spares reading the rest.
@@ -1064,30 +1199,42 @@ impl Level<'_> {
                 let Ok(child) = array.GetElement(index) else {
                     continue;
                 };
-                if self.is_elsewhere(&child) {
-                    continue;
-                }
-                let mut raw = read_element(&child, self.mode);
-                let hidden = raw.is_offscreen
-                    && (raw.rect.right <= raw.rect.left || raw.rect.bottom <= raw.rect.top);
-                // A Win32 list view's row holds only its cells, which the
-                // list view gives through its messages far faster (see
-                // `list_view::name_rows`).
-                let list_view_row = raw.control_type == UIA_ListItemControlTypeId.0
-                    && crate::list_view::row_of(&raw.automation_id).is_some();
-                let child_parent = if is_listed(&child, raw.control_type, self.include_text) {
-                    raw.parent_index = parent_index;
-                    let mut elements = lock(&self.progress.elements);
-                    elements.push(raw);
-                    Some(elements.len() - 1)
-                } else {
-                    parent_index
-                };
-                if !hidden && !list_view_row && !self.collect_children(&child, child_parent) {
+                if !self.collect_child(&child, parent_index) {
                     return false;
                 }
             }
             true
+        }
+    }
+
+    /// Adds `child` and what is inside it to the progress, as
+    /// [`Self::collect_children`] does.
+    unsafe fn collect_child(
+        &self,
+        child: &IUIAutomationElement,
+        parent_index: Option<usize>,
+    ) -> bool {
+        unsafe {
+            if self.is_elsewhere(child) {
+                return true;
+            }
+            let mut raw = read_element(child, self.mode);
+            let hidden = raw.is_offscreen
+                && (raw.rect.right <= raw.rect.left || raw.rect.bottom <= raw.rect.top);
+            // A Win32 list view's row holds only its cells, which the list
+            // view gives through its messages far faster (see
+            // `list_view::name_rows`).
+            let list_view_row = raw.control_type == UIA_ListItemControlTypeId.0
+                && crate::list_view::row_of(&raw.automation_id).is_some();
+            let child_parent = if is_listed(child, raw.control_type, self.include_text) {
+                raw.parent_index = parent_index;
+                let mut elements = lock(&self.progress.elements);
+                elements.push(raw);
+                Some(elements.len() - 1)
+            } else {
+                parent_index
+            };
+            hidden || list_view_row || self.collect_children(child, child_parent)
         }
     }
 }

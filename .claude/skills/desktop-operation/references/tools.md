@@ -109,6 +109,8 @@ UI accessibility tree with element ids and semantic actions.
 
 UI Tree lines look like `(x,y) controltype "name" [action: click]` with element ids. The server retains up to 16 active Snapshots plus up to 16 superseded ones. When a new scan overlaps an earlier Snapshot's windows, the older Snapshot moves to superseded retention and its ids hand over to the matching control in the newer scan (matched by owner window/process, control type, automation id, and name, plus runtime id or uniqueness). Only controls not found again, evicted past the 16-entry retention cap, or belonging to a closed window (even if another process later received the same HWND) become stale and are rejected.
 
+With `window` or `root_id`, the answer starts at the controls: the cursor, displays and the list of open windows come only with the other scopes. Text is shown with ␍, ␊ and ␉ for line breaks and tabs and is otherwise as it is, backslashes included; only `full_value` is JSON-escaped.
+
 States tell a list row's check box (`checked` / `unchecked`) apart from its selection (`selected`). A slider's value reads `position (minimum-maximum)`; what a position stands for is the application's. A list read through window messages says which of its items are in view, and that check boxes are unknown when its application draws the items and tells nothing of them. A grid row with `row position unknown` or `not in view` prints the grid's bounds in place of a point to click. While a drop-down list is open, its items are listed and can be waited for.
 
 Owner-drawn rows with no accessible label can show `name-unavailable`. A blank label alone cannot establish a heading. On the window-message path, XTPGrid tables show cells in column order, with numbered columns where labels are missing. Inspect the reported screen bounds in Screenshot if rows are unavailable.
@@ -162,16 +164,16 @@ The result also comes as structured content:
 | elements[] | one per requested element, in order: `element_id`, `sent` (`yes` / `no` / `unknown`), `confirmed`, and when known `action` and `state` |
 | waits[] | `text`, `gone`, `met` |
 | opened_windows[] | titles |
-| new_elements[] | controls that appeared, up to 25: `element_id`, `control_type`, `name`, and when set `automation_id` and `state` |
+| new_elements[] | controls that appeared, up to 25: `element_id`, `control_type`, `name`, and when set `automation_id` and `state`; tree items of one name also have `under`, the names of the items above them |
 | new_elements_not_listed | how many more appeared, when over 25 |
 | message | the text of the response, without the disposition line and without the list of new controls, which is in `new_elements` |
 | disposition, retry_safe | as above, from the elements' `sent` and `confirmed` |
 
 Candidates in more than one window are listed with the window each is in, and `[covered]` where another window is over them. An item of an open drop-down list that the window behind lists as well is taken from the list. Choosing one answers `The drop-down list closed`, names the window still open and gives what the combo box now holds.
 
-For `double_click`, the response says whether the row was selected before, and apart from that whether anything opened or changed. `delivered_unverified` with only the selection changed does not show that the double-click did anything: look at its target before sending it again.
+For `double_click`, the response says whether the row was selected before, and apart from that whether anything opened or changed. It also says when the row that was selected for the double-click no longer is. `delivered_unverified` with only the selection or the picture changed does not show that the double-click did anything: look at its target before sending it again.
 
-The response also names the other controls whose state the action changed (`Other controls changed: checkbox "Manual" checked -> unchecked`), and says when only a small part of the window's picture changed.
+The response also names the other controls whose state the action changed (`Other controls changed: checkbox "Manual" checked -> unchecked`), and where the window's picture changed, when nothing else did. A picture that changed does not confirm the action: a window also repaints when the focus or a selection moves.
 
 `confirmed` is true when the state was read back, a window opened, a wait was met by text that had not been there before, a modal dialog blocked the window, or pressing a window's Close button (`automation_id="close"`) hid/closed the window. An error's text ends with the same `sent` and `confirmed` values, for clients that pass on only the text.
 
@@ -183,11 +185,12 @@ If a window wait times out and there is one visible, titled candidate in the tar
 |---|---|---|---|
 | loc | [x,y]? | null | one of loc/label required |
 | label | int? | null | element id from a retained Snapshot |
+| window | string? | null | the window `loc` is in, by title, `pid:<id> <title>`, or `@opened` in a Sequence; with `loc` only. It needs no Snapshot first; a point outside the window is refused |
 | button | left \| right \| middle | left | other than left needs `headed` |
 | clicks | int | 1 | 0=hover, 1=single, 2=double, 3=triple; other than 1 needs `headed` |
 | modifier | string? | null | shift / ctrl / alt / win — held down for the whole click, released even on failure; needs `headed` |
 
-Without `headed`, the control at the point in the last Snapshot's windows is pressed through UI Automation, also when another window covers it. Text fields are refused: write into them with Type.
+Without `headed`, the control at the point in the last Snapshot's windows is pressed through UI Automation, also when another window covers it. With `window`, the point is taken in that window instead, so one that has just opened can be clicked without a Snapshot of it. Text fields are refused: write into them with Type.
 
 ### Type
 
@@ -203,6 +206,8 @@ Without `headed`, the control at the point in the last Snapshot's windows is pre
 Number fields with up and down buttons take and show their value like a text field. A field that is read-only or disabled is refused before anything is sent. Reading a one-line field back shows its text only: many applications check or apply it when the field is left or Enter is pressed, and the answer says so. Where the up and down buttons tell their range, it gives that too, and whether the number is outside it.
 
 Without `headed`, the value is set and read back: `Field now holds "..."` (a long text is cut and says so), or `Input warning` when the field holds something else. Non-Win32 UIA password fields require `clear=true`, and passwords are never read back. Sliders (`RangeValuePattern`) move to the numeric value in `text`. UIA combo boxes (including XAML combo boxes and web `<select>`) pick the item matching `text` when **`clear=true`** (native Win32 fixed-list combo boxes also pick with `clear=false`), or error listing available items.
+
+When the value makes the application open a window, such as a question before a setting applies, the answer gives its title, text and buttons with their ids. MultiEdit does the same.
 
 With `headed`, the field is clicked and typed into, and `clear=true` tries UIA `ValuePattern::SetValue("")` first, falling back to Ctrl+A then Backspace when no writable `ValuePattern` exists. If the click does not bring the keyboard to the clicked window, as when another program's floating button lies over the field, nothing is typed and the call fails; with an id, a part of the field that is not covered is clicked instead. Text of 20+ UTF-8 bytes containing none of `\n`, `\t`, `\r` uses clipboard paste only when the clipboard has no non-text formats; otherwise it is sent per keystroke. The prior text is restored unless another application changed the clipboard. Partial paste delivery returns an error without resending; unverifiable delivery returns a warning. `\n` becomes Enter, `\t` becomes Tab.
 
@@ -277,7 +282,7 @@ What a step can wait for before the next one runs:
 
 An InvokeElement step with `wait_for_window` binds the exact matching window to `@opened`. It takes precedence if you also pass `opens_window: true`. If that window closes, inspect the result instead of repeating the action.
 
-The batch disposition describes delivery. Read `structuredContent.steps` for the actions that ran. Each entry has a one-based `step`, `tool` and `action_ok` (the tool returned successfully before any additional step checks). Every step that acts has its own `disposition`; InvokeElement adds `outcome` and, when requested, `window_wait.met` and `waits[].met`. Check `opened`, `until_met` and `verified` for additional conditions that ran. A matched title does not establish that the operation succeeded. Read the result dialog.
+The batch disposition describes delivery: it is `delivered_verified` when every step that acts was confirmed, also by what was seen after the action returned (the window that `opens_window` waited for, or a `title_excludes` text that was in the title before the step and is gone after it). Read `structuredContent.steps` for the actions that ran. Each entry has a one-based `step`, `tool` and `action_ok` (the tool returned successfully before any additional step checks). Every step that acts has its own `disposition`; InvokeElement adds `outcome` and, when requested, `window_wait.met` and `waits[].met`. Check `opened`, `until_met` and `verified` for additional conditions that ran. A matched title does not establish that the operation succeeded. Read the result dialog.
 
 After an `opens_window` step, later steps of the same call name that window with `window: "@opened"` instead of a title (also in Menu and `verify`, and as `window_name` in WaitFor and `until`), so a window whose title is unknown or empty can be used without a Snapshot in between. It is the window opened last.
 
@@ -292,7 +297,9 @@ After an `opens_window` step, later steps of the same call name that window with
 - `find` / `role` look only in that window and popups shown since, and wait up to 3 s for a control that is not there yet. Several that fit are listed and nothing is done, as usual.
 - A window that holds nothing to operate (a helper an editor puts up beside its input) is answered with the selector of the window it belongs to, the keyboard focus and a picture.
 - Nothing runs when no earlier step has `opens_window`. The batch stops when the window has closed.
-- Click, Move and Keys take no `window`; WaitFor's `window_open` and `active_window` do not take `@opened`.
+- `Click` takes it together with `loc`.
+- A `Snapshot` of `@opened` waits up to 1.5 s for the window to answer, so no `Settle` is needed before it; when it does not, the answer says that more may be read later.
+- Move and Keys take no `window`; WaitFor's `window_open` and `active_window` do not take `@opened`.
 
 The batch stops at the first step that fails or whose wait does not hold, before a mouse or keyboard step whose window waits on a dialog (nothing is sent), and after a step that brings up a dialog nobody waited for. A window the batch waited for, or one with the same title, does not count as such a dialog.
 

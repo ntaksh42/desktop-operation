@@ -188,6 +188,36 @@ pub fn seen_after_all() {
     });
 }
 
+/// Where the record of the running call stands, for [`seen_since`].
+#[derive(Debug, Clone, Copy)]
+pub struct Mark {
+    attempts: u32,
+    unconfirmed: bool,
+}
+
+/// Notes where the record stands before an action of a call that takes
+/// several.
+pub fn mark() -> Mark {
+    let record = RECORD.with(Cell::get).unwrap_or_default();
+    Mark {
+        attempts: record.attempts,
+        unconfirmed: record.unconfirmed,
+    }
+}
+
+/// Records that what was sent since `mark` showed its result after all. What
+/// went out before it stays as it was. Says whether anything was sent.
+pub fn seen_since(mark: Mark) -> bool {
+    let sent = attempts() > mark.attempts;
+    if sent {
+        update(|record| {
+            record.confirmed = true;
+            record.unconfirmed = mark.unconfirmed;
+        });
+    }
+    sent
+}
+
 /// Records what a UI Automation action did: an element that was in the
 /// requested state already was sent nothing, and a state read back, a window
 /// that opened or a dialog that waits all answer the action.
@@ -351,6 +381,30 @@ mod tests {
             ]
         );
         assert_eq!(whole, Disposition::DeliveredUnverified);
+    }
+
+    #[test]
+    fn a_result_seen_later_confirms_its_own_action_only() {
+        let batch = |first: bool| {
+            run(move || {
+                let _ = track_part(|| {
+                    attempt();
+                    observed(first);
+                    Ok(String::new())
+                });
+                let before = mark();
+                let _ = track_part(|| {
+                    attempt();
+                    observed(false);
+                    Ok(String::new())
+                });
+                assert!(seen_since(before));
+                assert!(!seen_since(mark()));
+                Ok(String::new())
+            })
+        };
+        assert_eq!(batch(true), Disposition::DeliveredVerified);
+        assert_eq!(batch(false), Disposition::DeliveredUnverified);
     }
 
     #[test]

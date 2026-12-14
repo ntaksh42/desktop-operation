@@ -240,6 +240,7 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
     let edit = background_edit(clear, params.caret_position.unwrap_or(CaretPosition::Idle));
     let mut baseline = None;
     let mut enter_target = None;
+    let mut watch = None;
     let written = resolve_node_required(params.loc.clone(), params.label, PointTarget::Text)
         .and_then(|node| {
             // Found before anything is written: a field filled in with no
@@ -252,6 +253,9 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
                     node.owner_handle,
                 )));
             }
+            watch = Some(semantic::OpenedWindows::since_now(window::root_window(
+                node.owner_handle,
+            )));
             set_value_report(&node, &params.text, edit).map(|value| (node, value))
         });
     match written {
@@ -262,7 +266,14 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
                     describe_node(&node),
                     what_is_not_known(&node, &params.text)
                 );
-                if let Some(before) = baseline {
+                // With a dialog up, what the window behind it shows is not
+                // what comes next.
+                if let Some(answer) = watch
+                    .as_ref()
+                    .and_then(super::invoke_element::describe_answer)
+                {
+                    message.push_str(&answer);
+                } else if let Some(before) = baseline {
                     let after =
                         super::invoke_element::combo_text(window::root_window(node.owner_handle));
                     message.push_str(&super::invoke_element::combo_change(before, after));
@@ -287,16 +298,23 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
             if !params.text.trim().is_empty() && window_shows(owner, &params.text) == Some(false) {
                 return Ok(format!(
                     "Typed into {} and posted Enter (background mode), but the window no \
-                     longer shows {:?}: the application dropped the text. It takes it only \
+                     longer shows {}: the application dropped the text. It takes it only \
                      from a real Enter; ask the user before passing headed=true.",
                     describe_node(&node),
-                    params.text
+                    quoted(&params.text).0
                 ));
             }
+            let answer = watch
+                .as_ref()
+                .and_then(super::invoke_element::describe_answer);
             return Ok(format!(
-                "Typed into {} and posted Enter (background mode). {value} What Enter did was not \
-                 read back: an application can ignore a posted Enter, so look before relying on it.",
-                describe_node(&node)
+                "Typed into {} and posted Enter (background mode). {value} {}",
+                describe_node(&node),
+                answer.unwrap_or_else(|| {
+                    "What Enter did was not read back: an application can ignore a posted Enter, \
+                     so look before relying on it."
+                        .to_string()
+                })
             ));
         }
         // Only where UI Automation had no way to write: an error that may
@@ -318,10 +336,12 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
     posted_keys(point, &params.text, press_enter)?;
     let enter = if press_enter { " and Enter" } else { "" };
     Ok(format!(
-        "Clicked ({},{}) and typed {:?}{enter} by posting messages, without the mouse or \
+        "Clicked ({},{}) and typed {}{enter} by posting messages, without the mouse or \
          keyboard (background mode); the text went where that click put the caret. \
          Look before repeating it.",
-        point.0, point.1, params.text
+        point.0,
+        point.1,
+        quoted(&params.text).0
     ))
 }
 
@@ -471,19 +491,29 @@ pub(crate) fn background_edit(clear: bool, caret: CaretPosition) -> crate::seman
 /// Most characters of a field's text quoted in an answer.
 const SHOWN_CHARS: usize = 120;
 
-/// `value` quoted, cut to [`SHOWN_CHARS`], and what was cut off said so that a
-/// shortened quote is not taken for the whole text.
+/// `value` quoted as a Snapshot prints it, cut to [`SHOWN_CHARS`], and what was
+/// cut off said so that a shortened quote is not taken for the whole text.
 fn quoted(value: &str) -> (String, String) {
     let total = value.chars().count();
-    if total <= SHOWN_CHARS {
-        return (format!("{value:?}"), String::new());
-    }
     let start: String = value.chars().take(SHOWN_CHARS).collect();
+    let shown = super::snapshot::one_line(&start);
+    let mut notes = Vec::new();
+    if total > SHOWN_CHARS {
+        notes.push(format!(
+            "shortened here: the first {SHOWN_CHARS} of {total} characters; all {total} were \
+             read back"
+        ));
+    }
+    if shown != start {
+        notes.push("␍, ␊ and ␉ stand for line breaks and tabs".to_string());
+    }
     (
-        format!("{start:?}…"),
-        format!(
-            " (shortened here: the first {SHOWN_CHARS} of {total} characters; all {total} were read back)"
-        ),
+        format!("\"{shown}\"{}", if total > SHOWN_CHARS { "…" } else { "" }),
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join("; "))
+        },
     )
 }
 

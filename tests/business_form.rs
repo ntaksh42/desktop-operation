@@ -412,6 +412,368 @@ fn a_small_late_drawing_is_waited_for() {
     assert!(ok && answer.contains("picture changed"), "{answer}");
 }
 
+/// A window also repaints when only its focus or selection moved: that alone
+/// must not be reported as the double-click having been taken.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_repainted_window_does_not_confirm_a_double_click() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("parts");
+    let row = json!({
+        "window": app.title, "find": "part two", "role": "listitem", "action": "double_click",
+    });
+    let (ok, answer, _) = session.call("InvokeElement", row.clone());
+    app.says("redrawn");
+    assert!(ok && answer.contains("delivered_unverified"), "{answer}");
+    assert!(answer.contains("picture changed"), "{answer}");
+    assert!(answer.contains("is not selected now"), "{answer}");
+    let (ok, answer, _) = session.call("InvokeElement", row);
+    app.says("placed");
+    assert!(ok && answer.contains("delivered_verified"), "{answer}");
+}
+
+/// A window is often closed by hiding it. A wait for what another window says
+/// goes on in that one, and ends when it has gone.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_wait_outlives_a_window_that_closes_by_hiding() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("hiding");
+    let open = json!({
+        "window": app.title, "find": "Edit", "role": "button", "wait_for_window": "Editor",
+    });
+    let ok_button = |wait: &str, text: &str| {
+        let mut call =
+            json!({"window": "Editor", "find": "OK", "role": "button", "wait_timeout": 10});
+        call[wait] = json!(text);
+        call
+    };
+    let (ok, answer, _) = session.call("InvokeElement", open.clone());
+    assert!(ok, "{answer}");
+    let started = Instant::now();
+    let (ok, answer, _) = session.call(
+        "InvokeElement",
+        ok_button("wait_for_gone", "Applying changes"),
+    );
+    let took = started.elapsed();
+    assert!(ok && answer.contains("delivered_verified"), "{answer}");
+    app.says("applied");
+    assert!(
+        (Duration::from_millis(1400)..Duration::from_secs(4)).contains(&took),
+        "{took:?}: {answer}"
+    );
+
+    // What appears in another window is found as well.
+    let (ok, answer, _) = session.call("InvokeElement", open);
+    assert!(ok, "{answer}");
+    let (ok, answer, _) = session.call("InvokeElement", ok_button("wait_for", "Applying changes"));
+    assert!(ok && answer.contains("appeared after"), "{answer}");
+}
+
+/// Steps of a batch, each with what became of it.
+fn step_dispositions(result: &Value) -> Vec<String> {
+    result["structuredContent"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step["disposition"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A choice that the application asks about first answers with the question.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_dialog_a_written_value_brings_up_is_told() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("choice");
+    let choose = |text: &str| {
+        json!({
+            "window": app.title, "find": "Mode", "role": "combobox", "clear": true,
+            "text": text, "report_text": true,
+        })
+    };
+    let (ok, answer, _) = session.call("Type", choose("Fast"));
+    assert!(ok && !answer.contains("Opened window"), "{answer}");
+    app.says("mode Fast");
+    let (ok, answer, _) = session.call("Type", choose("Reset"));
+    assert!(
+        ok && answer.contains("Opened window \"Reset settings\""),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("All settings in C:\\Work return to their defaults"),
+        "{answer}"
+    );
+    assert!(!answer.contains("Window text now showing"), "{answer}");
+    // The last button is No, whatever it is called here.
+    let buttons: Vec<_> = answer
+        .lines()
+        .filter(|line| line.contains("id=") && line.contains(" button "))
+        .filter(|line| line.contains('Y') || line.contains('N'))
+        .collect();
+    assert!(buttons.len() >= 2, "{answer}");
+    let no = buttons.iter().find(|line| line.contains('N')).unwrap();
+    let (ok, answer, _) = session.call(
+        "InvokeElement",
+        json!({"element_id": id_of(no, " button ")}),
+    );
+    assert!(ok, "{answer}");
+    app.says("answer No");
+
+    // The same of several fields written at once.
+    let (_, text, _) = session.call("Snapshot", json!({"window": app.title}));
+    assert!(text.starts_with("UI Tree:"), "{text}");
+    let mode = id_of(&text, "combobox");
+    let (ok, _, _) = session.call("MultiEdit", json!({"labels": [[mode, "Plain"]]}));
+    assert!(ok);
+    let (ok, answer, _) = session.call("MultiEdit", json!({"labels": [[mode, "Reset"]]}));
+    assert!(
+        ok && answer.contains("Opened window \"Reset settings\""),
+        "{answer}"
+    );
+}
+
+/// What a field holds is told the way a Snapshot shows it.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_value_reads_the_same_wherever_it_is_told() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("choice");
+    let shown = "\"C:\\Work\\\"a\"␍␊second␉line\"";
+    let written = "C:\\Work\\\"a\"\nsecond\tline";
+    let (_, text, _) = session.call("Snapshot", json!({"window": app.title, "find": "Note"}));
+    let note = text
+        .lines()
+        .find(|line| line.contains("id=") && line.contains("Note"))
+        .map(|line| id_of(line, "Note"))
+        .unwrap();
+    let (ok, answer, _) = session.call(
+        "Type",
+        json!({"label": note, "text": written, "clear": true}),
+    );
+    assert!(ok && answer.contains(shown), "{answer}");
+    let (ok, answer, _) = session.call("MultiEdit", json!({"labels": [[note, written]]}));
+    assert!(ok && answer.contains(shown), "{answer}");
+    let (_, text, _) = session.call("Snapshot", json!({"window": app.title, "find": "Note"}));
+    assert!(text.contains(shown), "{text}");
+}
+
+/// A batch is as sure as its steps: one seen to work only after its action
+/// returned is no reason for doubt, and one that is not seen to is.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_batch_is_confirmed_when_each_of_its_steps_is() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("choice");
+    let open = json!({
+        "tool": "InvokeElement", "window": app.title, "find": "Options", "role": "button",
+        "opens_window": true,
+    });
+    let close =
+        json!({"tool": "InvokeElement", "window": "@opened", "find": "OK", "role": "button"});
+    let (ok, answer, result) =
+        session.call("Sequence", json!({"steps": [open.clone(), close.clone()]}));
+    assert!(ok, "{answer}");
+    assert_eq!(step_dispositions(&result), ["delivered_verified"; 2]);
+    assert!(
+        answer.starts_with("disposition: delivered_verified"),
+        "{answer}"
+    );
+
+    // The marker of the title goes with the press; gone already, its absence
+    // says nothing of the second one.
+    let save = json!({
+        "tool": "InvokeElement", "window": app.title, "find": "Save", "role": "button",
+        "verify": {"window": app.title, "title_excludes": "*"},
+    });
+    let (ok, answer, result) = session.call("Sequence", json!({"steps": [save.clone()]}));
+    assert!(ok, "{answer}");
+    assert_eq!(step_dispositions(&result), ["delivered_verified"]);
+    assert!(
+        answer.starts_with("disposition: delivered_verified"),
+        "{answer}"
+    );
+    let (ok, answer, result) = session.call("Sequence", json!({"steps": [save, open, close]}));
+    assert!(ok, "{answer}");
+    assert_eq!(
+        step_dispositions(&result),
+        [
+            "delivered_unverified",
+            "delivered_verified",
+            "delivered_verified"
+        ]
+    );
+    assert!(
+        answer.starts_with("disposition: delivered_unverified"),
+        "{answer}"
+    );
+}
+
+/// A window is shown before it answers: reading it as soon as it opened waits
+/// for that, and no longer.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_window_that_has_just_opened_is_read_once_it_answers() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("choice");
+    // From inside a UI Automation call, which ends when the window closes.
+    let (ok, answer, _) = session.call(
+        "Sequence",
+        json!({"steps": [
+            {"tool": "Menu", "window": app.title, "path": ["Tools", "Slowly"], "opens_window": true},
+            {"tool": "Snapshot", "window": "@opened", "role": "button"},
+        ]}),
+    );
+    assert!(ok && answer.contains("\"Ready\""), "{answer}");
+    assert!(!answer.contains("incomplete"), "{answer}");
+    let (ok, answer, _) = session.call("App", json!({"mode": "close", "name": "Slow window"}));
+    assert!(ok, "{answer}");
+
+    // From a message, with nothing left open in the application.
+    let (_, text, _) = session.call("Snapshot", json!({"window": app.title, "find": "Wait"}));
+    let (ok, answer, _) = session.call(
+        "Sequence",
+        json!({"steps": [
+            {"tool": "Click", "label": id_of(&text, "\"Wait\""), "opens_window": true},
+            {"tool": "Snapshot", "window": "@opened", "role": "button"},
+        ]}),
+    );
+    assert!(ok && answer.contains("\"Ready\""), "{answer}");
+    assert!(!answer.contains("incomplete"), "{answer}");
+    assert!(!answer.contains("window messages"), "{answer}");
+}
+
+/// Items of one name among the controls that came up are told apart.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn new_items_of_one_name_are_told_apart() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("choice");
+    let (ok, answer, result) = session.call(
+        "InvokeElement",
+        json!({
+            "window": app.title, "find": "Options", "role": "button", "wait_for_window": "All options",
+        }),
+    );
+    assert!(ok, "{answer}");
+    for above in ["Program", "System"] {
+        let line = format!("under \"{above}\"");
+        assert!(
+            line_of(&answer, &line).contains("\"Other settings\""),
+            "{answer}"
+        );
+    }
+    let under: Vec<_> = result["structuredContent"]["new_elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|element| element.get("under"))
+        .collect();
+    assert_eq!(under, [&json!(["Program"]), &json!(["System"])]);
+}
+
+/// A point is pressed in the window named for it: one that has just opened,
+/// without a Snapshot of it, and one that another window covers there.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_point_is_pressed_in_the_window_named_for_it() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("canvas");
+    let at = json!([400, 420]);
+    let (ok, answer, _) = session.call(
+        "Sequence",
+        json!({"steps": [
+            {"tool": "InvokeElement", "window": app.title, "find": "Palette", "role": "button", "opens_window": true},
+            {"tool": "Click", "window": "@opened", "loc": at},
+            {"tool": "Screenshot", "window": "@opened"},
+        ]}),
+    );
+    assert!(ok, "{answer}");
+    app.says("palette");
+    let (ok, answer, _) = session.call("Click", json!({"window": app.title, "loc": at}));
+    assert!(ok, "{answer}");
+    app.says("canvas");
+    let (ok, answer, _) = session.call("Click", json!({"window": "Palette", "loc": [100, 100]}));
+    assert!(!ok && answer.contains("not_delivered"), "{answer}");
+    assert!(answer.contains("outside the window"), "{answer}");
+}
+
+/// A dialog that comes a moment after a double-click is part of its answer.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_dialog_that_follows_a_double_click_is_waited_for() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("parts");
+    let (ok, answer, _) = session.call(
+        "InvokeElement",
+        json!({
+            "window": app.title, "find": "part late", "role": "listitem", "action": "double_click",
+        }),
+    );
+    assert!(ok && answer.contains("delivered_verified"), "{answer}");
+    assert!(answer.contains("does not fit there"), "{answer}");
+}
+
+/// A list is read for the rows it shows, however many it has.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_long_list_is_read_whole_for_the_rows_it_shows() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let mut app = FormApp::launch("rows");
+    let window = app.title.clone();
+    let read = |session: &mut Session| {
+        let started = Instant::now();
+        let (ok, text, _) = session.call("Snapshot", json!({"window": window}));
+        let took = started.elapsed();
+        assert!(ok && took < Duration::from_secs(1), "{took:?}: {text}");
+        text
+    };
+    let text = read(&mut session);
+    for (name, shown) in [
+        ("\"row 1\"", "unchecked"),
+        ("\"row 2\"", " checked"),
+        ("\"row 2\"", "value 2"),
+    ] {
+        assert!(
+            line_of(&text, name).replace('=', " ").contains(shown),
+            "{text}"
+        );
+    }
+    assert!(text.contains("headeritem \"Value\""), "{text}");
+    assert!(!text.contains("\"row 100\""), "{text}");
+
+    // The rows read so are the ones acted on.
+    app.ask("middle");
+    app.says("in the middle");
+    let text = read(&mut session);
+    assert!(!text.contains("\"row 2\""), "{text}");
+    let (ok, answer, _) = session.call(
+        "InvokeElement",
+        json!({"element_id": id_of(&text, "\"row 10003\""), "action": "select"}),
+    );
+    assert!(ok, "{answer}");
+    app.says("selected row 10003");
+    let text = read(&mut session);
+    assert!(
+        line_of(&text, "\"row 10003\"").contains("selected"),
+        "{text}"
+    );
+    assert!(
+        !line_of(&text, "\"row 10004\"").contains("selected"),
+        "{text}"
+    );
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn a_program_launched_by_name_comes_with_its_window() {
