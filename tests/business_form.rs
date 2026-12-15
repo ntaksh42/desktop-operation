@@ -137,6 +137,33 @@ fn line_of<'a>(text: &'a str, what: &str) -> &'a str {
 
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn snapshot_verification_keeps_structured_counts_on_another_provider() {
+    let _desktop = desktop_lock();
+    let mut app = FormApp::launch("fields");
+    let mut session = Session::start();
+    let (ok, text, data) = session.call(
+        "Sequence",
+        json!({"steps": [{
+            "tool": "Snapshot", "window": app.title, "find": "Locked",
+            "verify": {"window": app.title, "find": "Automatic", "role": "checkbox", "count": 1}
+        }]}),
+    );
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("Locked") && text.contains("verified:"),
+        "{text}"
+    );
+    assert_eq!(
+        data["structuredContent"]["verifications"][0]["last_complete_count"],
+        json!(1),
+        "{data}"
+    );
+    app.ask("number");
+    app.says("is 10");
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
 fn fields_are_read_and_written_for_what_they_are() {
     let _desktop = desktop_lock();
     let mut session = Session::start();
