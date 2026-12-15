@@ -17,6 +17,7 @@ use rmcp::schemars;
 use serde::Deserialize;
 
 use crate::delivery::Disposition;
+use crate::params::opt_bool;
 use crate::semantic::WAS_SENT;
 use crate::tools::click::{self, ClickParams};
 use crate::tools::invoke_element::{self, InvokeElementParams};
@@ -252,6 +253,7 @@ impl Step {
         pictures: &mut Vec<(Vec<u8>, &'static str)>,
         wait_for_cell: bool,
         on_invoke: impl FnOnce(&invoke_element::Outcome),
+        on_snapshot: impl FnOnce(&SnapshotParams, &snapshot::SnapshotResult),
     ) -> Result<String, String> {
         match self {
             Self::Click(params) => click::click(params),
@@ -275,13 +277,15 @@ impl Step {
                 snapshot::validate_params(&params)?;
                 let late = opened::is_reference(params.window.as_deref())
                     && opened::resolve().is_ok_and(|window| !opened::is_ready(window));
-                snapshot::snapshot(&params).map(|output| {
-                    if late {
-                        format!("{}\n{}", output.text, opened::NOT_READY)
-                    } else {
-                        output.text
-                    }
-                })
+                snapshot::snapshot_observed(&params, |result| on_snapshot(&params, result)).map(
+                    |output| {
+                        if late {
+                            format!("{}\n{}", output.text, opened::NOT_READY)
+                        } else {
+                            output.text
+                        }
+                    },
+                )
             }
             Self::Screenshot(params) => {
                 screenshot::validate_params(&params)?;
@@ -362,6 +366,18 @@ pub struct Verify {
 }
 
 impl Verify {
+    /// Only the same full-window UIA query has the scope verification needs.
+    /// A subtree, DOM page, or desktop sweep cannot prove its element count.
+    fn observes(&self, params: &SnapshotParams) -> bool {
+        self.find.is_some()
+            && params.window.as_deref() == Some(self.window.as_str())
+            && params.root_id.is_none()
+            && params.scope != Some(snapshot::SnapshotScope::All)
+            && !params.alone
+            && opt_bool(&params.use_ui_tree, true).unwrap_or(false)
+            && !opt_bool(&params.use_dom, false).unwrap_or(true)
+    }
+
     fn validate(&self) -> Result<(), String> {
         wait_for::validate_timeout(self.timeout)?;
         window::pid_query(&self.window)?;
@@ -381,7 +397,12 @@ impl Verify {
         Ok(())
     }
 
-    fn check(&self, remaining: Duration, last_count: &mut Option<usize>) -> Result<String, String> {
+    fn check(
+        &self,
+        remaining: Duration,
+        last_count: &mut Option<usize>,
+        observed: Option<&snapshot::SnapshotResult>,
+    ) -> Result<String, String> {
         let windows = window::list_snapshot_windows();
         let target = crate::window_search::find(&self.window, &windows)?;
         if !window::is_enabled(target.handle) || window::is_hung(target.handle) {
@@ -397,17 +418,23 @@ impl Verify {
         if let (Some(find), Some(expected)) = (&self.find, self.count) {
             // ElementPoll omits automation ids and native list names, both
             // required for the Snapshot matching rules used by verification.
-            let result = snapshot::capture(&SnapshotParams {
-                window: Some(self.window.clone()),
-                summary: Some(crate::params::BoolOrString::Bool(true)),
-                timeout_ms: Some(remaining.as_millis().clamp(100, 2000) as u64),
-                ..Default::default()
-            })?;
+            let captured;
+            let result = if let Some(result) = observed {
+                result
+            } else {
+                captured = snapshot::capture(&SnapshotParams {
+                    window: Some(self.window.clone()),
+                    summary: Some(crate::params::BoolOrString::Bool(true)),
+                    timeout_ms: Some(remaining.as_millis().clamp(100, 2000) as u64),
+                    ..Default::default()
+                })?;
+                &captured
+            };
             if !result.scanned_windows.contains(&target.handle) {
                 return Err("Target changed during verification".into());
             }
             let count = snapshot::count_matches(
-                &result,
+                result,
                 target.handle,
                 find,
                 self.role.as_deref(),
@@ -448,16 +475,30 @@ impl Verify {
         })
     }
 
-    fn wait(&self, last_count: &mut Option<usize>) -> Result<String, String> {
+    fn wait(
+        &self,
+        last_count: &mut Option<usize>,
+        mut observed: Option<(String, Option<usize>)>,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + wait_for::validate_timeout(self.timeout)?;
         loop {
             if crate::deadline::current().is_some_and(|call| call.is_abandoned()) {
                 return Err("Verification interrupted".into());
             }
-            let error = match self.check(
-                deadline.saturating_duration_since(Instant::now()),
-                last_count,
-            ) {
+            let checked = observed
+                .take()
+                .map(|(details, count)| {
+                    *last_count = count;
+                    Ok(details)
+                })
+                .unwrap_or_else(|| {
+                    self.check(
+                        deadline.saturating_duration_since(Instant::now()),
+                        last_count,
+                        None,
+                    )
+                });
+            let error = match checked {
                 Ok(details) => return Ok(details),
                 Err(error) => error,
             };
@@ -1007,23 +1048,44 @@ pub(crate) fn run_steps(
         let acts = step.acts();
         let in_opened = opened::is_reference(step.window());
         let mut invoked = None;
+        let mut observed_verification = None;
+        // A wait or window-opening check can outlive the Snapshot. In that
+        // case verification must observe the state after that boundary.
+        let share_snapshot = until.is_none() && opens_window != Some(true);
         let run = || {
-            step.run(pictures, wait_for_cell == Some(true), |outcome| {
-                matched = outcome.matched_window;
-                invoked = Some(outcome.disposition);
-                // The record holds how the action looked right after it was
-                // sent; the outcome, what was seen of it since.
-                match outcome.disposition {
-                    Disposition::DeliveredVerified => crate::delivery::seen_after_all(),
-                    Disposition::DeliveredUnverified => crate::delivery::observed(false),
-                    _ => {}
-                }
-                for key in ["outcome", "window_wait", "waits"] {
-                    if let Some(value) = outcome.data.get(key) {
-                        details[key] = value.clone();
+            step.run(
+                pictures,
+                wait_for_cell == Some(true),
+                |outcome| {
+                    matched = outcome.matched_window;
+                    invoked = Some(outcome.disposition);
+                    // The record holds how the action looked right after it was
+                    // sent; the outcome, what was seen of it since.
+                    match outcome.disposition {
+                        Disposition::DeliveredVerified => crate::delivery::seen_after_all(),
+                        Disposition::DeliveredUnverified => crate::delivery::observed(false),
+                        _ => {}
                     }
-                }
-            })
+                    for key in ["outcome", "window_wait", "waits"] {
+                        if let Some(value) = outcome.data.get(key) {
+                            details[key] = value.clone();
+                        }
+                    }
+                },
+                |params, result| {
+                    if share_snapshot
+                        && let Some(check) = verify.as_ref().filter(|check| check.observes(params))
+                    {
+                        // A mismatch or incomplete read falls back to the usual
+                        // fresh verification and its existing timeout.
+                        let mut count = None;
+                        observed_verification = check
+                            .check(Duration::ZERO, &mut count, Some(result))
+                            .ok()
+                            .map(|details| (details, count));
+                    }
+                },
+            )
         };
         let result = if acts {
             let (result, disposition) = crate::delivery::track_part(run);
@@ -1147,7 +1209,7 @@ opened window {}.",
         let before_verify_ms = started.elapsed().as_millis();
         if let Some(check) = verify {
             let mut last_count = None;
-            let result = check.wait(&mut last_count);
+            let result = check.wait(&mut last_count, observed_verification);
             details["verified"] = result.is_ok().into();
             checks.push(serde_json::json!({
                 "step": number,
@@ -1250,6 +1312,37 @@ fn indent(report: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_shares_only_the_same_full_uia_query() {
+        let verify: Verify = serde_json::from_value(serde_json::json!({
+            "window": "Target", "find": "Run", "count": 1
+        }))
+        .unwrap();
+        for (params, shares) in [
+            (serde_json::json!({"window":"Target"}), true),
+            (serde_json::json!({"window":"Target","summary":true}), true),
+            (serde_json::json!({"window":"Target","find":"Other"}), true),
+            (serde_json::json!({"window":"Other"}), false),
+            (serde_json::json!({}), false),
+            (
+                serde_json::json!({"window":"Target","use_ui_tree":false}),
+                false,
+            ),
+            (serde_json::json!({"window":"Target","use_dom":true}), false),
+            (serde_json::json!({"window":"Target","root_id":1}), false),
+            (serde_json::json!({"window":"Target","scope":"all"}), false),
+        ] {
+            let params: SnapshotParams = serde_json::from_value(params).unwrap();
+            assert_eq!(verify.observes(&params), shares, "{params:?}");
+        }
+        let alone = SnapshotParams {
+            window: Some("Target".into()),
+            alone: true,
+            ..Default::default()
+        };
+        assert!(!verify.observes(&alone));
+    }
 
     #[test]
     fn an_opened_window_can_be_waited_for_to_close() {

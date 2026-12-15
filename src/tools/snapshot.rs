@@ -336,6 +336,15 @@ pub struct SnapshotResult {
 /// On success, the accessibility-tree state is written to `state.rs` so
 /// subsequent Click/Type/Scroll/Move calls can resolve `label`s.
 pub fn snapshot(params: &SnapshotParams) -> Result<SnapshotOutput, String> {
+    snapshot_observed(params, |_| {})
+}
+
+/// Lets an immediate verification use this exact capture before it is
+/// published, without copying the tree or consulting a cross-call cache.
+pub(super) fn snapshot_observed(
+    params: &SnapshotParams,
+    observe: impl FnOnce(&SnapshotResult),
+) -> Result<SnapshotOutput, String> {
     // While locked the foreground window is the lock screen and the desktop
     // cannot be captured; one named window is still reachable.
     if params.window.is_none()
@@ -350,6 +359,9 @@ pub fn snapshot(params: &SnapshotParams) -> Result<SnapshotOutput, String> {
         )?;
     }
     let mut result = capture(params);
+    if let Ok(captured) = &result {
+        observe(captured);
+    }
     if let (Ok(result), Some(id)) = (&mut result, params.root_id) {
         keep_rest(result, &state::resolve_container(id)?);
     }
