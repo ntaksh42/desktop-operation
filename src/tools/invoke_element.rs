@@ -774,6 +774,29 @@ fn in_opened_level<'a>(
     }
 }
 
+/// How long after expanding a parent menu item `menu_item` polls popup windows
+/// before falling back to scanning the whole parent window.
+const POPUP_LOOKUP_WAIT: Duration = Duration::from_millis(250);
+
+/// The level-1 menu item `name` from the recent kept read of `window`, when
+/// that read is fresh, complete, and names exactly one matching item.
+fn menu_item_from_recent_read(window: &str, name: &str) -> Option<ElementNode> {
+    let expected = snapshot::display_name(name).to_lowercase();
+    let in_opened = opened::is_reference(Some(window));
+    let kept = snapshot::recent_read_of(Some(window))?;
+    let found: Vec<_> = fitting(kept.interactive_nodes.iter(), Some(name), Some("menuitem"))
+        .into_iter()
+        .filter(|node| {
+            snapshot::display_name(&node.name).to_lowercase() == expected
+                && (!in_opened || opened::includes(node.owner_handle))
+        })
+        .collect();
+    match found.as_slice() {
+        [only] if window::exists(only.owner_handle) => Some((*only).clone()),
+        _ => None,
+    }
+}
+
 /// Re-read after opening each parent. Only retry lookups, never an action.
 fn menu_item(
     window: &str,
@@ -783,14 +806,24 @@ fn menu_item(
 ) -> Result<ElementNode, String> {
     let expected = snapshot::display_name(name).to_lowercase();
     let in_opened = opened::is_reference(Some(window));
-    let deadline = Instant::now() + Duration::from_millis(650);
+    let started = Instant::now();
+    let popup_deadline = started + POPUP_LOOKUP_WAIT;
+    let deadline = started + Duration::from_millis(650);
     loop {
         if !in_opened
             && let Some(((parent, shown_before), (handle, pid))) = parent.zip(root)
             && window::process_id(handle) == pid
-            && let Some(item) = popup_item(name, &expected, parent, shown_before, pid)
         {
-            return item;
+            if let Some(item) = popup_item(name, &expected, parent, shown_before, pid) {
+                return item;
+            }
+            let has_popup = shown_popups(pid)
+                .into_iter()
+                .any(|popup| is_popup_of(popup, parent, shown_before));
+            if !has_popup && Instant::now() < popup_deadline {
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
         }
         let capture = snapshot::capture_named_window_with_ids(Some(window))
             .map_err(|e| format!("{e}. {NOT_SENT}"))?;
@@ -928,10 +961,7 @@ pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
         let opened_by = parent
             .as_ref()
             .map(|(item, shown_before)| (item, shown_before.as_slice()));
-        let result = menu_item(window, name, root, opened_by).and_then(|item| {
-            if root.is_none() {
-                root = Some((item.owner_handle, window::process_id(item.owner_handle)));
-            }
+        let act = |item: ElementNode| -> Result<(ElementNode, Vec<isize>, String), String> {
             let action = if level + 1 < path.len() {
                 if !item
                     .supported_actions
@@ -958,8 +988,26 @@ pub(super) fn menu(window: &str, path: &[String]) -> Result<String, String> {
             {
                 message += &items;
             }
+            Ok((item, shown_before, message))
+        };
+        let recent = (level == 0)
+            .then(|| menu_item_from_recent_read(window, name))
+            .flatten();
+        let result = match recent {
+            Some(item) => match act(item) {
+                Err(error) if Delivery::of_error(&error) == Delivery::No => {
+                    menu_item(window, name, root, opened_by).and_then(act)
+                }
+                other => other,
+            },
+            None => menu_item(window, name, root, opened_by).and_then(act),
+        }
+        .map(|(item, shown_before, message)| {
+            if root.is_none() {
+                root = Some((item.owner_handle, window::process_id(item.owner_handle)));
+            }
             parent = Some((item, shown_before));
-            Ok(message)
+            message
         });
         match result {
             Ok(message) => report.push(message),
