@@ -337,6 +337,16 @@ pub(crate) fn rows_in_view(list: HWND) -> Option<(usize, Vec<ShownRow>)> {
 /// None means the scan was incomplete or the visitor stopped it.
 pub(crate) fn visit_names(
     lists: &[isize],
+    visit: impl FnMut(isize, usize, &str, &dyn Fn() -> Option<String>) -> bool,
+) -> Option<()> {
+    visit_unseen_names(lists, |_, _| false, visit)
+}
+
+/// Like [`visit_names`], skipping rows already read before sending any message
+/// for them, and reading only columns after the name column when `value` runs.
+pub(crate) fn visit_unseen_names(
+    lists: &[isize],
+    mut skip: impl FnMut(isize, usize) -> bool,
     mut visit: impl FnMut(isize, usize, &str, &dyn Fn() -> Option<String>) -> bool,
 ) -> Option<()> {
     let mut remaining = MAX_ROWS;
@@ -355,13 +365,17 @@ pub(crate) fn visit_names(
             if std::time::Instant::now() >= end || reader.remote.is_unanswered() {
                 return None;
             }
+            if skip(handle, row) {
+                continue;
+            }
             for column in 0..reader.columns {
                 let cell = reader.cell(row, column)?;
                 if cell.trim().is_empty() {
                     continue;
                 }
-                // Fetch remaining columns only for rows included in a detailed snapshot.
-                let value = || name_and_rest(&reader.row(row)?).map(|(_, rest)| rest);
+                // Columns up to `column` were already read; only read the rest
+                // when the caller asks for the row's value.
+                let value = || reader.rest_after(row, column);
                 if !visit(handle, row, cell.trim(), &value) {
                     return None;
                 }
@@ -550,6 +564,16 @@ fn text_point(list: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
     Some((at.x, at.y))
 }
 
+/// Joins non-empty trimmed cells with ` / `.
+fn join_non_empty<'a>(cells: impl IntoIterator<Item = &'a str>) -> String {
+    cells
+        .into_iter()
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 /// The first cell with text, and the cells with text after it joined.
 fn name_and_rest(cells: &[String]) -> Option<(String, String)> {
     let mut filled = cells
@@ -557,7 +581,7 @@ fn name_and_rest(cells: &[String]) -> Option<(String, String)> {
         .map(|cell| cell.trim())
         .filter(|cell| !cell.is_empty());
     let name = filled.next()?.to_string();
-    let rest = filled.collect::<Vec<_>>().join(" / ");
+    let rest = join_non_empty(filled);
     Some((name, rest))
 }
 
@@ -629,6 +653,15 @@ impl RowReader {
             .map(u16::from_le_bytes)
             .collect();
         Some(String::from_utf16_lossy(&text))
+    }
+
+    /// Reads only the columns after `first_column` and joins the non-empty ones.
+    fn rest_after(&self, row: usize, first_column: usize) -> Option<String> {
+        let mut cells = Vec::with_capacity(self.columns.saturating_sub(first_column + 1));
+        for column in first_column + 1..self.columns {
+            cells.push(self.cell(row, column)?);
+        }
+        Some(join_non_empty(cells.iter().map(String::as_str)))
     }
 
     /// Sets the `mask` bits of row `row`'s state (every row for `usize::MAX`)
@@ -952,6 +985,78 @@ mod tests {
         assert!(shown_rows(list, 60).iter().any(|(r, _, _)| *r == 55));
         assert_eq!(is_row_selected(list, 55), Some(false));
         close(top);
+    }
+
+    #[test]
+    fn rest_after_matches_name_and_rest_tail() {
+        let cells = vec![
+            " ".to_string(),
+            "Row-1".to_string(),
+            "".to_string(),
+            "Alpha".to_string(),
+            " Beta ".to_string(),
+        ];
+        let (name, rest) = name_and_rest(&cells).unwrap();
+        assert_eq!(name, "Row-1");
+        assert_eq!(rest, "Alpha / Beta");
+        assert_eq!(join_non_empty(cells[2..].iter().map(String::as_str)), rest);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    fn visit_unseen_names_skips_visible_rows_and_reads_each_cell_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallWindowProcW, GWLP_WNDPROC, SetWindowLongPtrW, WNDPROC,
+        };
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        static TEXT_READS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn counting(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> LRESULT {
+            if msg == LVM_GETITEMTEXTW {
+                TEXT_READS.fetch_add(1, Ordering::SeqCst);
+            }
+            let original: WNDPROC = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::SeqCst)) };
+            unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) }
+        }
+        static ROWS: [[&str; 2]; 10] = [
+            ["Row 0", "Val 0"],
+            ["Row 1", "Val 1"],
+            ["Row 2", "Val 2"],
+            ["Row 3", "Val 3"],
+            ["Row 4", "Val 4"],
+            ["Row 5", "Val 5"],
+            ["Row 6", "Val 6"],
+            ["Row 7", "Val 7"],
+            ["Row 8", "Val 8"],
+            ["Row 9", "Val 9"],
+        ];
+        let (handle, top) = show_list(&ROWS);
+        let list = HWND(handle as *mut _);
+        TEXT_READS.store(0, Ordering::SeqCst);
+        let prev = unsafe { SetWindowLongPtrW(list, GWLP_WNDPROC, counting as *const () as isize) };
+        ORIGINAL.store(prev as usize, Ordering::SeqCst);
+        let mut seen = Vec::new();
+        visit_unseen_names(
+            &[handle],
+            |_, row| row < 3,
+            |_, row, name, value| {
+                seen.push((row, name.to_string(), value().unwrap()));
+                true
+            },
+        )
+        .unwrap();
+        let reads = TEXT_READS.load(Ordering::SeqCst);
+        unsafe { SetWindowLongPtrW(list, GWLP_WNDPROC, prev) };
+        close(top);
+        assert_eq!(seen.len(), 7);
+        assert_eq!(seen[0], (3, "Row 3".to_string(), "Val 3".to_string()));
+        assert_eq!(reads, 14, "expected 7 unseen rows x 2 columns = 14 reads");
     }
 
     #[test]

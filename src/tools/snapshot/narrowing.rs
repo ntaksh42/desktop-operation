@@ -208,32 +208,33 @@ impl Narrowing {
         }
         let mut rows = Vec::new();
         let lists = owners.keys().copied().collect::<Vec<_>>();
-        let complete = crate::list_view::visit_names(&lists, |list, row, name, read_value| {
-            if visible.contains(&(list, row)) {
-                return true;
-            }
-            let named = display_name(name).to_lowercase().contains(find)
-                || crate::list_view::row_id(row).to_lowercase().contains(find);
-            if named || self.find_value {
-                let value = if self.summary && named {
-                    String::new()
-                } else if let Some(value) = read_value() {
-                    value
-                } else {
-                    return false;
-                };
-                if !named && !display_name(&value).to_lowercase().contains(find) {
-                    return true;
+        let complete = crate::list_view::visit_unseen_names(
+            &lists,
+            |list, row| visible.contains(&(list, row)),
+            |list, row, name, read_value| {
+                let named = display_name(name).to_lowercase().contains(find)
+                    || crate::list_view::row_id(row).to_lowercase().contains(find);
+                if named || self.find_value {
+                    let value = if self.summary && named {
+                        String::new()
+                    } else if let Some(value) = read_value() {
+                        value
+                    } else {
+                        return false;
+                    };
+                    if !named && !display_name(&value).to_lowercase().contains(find) {
+                        return true;
+                    }
+                    rows.push(HiddenRow {
+                        owner: owners[&list],
+                        row,
+                        name: display_name(name),
+                        value,
+                    });
                 }
-                rows.push(HiddenRow {
-                    owner: owners[&list],
-                    row,
-                    name: display_name(name),
-                    value,
-                });
-            }
-            true
-        })
+                true
+            },
+        )
         .is_some();
         (rows, complete)
     }
