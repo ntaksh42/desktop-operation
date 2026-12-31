@@ -46,7 +46,7 @@ pub struct InvokeElementParams {
     /// case-insensitive).
     pub wait_for: Option<String>,
     /// After acting, wait until the application no longer shows this text, such
-    /// as "Loading".
+    /// as "Loading", in the title of an open window either.
     pub wait_for_gone: Option<String>,
     /// Wait for a new window in the target process whose title contains this
     /// string (case-insensitive). One action only. Does not dismiss the window.

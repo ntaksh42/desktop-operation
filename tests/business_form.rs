@@ -499,6 +499,50 @@ fn a_wait_outlives_a_window_that_closes_by_hiding() {
     assert!(ok && answer.contains("appeared after"), "{answer}");
 }
 
+/// A window that stays open still shows its title, which no control in it
+/// repeats, and so does another window of the application.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_title_is_not_gone_while_its_window_is_open() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("hiding");
+    let (ok, answer, _) = session.call(
+        "InvokeElement",
+        json!({"window": app.title, "find": "Edit", "role": "button", "wait_for_window": "Editor"}),
+    );
+    assert!(ok, "{answer}");
+    let press = |button: &str, text: &str| {
+        json!({"window": "Editor", "find": button, "role": "button",
+               "wait_for_gone": text, "wait_timeout": 5})
+    };
+
+    let started = Instant::now();
+    let (ok, answer, _) = session.call("InvokeElement", press("Preview", "Applying changes"));
+    let took = started.elapsed();
+    assert!(ok, "{answer}");
+    assert!(took >= Duration::from_millis(1400), "{took:?}: {answer}");
+    app.says("applied");
+
+    // Nothing happens to a title that no work changes, and the answer names it.
+    let mut stays = press("Preview", "Form App");
+    stays["wait_timeout"] = json!(2);
+    let (ok, answer, _) = session.call("InvokeElement", stays);
+    assert!(!ok && answer.contains("still in the title of"), "{answer}");
+
+    let (ok, answer, _) = session.call("InvokeElement", press("Check", "Editor"));
+    assert!(!ok && answer.contains("was not seen to go"), "{answer}");
+    assert!(answer.contains("Line 1 is not valid."), "{answer}");
+    let (ok, answer, _) = session.call("App", json!({"mode": "close", "name": "Not valid"}));
+    assert!(ok, "{answer}");
+
+    let started = Instant::now();
+    let (ok, answer, _) = session.call("InvokeElement", press("OK", "Editor"));
+    let took = started.elapsed();
+    assert!(ok && answer.contains("its window closed"), "{answer}");
+    assert!(took < Duration::from_millis(1400), "{took:?}: {answer}");
+}
+
 /// Steps of a batch, each with what became of it.
 fn step_dispositions(result: &Value) -> Vec<String> {
     result["structuredContent"]["steps"]

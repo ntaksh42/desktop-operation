@@ -280,6 +280,9 @@ pub(crate) fn application_text(
     // being shown.
     let mut last_read: Option<(isize, bool)> = None;
     let mut asking_since: Option<Instant> = None;
+    // One process has the frames of all packaged apps: a frame showing
+    // another process is another application's.
+    let framed = crate::window::framed_process(owner);
     loop {
         crate::foreground::FrontGuard::keep_watching(pid);
         // The window acted on may have closed and left the result in another.
@@ -290,15 +293,20 @@ pub(crate) fn application_text(
         // application may show the same words (a menu item naming the
         // dialog), which says nothing about this one. A closed dialog is
         // often hidden rather than destroyed, and a hidden window still reads
-        // back its text.
-        let titled_elsewhere = (gone && !owner_open)
+        // back its text. No element of a window repeats its title, so the
+        // titles are looked at apart from what is read of the window.
+        let titled = gone
             .then(|| {
                 crate::window::titled_windows_of(pid)
                     .into_iter()
-                    .find(|window| window.handle != owner && casefold_contains(&window.title, text))
+                    .find(|window| {
+                        casefold_contains(&window.title, text)
+                            && (window.handle == owner
+                                || crate::window::framed_process(window.handle) == framed)
+                    })
             })
             .flatten();
-        if gone && owner_showed && !owner_open && titled_elsewhere.is_none() {
+        if gone && owner_showed && !owner_open && titled.is_none() {
             return Ok(Met {
                 message: format!(
                     "{text:?} was gone after {:.2}s (its window closed).",
@@ -327,17 +335,15 @@ pub(crate) fn application_text(
                 Some(Err(_)) => last_read = Some((window, false)),
                 _ => {}
             }
-            if let Some(titled) = &titled_elsewhere {
+            if let Some(titled) = &titled {
                 last_read = Some((titled.handle, true));
             }
         }
         let (satisfied, read) = match capture {
-            None => (gone, None),
+            None => (gone && titled.is_none(), None),
             Some(Err(_)) => (false, None),
             Some(Ok(result)) if gone => (
-                result.complete
-                    && titled_elsewhere.is_none()
-                    && shown_text(&result, text).is_none(),
+                result.complete && titled.is_none() && shown_text(&result, text).is_none(),
                 Some(result),
             ),
             Some(Ok(result)) if shown_text(&result, text).is_some() => (true, Some(result)),
@@ -389,6 +395,12 @@ pub(crate) fn application_text(
                         crate::window::window_title(windows::Win32::Foundation::HWND(
                             window as *mut _
                         ))
+                    )
+                } else if let Some(titled) = titled {
+                    format!(
+                        "{text:?} was still in the title of the open window {:?} after \
+                         {elapsed:.1}s.",
+                        titled.title
                     )
                 } else if gone {
                     format!("{text:?} was still shown after {elapsed:.1}s.")

@@ -261,7 +261,7 @@ UI Automation パターンで要素を直接操作する。
 | find | string? | null（id の代わりに名前または automation id の部分一致で検索。完全一致を優先） |
 | role | string? | null（control type で絞り込む。`find` と併用可、単独指定も可） |
 | window | string? | null（`find`/`role` の検索対象ウィンドウ。省略時は直近 Snapshot のウィンドウ） |
-| wait_for / wait_for_gone | string? | null（実行後、アプリにこの文字列が現れる／消えるまで待つ） |
+| wait_for / wait_for_gone | string? | null（実行後、アプリにこの文字列が現れる／消えるまで待つ。`wait_for_gone` は、開いている窓の題名に残っている間も待つ） |
 | wait_timeout | float | 10.0（両方の待機を合わせた上限。`0 < t <= 120`） |
 | fallback_to_click | bool | false（対応パターンがないときに検証済み座標クリックへフォールバック。`headed=true` 必須） |
 | report_text | bool? | null（既定は短時間確認。`true` は最長 0.4 秒ポーリング、`false` は変化テキストと新規要素一覧を省略） |
