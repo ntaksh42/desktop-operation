@@ -156,3 +156,40 @@ fn expanding_a_menu_reads_the_popup_without_rescanning_its_window() {
     assert_ne!(pressed["result"]["isError"], json!(true), "{pressed}");
     assert_eq!(app.said(), "pressed", "{}", result_text(&pressed));
 }
+
+/// Right after a Snapshot of the window, Menu reuses the level-1 item's id
+/// instead of scanning the whole window again.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_menu_path_reuses_the_recent_read_for_its_first_level() {
+    let _desktop = desktop_lock();
+    let app = MenuApp::launch();
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let snapshot = server.call_tool(2, "Snapshot", json!({"window": app.title}));
+    assert_ne!(snapshot["result"]["isError"], json!(true), "{snapshot}");
+    let snapshot_text = result_text(&snapshot);
+    let file_id = snapshot_text
+        .lines()
+        .find(|line| line.contains("menuitem") && line.contains("\"File\""))
+        .and_then(|line| line.split_once("[id="))
+        .and_then(|(_, rest)| rest.split_once(','))
+        .and_then(|(id, _)| id.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("missing File menuitem in snapshot: {snapshot_text}"));
+
+    let started = Instant::now();
+    let answer = server.call_tool(
+        3,
+        "Sequence",
+        json!({"steps": [{"tool": "Menu", "window": app.title, "path": ["File", "Open thing"]}]}),
+    );
+    let elapsed = started.elapsed();
+    let text = result_text(&answer);
+    println!("menu elapsed={elapsed:?} file_id={file_id}\n{text}");
+    assert_ne!(answer["result"]["isError"], json!(true), "{text}");
+    assert_eq!(app.said(), "first level", "{text}");
+    assert!(
+        text.contains(&format!("expand_collapse element {file_id} (\"File\")")),
+        "expected level-1 id {file_id} from the recent Snapshot: {text}"
+    );
+}
