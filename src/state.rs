@@ -197,20 +197,28 @@ fn state_lock() -> MutexGuard<'static, RetainedSnapshots> {
 /// Publishes a Snapshot (called by Snapshot after a capture). It replaces the
 /// kept Snapshots that read any of its windows; the others stay usable.
 pub fn set_state(state: DesktopState) {
-    publish_state(state, SnapshotOrigin::Explicit);
+    publish_state(state, SnapshotOrigin::Explicit, false);
 }
 
 pub(crate) fn set_observed_state(state: DesktopState) {
-    publish_state(state, SnapshotOrigin::Observation);
+    publish_state(state, SnapshotOrigin::Observation, false);
 }
 
-fn publish_state(state: DesktopState, origin: SnapshotOrigin) {
-    // A sweep of the whole desktop looks at no window in particular.
-    crate::window::note_viewed(if state.whole_desktop {
-        0
-    } else {
-        state.windows.first().copied().unwrap_or(0)
-    });
+/// Keeps a popup's read without replacing the window a bare follow-up targets.
+pub(crate) fn set_popup_observation(state: DesktopState) {
+    publish_state(state, SnapshotOrigin::Observation, true);
+}
+
+fn publish_state(state: DesktopState, origin: SnapshotOrigin, keep_latest: bool) {
+    // A sweep of the whole desktop looks at no window in particular, and a
+    // popup read on its own should not replace the window behind it.
+    if !keep_latest {
+        crate::window::note_viewed(if state.whole_desktop {
+            0
+        } else {
+            state.windows.first().copied().unwrap_or(0)
+        });
+    }
     let mut retained = state_lock();
     let (replaced, still): (Vec<_>, Vec<_>) = std::mem::take(&mut retained.active)
         .into_iter()
@@ -222,7 +230,12 @@ fn publish_state(state: DesktopState, origin: SnapshotOrigin) {
                     .any(|window| state.windows.contains(window))
         });
     retained.active = still;
-    retained.active.push((state, origin));
+    if keep_latest && !retained.active.is_empty() {
+        let index = retained.active.len() - 1;
+        retained.active.insert(index, (state, origin));
+    } else {
+        retained.active.push((state, origin));
+    }
     for (old, origin) in replaced {
         let history = match origin {
             SnapshotOrigin::Explicit => &mut retained.explicit,
@@ -805,6 +818,37 @@ mod tests {
             snapshot(window, 0, false);
         }
         assert!(resolve_element(a).unwrap_err().contains("is stale"));
+        clear_state();
+    }
+
+    #[test]
+    fn popup_observation_keeps_latest_target_and_resolves_both() {
+        let _g = TEST_GUARD.lock().unwrap();
+        clear_state();
+        let parent_gen = next_generation();
+        let mut parent = node(10, 10);
+        parent.element_id = element_id(parent_gen, 0);
+        set_state(DesktopState {
+            generation: parent_gen,
+            windows: vec![100],
+            interactive_nodes: vec![parent.clone()],
+            ..Default::default()
+        });
+        let popup_gen = next_generation();
+        let mut popup_item = node(20, 20);
+        popup_item.element_id = element_id(popup_gen, 0);
+        set_popup_observation(DesktopState {
+            generation: popup_gen,
+            windows: vec![200],
+            interactive_nodes: vec![popup_item.clone()],
+            ..Default::default()
+        });
+        assert_eq!(latest_target(), Some(100));
+        assert_eq!(resolve_element(parent.element_id).unwrap().center, (10, 10));
+        assert_eq!(
+            resolve_element(popup_item.element_id).unwrap().center,
+            (20, 20)
+        );
         clear_state();
     }
 }

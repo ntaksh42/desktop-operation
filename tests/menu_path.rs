@@ -98,3 +98,61 @@ fn a_menu_path_picks_the_item_of_its_own_level() {
     assert_ne!(pressed["result"]["isError"], json!(true), "{pressed}");
     assert_eq!(app.said(), "pressed");
 }
+
+/// Expanding a menu bar item returns the popup's items without scanning the
+/// parent window's text again, and keeps the parent window as the target.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn expanding_a_menu_reads_the_popup_without_rescanning_its_window() {
+    let _desktop = desktop_lock();
+    let app = MenuApp::launch();
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let snapshot = server.call_tool(2, "Snapshot", json!({"window": app.title, "summary": true}));
+    assert_ne!(snapshot["result"]["isError"], json!(true), "{snapshot}");
+
+    let started = Instant::now();
+    let expanded = server.call_tool(
+        3,
+        "InvokeElement",
+        json!({"window": app.title, "find": "File", "role": "menuitem", "action": "expand"}),
+    );
+    let elapsed = started.elapsed();
+    let text = result_text(&expanded);
+    println!("expand elapsed={elapsed:?}\n{text}");
+    assert_ne!(expanded["result"]["isError"], json!(true), "{text}");
+    assert!(
+        !text.contains("Window text:"),
+        "parent window was rescanned: {text}"
+    );
+    let new_elements = expanded["result"]["structuredContent"]["new_elements"]
+        .as_array()
+        .expect("new_elements array");
+    let open_id = new_elements
+        .iter()
+        .find(|e| e["name"] == "Open thing" && e["control_type"] == "menuitem")
+        .and_then(|e| e["element_id"].as_u64())
+        .unwrap_or_else(|| panic!("missing Open thing in new_elements: {new_elements:?}"));
+    assert!(
+        new_elements
+            .iter()
+            .any(|e| e["name"] == "More" && e["control_type"] == "menuitem"),
+        "missing More in new_elements: {new_elements:?}"
+    );
+
+    let chosen = server.call_tool(
+        4,
+        "InvokeElement",
+        json!({"element_id": open_id, "action": "invoke"}),
+    );
+    assert_ne!(chosen["result"]["isError"], json!(true), "{chosen}");
+    assert_eq!(app.said(), "first level", "{}", result_text(&chosen));
+
+    let pressed = server.call_tool(
+        5,
+        "InvokeElement",
+        json!({"find": "Press", "role": "button"}),
+    );
+    assert_ne!(pressed["result"]["isError"], json!(true), "{pressed}");
+    assert_eq!(app.said(), "pressed", "{}", result_text(&pressed));
+}

@@ -841,6 +841,39 @@ fn menu_item(
     }
 }
 
+/// Reads the popup menu that expanding `item` opened, when it exposes menu
+/// items. Menu items wait briefly for the popup to appear; other controls are
+/// checked immediately so expanding a tree item adds no wait.
+fn popup_menu_capture(
+    item: &ElementNode,
+    shown_before: &[isize],
+    patience: Duration,
+) -> Option<snapshot::SnapshotResult> {
+    let pid = window::process_id(item.owner_handle);
+    let mut popup = None;
+    let wait = if item.control_type == "menuitem" {
+        patience.min(SUBMENU_PATIENCE)
+    } else {
+        Duration::ZERO
+    };
+    let mut find = || {
+        popup = shown_popups(pid)
+            .into_iter()
+            .find(|&handle| is_popup_of(handle, item, shown_before));
+        popup.is_some()
+    };
+    if !find() && !wait.is_zero() {
+        poll_until(wait, find);
+    }
+    let capture = snapshot::capture_popup_with_ids(popup?).ok()?;
+    let has_menu_items = capture
+        .interactive_nodes
+        .iter()
+        .chain(&capture.informative_nodes)
+        .any(|node| node.control_type == "menuitem");
+    has_menu_items.then_some(capture)
+}
+
 /// How long the last item of a menu path gets to open a menu of its own.
 const SUBMENU_PATIENCE: Duration = Duration::from_millis(600);
 
@@ -966,6 +999,8 @@ pub struct Acted {
     drop_downs: Vec<(isize, Option<ElementNode>)>,
     /// The application's window behind the menu the last item was chosen in.
     menu_app: Option<MenuApp>,
+    /// Last expanded element and the popups shown before expanding it.
+    expand_popup: Option<(ElementNode, Vec<isize>)>,
     watches: Vec<OpenedWindows>,
     before: Option<state::DesktopState>,
     titles_before: Vec<String>,
@@ -1218,6 +1253,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut menu_owners: Vec<isize> = Vec::new();
     let mut drop_downs = Vec::new();
     let mut menu_app = None;
+    let mut expand_popup = None;
     let mut watches: Vec<OpenedWindows> = Vec::new();
     let mut titles_before = Vec::new();
     let mut stopped = None;
@@ -1292,6 +1328,12 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
                     Picture::of(owner, Some(row)).map(|picture| (owner, picture, Some(row)));
             }
         };
+        let expand_shown_before = (action == ElementAction::Expand
+            && text_poll_budget.is_some()
+            && waits.is_empty()
+            && window_title.is_none()
+            && index + 1 == elements.len())
+        .then(|| shown_popups(window::process_id(owner)));
         let mut outcome = invoke_reported(&element, action, fallback_to_click, &mut before_post);
         if quick
             && let Err(error) = &outcome
@@ -1306,6 +1348,11 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         match outcome {
             Ok((message, mut step)) => {
                 closure = closure_before.filter(|_| step.sent == Delivery::Yes);
+                if step.sent == Delivery::Yes
+                    && let Some(shown_before) = expand_shown_before
+                {
+                    expand_popup = Some((element.clone(), shown_before));
+                }
                 if matches!(closure, Some(ClosureWatch::Dialog)) && !step.confirmed {
                     let gone = || !window::is_shown(owner);
                     // Observe a pending close before dispatching another action
@@ -1360,6 +1407,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         menu_owners,
         drop_downs,
         menu_app,
+        expand_popup,
         before,
         titles_before,
         waits,
@@ -1522,6 +1570,28 @@ impl Acted {
                 if !window::is_shown(*window) {
                     let message = self.closed_message(*window);
                     self.messages.push(message);
+                    continue;
+                }
+                if *window == owner
+                    && let Some((item, shown_before)) = self.expand_popup.take()
+                    && let Some(capture) = popup_menu_capture(&item, &shown_before, patience)
+                {
+                    let controls = new_controls(
+                        capture
+                            .interactive_nodes
+                            .iter()
+                            .chain(&capture.scrollable_nodes),
+                        None,
+                    );
+                    snapshot::retain_popup_observation(capture);
+                    if !controls.is_empty()
+                        && let Some(last) = self.steps.last_mut()
+                    {
+                        last.confirmed |= last.sent == Delivery::Yes;
+                    }
+                    self.controls.extend(controls);
+                    self.messages
+                        .push("Popup menu opened; parent window was not re-scanned.".to_string());
                     continue;
                 }
                 let read = read.take_if(|_| *window == owner && window::process_id(owner) == pid);
