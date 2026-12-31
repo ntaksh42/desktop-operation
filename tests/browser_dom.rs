@@ -278,6 +278,100 @@ fn a_browser_without_use_dom_still_reports_its_chrome() {
     );
 }
 
+/// A window of the Gecko class that shows no page still has its controls to
+/// report: asking for the page must not empty it.
+#[test]
+#[ignore = "requires an interactive Windows desktop session"]
+fn a_gecko_window_without_a_page_keeps_its_controls() {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
+        WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    let _desktop = desktop_lock();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: w!("MozillaWindowClass"),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let show = |class, title, style, x, y, width, height, parent| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                title,
+                style,
+                x,
+                y,
+                width,
+                height,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let window = show(
+            w!("MozillaWindowClass"),
+            w!("PagelessProbe"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            200,
+            200,
+            400,
+            300,
+            None,
+        );
+        show(
+            w!("Button"),
+            w!("PagelessButton"),
+            WS_CHILD | WS_VISIBLE,
+            20,
+            20,
+            160,
+            40,
+            Some(window),
+        );
+        sender.send(window.0 as isize).unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    });
+    let handle = receiver.recv().unwrap();
+    let result = capture(&SnapshotParams {
+        window: Some("PagelessProbe".to_string()),
+        use_vision: Some(BoolOrString::Bool(false)),
+        use_dom: Some(BoolOrString::Bool(true)),
+        timeout_ms: Some(20_000),
+        ..Default::default()
+    });
+    unsafe {
+        let _ = PostMessageW(Some(HWND(handle as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    thread.join().unwrap();
+
+    let result = result.expect("capture failed");
+    let names: Vec<_> = result.interactive_nodes.iter().map(|n| &n.name).collect();
+    assert!(
+        names.iter().any(|name| name.contains("PagelessButton")),
+        "the button was not listed; controls: {names:?}"
+    );
+}
+
 /// Page controls must be clickable where they are reported: a coordinate
 /// outside the browser window would be a capture bug, not a page quirk.
 #[test]

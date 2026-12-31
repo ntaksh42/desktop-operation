@@ -1519,6 +1519,13 @@ fn capture_inner_with_format(
                     dom_scroll_percent = elements[index].scroll_position.vertical.unwrap_or(0.0);
                 }
             }
+            // Gecko may keep its page out of UI Automation and give it through
+            // IAccessible2 only.
+            let ia2_page = (use_dom && dom_root.is_none() && win.is_gecko())
+                .then(|| ia2::walk_firefox_with_deadline(hwnd, deadline, action_identities).ok())
+                .flatten();
+            // A window without a page, such as a mail list, keeps its controls.
+            let page_from_ia2 = ia2_page.as_ref().is_some_and(ia2::Ia2Result::has_page);
 
             for (element_index, el) in elements.into_iter().enumerate() {
                 if within.is_some_and(|(left, top, right, bottom)| {
@@ -1539,7 +1546,7 @@ fn capture_inner_with_format(
                     if element_index < root_index || !inside_rect(&el, &bounds) {
                         continue;
                     }
-                } else if use_dom && win.is_firefox() {
+                } else if page_from_ia2 {
                     // IAccessible2 supplies the page below.
                     continue;
                 }
@@ -1619,29 +1626,23 @@ fn capture_inner_with_format(
                 }
             }
 
-            if use_dom
-                && win.is_firefox()
-                && dom_root.is_none()
-                && let Ok(ia2_result) =
-                    ia2::walk_firefox_with_deadline(hwnd, deadline, action_identities)
-            {
+            if let Some(ia2_result) = ia2_page {
                 if ia2_result.truncated {
                     ia2_truncated = true;
                     not_read("was read only in part before the time ran out");
                 }
-                if ia2_result.dom_bounds.as_ref().is_some_and(|bounds| {
-                    selected_rect
-                        .as_ref()
-                        .is_none_or(|region| rects_intersect(bounds, region))
-                }) {
+                if page_from_ia2
+                    && ia2_result.dom_bounds.as_ref().is_some_and(|bounds| {
+                        selected_rect
+                            .as_ref()
+                            .is_none_or(|region| rects_intersect(bounds, region))
+                    })
+                {
                     dom_found = true;
                     let ia2_base = window_element_base + element_count;
                     element_count += ia2_result.elements.len();
                     for (index, element) in ia2_result.elements.into_iter().enumerate() {
-                        if element.offscreen
-                            || element.rect.right <= element.rect.left
-                            || element.rect.bottom <= element.rect.top
-                        {
+                        if !element.is_visible() {
                             continue;
                         }
                         let node = state::ElementNode {
@@ -1829,7 +1830,8 @@ fn capture_inner_with_format(
         scan_notes += &format!("\nUI Tree Scan: truncated at timeout_ms={timeout_ms}");
     }
     if ia2_truncated {
-        scan_notes += "\nFirefox DOM Scan: truncated at the deadline, 5000 visits, or depth 128.";
+        scan_notes +=
+            "\nIAccessible2 Page Scan: truncated at the deadline, 5000 visits, or depth 128.";
     }
     if overran_budget && !uia_truncated {
         scan_notes += &format!(

@@ -96,7 +96,7 @@ UI accessibility tree with element ids and semantic actions.
 | max_elements | int? | null | most element lines listed, after `find` and `role`; says how many were left out |
 | timeout_ms | int | 2000 (8000 for `scope=all`) | 100-30000; soft scan budget; slow provider calls may overrun it; partial trees are marked truncated |
 | use_vision | bool | false | adds an annotated screenshot of the named window if `window` is set and `display` is omitted |
-| use_dom | bool | false | browser DOM extraction (Chrome/Edge/Firefox); requires use_ui_tree=true |
+| use_dom | bool | false | page contents of a Chromium- or Gecko-based window; its ordinary controls when no page can be read; requires use_ui_tree=true |
 | use_ui_tree | bool | true | |
 | use_annotation | bool | true | number badges on the vision image |
 | display | [int]? | null | |

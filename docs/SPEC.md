@@ -206,7 +206,7 @@ desktop
 - `interactive_nodes` と `scrollable_nodes` をサーバー状態に保持し、後続の `InvokeElement`・`Click` 等の `element_id` / `label` 解決に使う。Snapshot 未実行での参照は `"Desktop state is empty. Please call Snapshot first."` を返す。
 - 各要素は Snapshot 世代を含む `element_id`、`parent_id`、所有 HWND、その所有プロセス（PID と開始時刻）、`RuntimeId`、`AutomationId`、`ControlType`、bounds、対応 semantic actions を保持する。
 - サーバーは Snapshot を最大 16 件保持する。同じウィンドウを走査した新しい Snapshot が出ると、過去の Snapshot の `element_id` は、新しい Snapshot に同じウィンドウ・同じ所有プロセス・同じ種別・`AutomationId`・名前の要素があるときだけその要素に解決する（`RuntimeId` が一致するもの、なければ一意に一致するもの）。応答には要求された `element_id` を使う。見つからない要素と、上限を超えた最古の Snapshot の `element_id` は `stale` エラーで拒否する。
-- ブラウザ（`chrome` / `msedge` / `firefox`）で `use_dom=true` の場合、Chromium 系は UIA の `RootWebArea`、Firefox は IA2 フォールバックでページ内容を取得する。
+- ブラウザで `use_dom=true` の場合、UIA の Document 要素からページ内容を取得する。Document が無く、ウィンドウクラスが Gecko のもの（`MozillaWindowClass` / `MozillaDialogClass`）なら、IA2 フォールバックで取得する。IA2 からも画面に見えるページの要素を読めなければ、通常の UIA 要素を返す。
 - モーダルダイアログ検出時はそのウィンドウの蓄積ノードをクリアする。
 - ウィンドウ列挙は `EnumWindows` + `Progman` + `Shell_TrayWnd` を使い、現在の仮想デスクトップのみを対象とし、自サーバーのオーバーレイを除外する。
 - 子要素の走査順は文書順とする。

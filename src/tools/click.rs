@@ -123,7 +123,7 @@ pub fn click(params: ClickParams) -> Result<String, String> {
                 Ok((node, performed)) => {
                     crate::delivery::performed(&performed);
                     let provider = if node.ia2_target.is_some() {
-                        "Firefox accessibility"
+                        "IAccessible2"
                     } else {
                         "UI Automation"
                     };
