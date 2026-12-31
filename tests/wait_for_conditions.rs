@@ -165,3 +165,71 @@ fn an_unmet_condition_times_out_with_an_explanation() {
         "it overran its 1.5s timeout by too much: {elapsed:?}"
     );
 }
+
+/// A modal progress dialog whose title has no progress suffix and whose only
+/// button is Cancel must not abort WaitFor or be described as awaiting an answer.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn wait_for_waits_out_a_cancel_only_progress_dialog() {
+    use harness::mcp::{McpServer, result_text};
+    use serde_json::json;
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::channel;
+
+    let _desktop = desktop_lock();
+    let title = format!("Progress Wait {}", std::process::id());
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/progress_wait_app.ps1"
+        ))
+        .args(["-Title", &title])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start progress_wait_app");
+    let output = child.stdout.take().unwrap();
+    let (sender, lines) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(output)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = sender.send(line.trim_start_matches('\u{feff}').to_string());
+        }
+    });
+    assert_eq!(
+        lines.recv_timeout(Duration::from_secs(30)).unwrap(),
+        "shown"
+    );
+
+    let mut input = child.stdin.take().unwrap();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        writeln!(input, "start").unwrap();
+        input.flush().unwrap();
+        input
+    });
+
+    let mut server = McpServer::spawn("");
+    server.initialize();
+    let response = server.call_tool(
+        2,
+        "WaitFor",
+        json!({
+            "condition": "text_exists",
+            "text": "Transfer complete",
+            "window_name": title,
+            "timeout": 8.0,
+            "interval": 0.2,
+        }),
+    );
+    let text = result_text(&response).to_string();
+    drop(trigger.join().unwrap());
+    let _ = child.wait();
+    println!("WaitFor response:\n{text}");
+    assert_ne!(response["result"]["isError"], json!(true), "{text}");
+    assert!(text.contains("satisfied"), "{text}");
+}
