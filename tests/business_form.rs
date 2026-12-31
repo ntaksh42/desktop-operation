@@ -720,6 +720,43 @@ fn a_window_that_has_just_opened_is_read_once_it_answers() {
     assert!(!answer.contains("window messages"), "{answer}");
 }
 
+/// A Sequence continues when the step right after opening a modal dialog
+/// explicitly targets that dialog, and still stops when the next step targets
+/// the parent window or another title.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_sequence_continues_into_a_dialog_named_by_the_next_step() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("choice");
+
+    let (ok, answer, _) = session.call(
+        "Sequence",
+        json!({"steps": [
+            {"tool": "Menu", "window": app.title, "path": ["Tools", "Slowly"]},
+            {"tool": "WaitFor", "condition": "window_open", "text": "Slow window"},
+            {"tool": "Snapshot", "window": "Slow window", "role": "button"},
+        ]}),
+    );
+    assert!(ok && answer.contains("\"Ready\""), "{answer}");
+    let (ok, closed, _) = session.call("App", json!({"mode": "close", "name": "Slow window"}));
+    assert!(ok, "{closed}");
+
+    let (ok, stopped, _) = session.call(
+        "Sequence",
+        json!({"steps": [
+            {"tool": "Menu", "window": app.title, "path": ["Tools", "Slowly"]},
+            {"tool": "Snapshot", "window": app.title, "role": "button"},
+        ]}),
+    );
+    assert!(
+        !ok && stopped.contains("Stopped at step 1 of 2"),
+        "{stopped}"
+    );
+    let (ok, closed, _) = session.call("App", json!({"mode": "close", "name": "Slow window"}));
+    assert!(ok, "{closed}");
+}
+
 /// Items of one name among the controls that came up are told apart.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
