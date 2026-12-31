@@ -686,7 +686,7 @@ pub fn perform_measured(
     if identity.ia2_target.is_some() {
         if !matches!(action, ElementAction::Auto | ElementAction::Invoke) {
             return Err(format!(
-                "Firefox's accessibility fallback only supports invoking this element. {NOT_SENT}"
+                "The IAccessible2 fallback only supports invoking this element. {NOT_SENT}"
             ));
         }
         let (accessible, _) = ready_ia2_element(identity)?;

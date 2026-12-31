@@ -65,6 +65,62 @@ pub struct Ia2Result {
     pub truncated: bool,
 }
 
+impl Ia2Element {
+    pub(crate) fn is_visible(&self) -> bool {
+        !self.offscreen && self.rect.right > self.rect.left && self.rect.bottom > self.rect.top
+    }
+}
+
+impl Ia2Result {
+    /// Whether a page was read that can stand in for the window's other
+    /// controls. An empty page, or a walk cut short before one, cannot.
+    pub(crate) fn has_page(&self) -> bool {
+        self.dom_bounds.is_some() && self.elements.iter().any(Ia2Element::is_visible)
+    }
+}
+
+#[test]
+fn only_a_page_that_shows_something_replaces_the_window() {
+    let bounds = RECT {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 100,
+    };
+    let page = |offscreen, rect| Ia2Result {
+        dom_bounds: Some(bounds),
+        elements: vec![Ia2Element {
+            name: "text".into(),
+            control_type: "Text".into(),
+            rect,
+            interactive: false,
+            enabled: true,
+            offscreen,
+            focused: false,
+            target: None,
+            has_default_action: false,
+        }],
+        truncated: false,
+    };
+    assert!(page(false, bounds).has_page());
+    assert!(!page(true, bounds).has_page());
+    assert!(!page(false, RECT::default()).has_page());
+    assert!(
+        !Ia2Result {
+            dom_bounds: Some(bounds),
+            ..Default::default()
+        }
+        .has_page()
+    );
+    assert!(
+        !Ia2Result {
+            truncated: true,
+            ..Default::default()
+        }
+        .has_page()
+    );
+}
+
 fn variant_i4(value: i32) -> VARIANT {
     let mut variant = VARIANT::default();
     variant.Anonymous.Anonymous = ManuallyDrop::new(VARIANT_0_0 {
