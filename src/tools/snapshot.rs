@@ -1519,6 +1519,15 @@ fn capture_inner_with_format(
                     dom_scroll_percent = elements[index].scroll_position.vertical.unwrap_or(0.0);
                 }
             }
+            // Gecko may keep its page out of UI Automation and give it through
+            // IAccessible2 only.
+            let ia2_page = (use_dom && dom_root.is_none() && win.is_gecko())
+                .then(|| ia2::walk_firefox_with_deadline(hwnd, deadline, action_identities).ok())
+                .flatten();
+            // A window without a page, such as a mail list, keeps its controls.
+            let page_from_ia2 = ia2_page
+                .as_ref()
+                .is_some_and(|page| page.truncated || page.dom_bounds.is_some());
 
             for (element_index, el) in elements.into_iter().enumerate() {
                 if within.is_some_and(|(left, top, right, bottom)| {
@@ -1539,7 +1548,7 @@ fn capture_inner_with_format(
                     if element_index < root_index || !inside_rect(&el, &bounds) {
                         continue;
                     }
-                } else if use_dom && win.is_firefox() {
+                } else if page_from_ia2 {
                     // IAccessible2 supplies the page below.
                     continue;
                 }
@@ -1619,12 +1628,7 @@ fn capture_inner_with_format(
                 }
             }
 
-            if use_dom
-                && win.is_firefox()
-                && dom_root.is_none()
-                && let Ok(ia2_result) =
-                    ia2::walk_firefox_with_deadline(hwnd, deadline, action_identities)
-            {
+            if let Some(ia2_result) = ia2_page {
                 if ia2_result.truncated {
                     ia2_truncated = true;
                     not_read("was read only in part before the time ran out");

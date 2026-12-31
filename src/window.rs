@@ -140,9 +140,9 @@ pub struct SnapshotWindow {
     pub pid: u32,
     /// The owning executable's file name, resolved once on first use.
     ///
-    /// `is_browser` and `is_firefox` are called several times per window
-    /// inside Snapshot's scan loop; resolving the name on every call meant an
-    /// `OpenProcess` and a 32KiB allocation each time. The inner `None` is a
+    /// `is_browser` is called several times per window inside Snapshot's
+    /// scan; resolving the name on every call meant an `OpenProcess` and a
+    /// 32KiB allocation each time. The inner `None` is a
     /// resolved "the process could not be queried", distinct from the outer
     /// "not looked up yet".
     executable: OnceCell<Option<String>>,
@@ -184,8 +184,10 @@ impl SnapshotWindow {
             .is_some_and(|name| matches!(name, "chrome.exe" | "msedge.exe" | "firefox.exe"))
     }
 
-    pub fn is_firefox(&self) -> bool {
-        self.executable_name() == Some("firefox.exe")
+    /// Whether the Gecko engine draws this window. Every application built on
+    /// it registers the same class, whatever its executable is called.
+    pub fn is_gecko(&self) -> bool {
+        self.class_name == "MozillaWindowClass"
     }
 }
 
@@ -994,9 +996,9 @@ pub fn wait_for_window(
                 .map(|w| w.handle)
         };
         // A Start Menu name often adds a version or edition to the title the
-        // application shows ("KV STUDIO Ver.13" opens "KV STUDIO"), and the
-        // launcher's pid is not the application's. A window that was not
-        // there before may carry the shorter name.
+        // application shows ("Editor 2.0" opens "Editor"), and the launcher's
+        // pid is not the application's. A window that was not there before may
+        // carry the shorter name.
         let names_it = |window: &&WindowInfo| {
             let title = window.title.trim().to_lowercase();
             title.chars().count() >= 3 && name_lower.starts_with(&title)
@@ -1031,6 +1033,18 @@ pub fn wait_for_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gecko_engine_is_told_by_window_class_not_program_name() {
+        // This test's own executable stands in for a browser of another name.
+        let window = |class: &str| {
+            SnapshotWindow::new(0, String::new(), class.to_string(), std::process::id())
+        };
+        assert!(window("MozillaWindowClass").is_gecko());
+        assert!(window("MozillaWindowClass").is_browser());
+        assert!(!window("Chrome_WidgetWin_1").is_gecko());
+        assert!(!window("Notepad").is_gecko());
+    }
 
     #[test]
     fn a_reused_process_id_is_another_process() {
