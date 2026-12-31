@@ -834,11 +834,47 @@ const SETTLE: Duration = Duration::from_millis(120);
 fn matches_opening(process: u32, pid: u32, expected: Option<&str>, title: &str) -> bool {
     match expected {
         Some(name) => match window::pid_query(name) {
-            Ok(Some((id, needle))) => id == pid && title.to_lowercase().contains(needle),
-            Ok(None) => !name.is_empty() && title.to_lowercase().contains(name),
+            Ok(Some((id, needle))) => {
+                id == pid && title.to_lowercase().contains(&needle.to_lowercase())
+            }
+            Ok(None) => !name.is_empty() && title.to_lowercase().contains(&name.to_lowercase()),
             Err(_) => false,
         },
         None => process != 0 && pid == process,
+    }
+}
+
+/// Dialog target declared by the step immediately following a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NextTarget {
+    None,
+    Opened,
+    Window(String),
+}
+
+impl NextTarget {
+    fn of(step: &Step) -> Self {
+        match step {
+            Step::WaitFor(params) => awaited_window(Some(params)).map_or(Self::None, Self::Window),
+            other => match other.window().map(str::trim).filter(|w| !w.is_empty()) {
+                Some(window) if opened::is_reference(Some(window)) => Self::Opened,
+                Some(window) => Self::Window(window.to_lowercase()),
+                None => Self::None,
+            },
+        }
+    }
+
+    fn matches(&self, pid: u32, title: &str, current_window: Option<&str>) -> bool {
+        match self {
+            Self::None => false,
+            Self::Opened => true,
+            Self::Window(expected) => {
+                if current_window == Some(expected.as_str()) {
+                    return false;
+                }
+                matches_opening(0, pid, Some(expected), title)
+            }
+        }
     }
 }
 
@@ -974,6 +1010,12 @@ pub(crate) fn run_steps(
         lines.push(last);
         Err(lines.join("\n"))
     };
+    let next_targets: Vec<NextTarget> = params
+        .steps
+        .iter()
+        .skip(1)
+        .map(|spec| NextTarget::of(&spec.step))
+        .collect();
     let last_settle = params
         .steps
         .iter()
@@ -1005,6 +1047,7 @@ pub(crate) fn run_steps(
             wait_for_cell,
         } = spec;
         let awaited = awaited_window(until.as_ref());
+        let current_window = step.window().map(|w| w.trim().to_lowercase());
         // Input to a window that waits on a dialog is dropped, and the steps
         // after it would act on a screen the caller did not foresee.
         let input = step.input_target();
@@ -1277,6 +1320,10 @@ opened window {}.",
             if awaited
                 .as_ref()
                 .is_some_and(|title| matches_opening(0, shown.pid, Some(title), &shown.title))
+                || next_targets
+                    .get(index)
+                    .unwrap_or(&NextTarget::None)
+                    .matches(shown.pid, &shown.title, current_window.as_deref())
             {
                 known.insert(shown.handle);
             } else {
@@ -1486,6 +1533,42 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(awaited_window(Some(&until)).as_deref(), Some("editor"));
+    }
+
+    #[test]
+    fn next_target_matches_dialog_and_rejects_parent_or_unrelated_titles() {
+        let wait_step: Step = serde_json::from_value(serde_json::json!({
+            "tool": "WaitFor",
+            "condition": "window_open",
+            "text": "Slow window"
+        }))
+        .unwrap();
+        let next = NextTarget::of(&wait_step);
+        assert!(next.matches(42, "Slow window", Some("main")));
+        assert!(!next.matches(42, "Error", Some("main")));
+
+        let pid_step: Step = serde_json::from_value(serde_json::json!({
+            "tool": "Snapshot",
+            "window": "pid:42 Slow window"
+        }))
+        .unwrap();
+        let pid_next = NextTarget::of(&pid_step);
+        assert!(pid_next.matches(42, "Slow window", Some("main")));
+        assert!(!pid_next.matches(99, "Slow window", Some("main")));
+
+        let opened_step: Step = serde_json::from_value(serde_json::json!({
+            "tool": "Snapshot",
+            "window": "@opened"
+        }))
+        .unwrap();
+        assert!(NextTarget::of(&opened_step).matches(42, "Anything", Some("main")));
+
+        let parent_step: Step = serde_json::from_value(serde_json::json!({
+            "tool": "Snapshot",
+            "window": "Editor"
+        }))
+        .unwrap();
+        assert!(!NextTarget::of(&parent_step).matches(42, "Editor - Error", Some("editor")));
     }
 
     #[test]
