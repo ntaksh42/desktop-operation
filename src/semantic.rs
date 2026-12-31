@@ -8,7 +8,7 @@
 //! that did submits a form twice or undoes its own toggle.
 
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rmcp::schemars;
@@ -1353,6 +1353,84 @@ fn default_action(
     Ok(sent.done("press", None))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TabControlKey {
+    owner: isize,
+    pid: u32,
+    control_class: String,
+    automation_id: String,
+    parent_runtime_id: Vec<i32>,
+}
+
+const MAX_REFUSED_TABS: usize = 64;
+
+#[derive(Default)]
+struct RefusedTabs {
+    keys: Vec<TabControlKey>,
+}
+
+impl RefusedTabs {
+    fn contains(&mut self, key: &TabControlKey, alive: impl Fn(&TabControlKey) -> bool) -> bool {
+        self.keys.retain(|known| alive(known));
+        self.keys.contains(key)
+    }
+
+    fn insert(&mut self, key: TabControlKey, alive: impl Fn(&TabControlKey) -> bool) {
+        self.keys.retain(|known| alive(known));
+        self.keys.retain(|known| known != &key);
+        if self.keys.len() >= MAX_REFUSED_TABS {
+            self.keys.remove(0);
+        }
+        self.keys.push(key);
+    }
+
+    fn remove(&mut self, key: &TabControlKey) {
+        self.keys.retain(|known| known != key);
+    }
+}
+
+fn refused_tabs() -> &'static Mutex<RefusedTabs> {
+    static REFUSED_TABS: OnceLock<Mutex<RefusedTabs>> = OnceLock::new();
+    REFUSED_TABS.get_or_init(|| Mutex::new(RefusedTabs::default()))
+}
+
+fn tab_key_alive(key: &TabControlKey) -> bool {
+    window::exists(key.owner) && window::process_id(key.owner) == key.pid
+}
+
+fn tab_control_key(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    identity: &ElementNode,
+) -> Option<TabControlKey> {
+    let pid = window::process_id(identity.owner_handle);
+    if pid == 0 {
+        return None;
+    }
+    let walker = unsafe { automation.RawViewWalker() }.ok()?;
+    let parent = unsafe { walker.GetParentElement(element) }.ok()?;
+    let raw_id = unsafe { parent.GetRuntimeId() }.ok()?;
+    let parent_runtime_id = unsafe { crate::uia::runtime_id_from_safe_array(raw_id) }.ok()?;
+    if parent_runtime_id.is_empty() {
+        return None;
+    }
+    let control_class = unsafe { parent.CurrentClassName() }
+        .ok()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let automation_id = unsafe { parent.CurrentAutomationId() }
+        .ok()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    Some(TabControlKey {
+        owner: identity.owner_handle,
+        pid,
+        control_class,
+        automation_id,
+        parent_runtime_id,
+    })
+}
+
 fn select(
     automation: &IUIAutomation,
     element: &IUIAutomationElement,
@@ -1365,6 +1443,28 @@ fn select(
     let is_radio = identity.control_type == "radiobutton";
     if (add || is_radio) && selected() == Ok(true) {
         return Ok(already("select", "selected"));
+    }
+    let is_tab = identity.control_type == "tabitem";
+    let tab_key = (is_tab && !add)
+        .then(|| tab_control_key(automation, element, identity))
+        .flatten();
+    if let Some(key) = &tab_key
+        && refused_tabs()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key, tab_key_alive)
+    {
+        if selected() == Ok(true) {
+            return Ok(already("select", "selected"));
+        }
+        let result = click_tab(element, identity, &selected);
+        if result.is_err() {
+            refused_tabs()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(key);
+        }
+        return result;
     }
     // UI Automation changes the selection of a Win32 list box, combo box or tab
     // control without the application hearing of it.
@@ -1405,11 +1505,19 @@ fn select(
                 Err(error) => {
                     // Some tab controls refuse UI Automation's selection and
                     // take only a click on the tab, and show a click at once.
-                    let is_tab = identity.control_type == "tabitem";
                     let settle = if is_tab { TAB_SETTLE } else { VERIFY_TIMEOUT };
                     let refused = refused_if_unselected(error, &selected, identity, settle);
                     if is_tab && refused.contains(NO_UIA_ROUTE) {
-                        return click_tab(element, identity, &selected);
+                        let result = click_tab(element, identity, &selected);
+                        if result.is_ok()
+                            && let Some(key) = tab_key
+                        {
+                            refused_tabs()
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(key, tab_key_alive);
+                        }
+                        return result;
                     }
                     return Err(refused);
                 }
@@ -3133,6 +3241,51 @@ mod tests {
         assert!(!has_no_uia_route(&format!(
             "The window at (1,2) is not responding. {NOT_SENT}"
         )));
+    }
+
+    #[test]
+    fn refused_tabs_match_only_the_same_live_control() {
+        let key = |owner, pid, class: &str, id: &str, runtime_id: Vec<i32>| TabControlKey {
+            owner,
+            pid,
+            control_class: class.to_string(),
+            automation_id: id.to_string(),
+            parent_runtime_id: runtime_id,
+        };
+        let mut cache = RefusedTabs::default();
+        let tab = key(10, 100, "SysTabControl32", "tabs", vec![42, 10]);
+        cache.insert(tab.clone(), |_| true);
+        assert!(cache.contains(&tab, |_| true));
+        assert!(!cache.contains(
+            &key(10, 200, "SysTabControl32", "tabs", vec![42, 10]),
+            |_| true
+        ));
+        assert!(!cache.contains(&key(10, 100, "OtherTab", "tabs", vec![42, 10]), |_| true));
+        assert!(!cache.contains(
+            &key(10, 100, "SysTabControl32", "tabs", vec![42, 11]),
+            |_| true
+        ));
+        assert!(!cache.contains(&tab, |_| false));
+        cache.insert(tab.clone(), |_| true);
+        cache.remove(&tab);
+        assert!(!cache.contains(&tab, |_| true));
+        for index in 0..MAX_REFUSED_TABS + 2 {
+            cache.insert(
+                key(index as isize, 100, "Tab", "", vec![42, index as i32]),
+                |_| true,
+            );
+        }
+        assert!(!cache.contains(&key(0, 100, "Tab", "", vec![42, 0]), |_| true));
+        assert!(cache.contains(
+            &key(
+                (MAX_REFUSED_TABS + 1) as isize,
+                100,
+                "Tab",
+                "",
+                vec![42, (MAX_REFUSED_TABS + 1) as i32],
+            ),
+            |_| true,
+        ));
     }
 
     #[test]
