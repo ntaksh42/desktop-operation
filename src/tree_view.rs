@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
 
 use crate::remote_buffer::RemoteBuffer;
-use crate::win32_tree::{class_name, send};
+use crate::win32_tree::{MESSAGE_TIMEOUT_MS, class_name, send, send_with_timeout};
 
 const TVM_EXPAND: u32 = 0x1102;
 const TVM_GETITEMRECT: u32 = 0x1104;
@@ -83,7 +83,11 @@ pub(crate) fn select_item(tree: HWND, item: isize) -> Result<(), String> {
 }
 
 pub(crate) fn selected_item(tree: HWND) -> Option<isize> {
-    send(tree, TVM_GETNEXTITEM, TVGN_CARET, 0).map(|item| item as isize)
+    selected_item_with_timeout(tree, MESSAGE_TIMEOUT_MS)
+}
+
+pub(crate) fn selected_item_with_timeout(tree: HWND, timeout_ms: u32) -> Option<isize> {
+    send_with_timeout(tree, TVM_GETNEXTITEM, TVGN_CARET, 0, timeout_ms).map(|item| item as isize)
 }
 
 /// Expands or collapses `item`.

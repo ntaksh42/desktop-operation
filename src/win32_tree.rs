@@ -265,7 +265,7 @@ fn row_places(grid: RECT, told: Vec<Option<RECT>>) -> Vec<(RECT, Vec<&'static st
 }
 
 /// How long one control gets to answer a message.
-const MESSAGE_TIMEOUT_MS: u32 = 500;
+pub(crate) const MESSAGE_TIMEOUT_MS: u32 = 500;
 
 /// Longest text read from one control.
 const MAX_TEXT_CHARS: usize = 1024;
@@ -340,6 +340,16 @@ fn style(window: HWND) -> i32 {
 }
 
 pub(crate) fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    send_with_timeout(window, message, wparam, lparam, MESSAGE_TIMEOUT_MS)
+}
+
+pub(crate) fn send_with_timeout(
+    window: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    timeout_ms: u32,
+) -> Option<usize> {
     let mut result = 0usize;
     let answered = unsafe {
         SendMessageTimeoutW(
@@ -348,7 +358,7 @@ pub(crate) fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> 
             WPARAM(wparam),
             LPARAM(lparam),
             SMTO_ABORTIFHUNG,
-            MESSAGE_TIMEOUT_MS,
+            timeout_ms,
             Some(&mut result),
         )
     };
