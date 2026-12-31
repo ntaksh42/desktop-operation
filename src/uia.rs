@@ -384,6 +384,7 @@ pub(crate) fn build_cache_request(
         for property in [
             UIA_NamePropertyId,
             UIA_ControlTypePropertyId,
+            UIA_RuntimeIdPropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
@@ -600,12 +601,46 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
     }
 }
 
-/// The runtime id of `element`, or an empty one when it has none.
+/// Reads the cached `RuntimeId` property without destroying the VARIANT's
+/// SAFEARRAY, falling back to `GetRuntimeId` when absent.
 unsafe fn runtime_id_of(element: &IUIAutomationElement) -> Vec<i32> {
-    unsafe { element.GetRuntimeId() }
-        .ok()
-        .and_then(|array| unsafe { runtime_id_from_safe_array(array) }.ok())
-        .unwrap_or_default()
+    unsafe {
+        if let Ok(value) = element.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) {
+            let raw = &value.Anonymous.Anonymous;
+            if raw.vt == VT_ARRAY | VT_I4 {
+                let array = raw.Anonymous.parray;
+                if let Ok(values) = borrow_i32_safe_array(array) {
+                    return values;
+                }
+            }
+        }
+        element
+            .GetRuntimeId()
+            .ok()
+            .and_then(|array| runtime_id_from_safe_array(array).ok())
+            .unwrap_or_default()
+    }
+}
+
+unsafe fn borrow_i32_safe_array(
+    array: *mut windows::Win32::System::Com::SAFEARRAY,
+) -> WinResult<Vec<i32>> {
+    unsafe {
+        if array.is_null() {
+            return Ok(Vec::new());
+        }
+        let lower = SafeArrayGetLBound(array, 1)?;
+        let upper = SafeArrayGetUBound(array, 1)?;
+        if upper < lower {
+            return Ok(Vec::new());
+        }
+        let mut data = std::ptr::null_mut();
+        SafeArrayAccessData(array, &mut data)?;
+        let values =
+            std::slice::from_raw_parts(data.cast::<i32>(), (upper - lower + 1) as usize).to_vec();
+        SafeArrayUnaccessData(array)?;
+        Ok(values)
+    }
 }
 
 unsafe fn read_action_details(
@@ -903,7 +938,10 @@ pub(crate) fn walk_window_by_level(
         // Each element is asked for its children, so it needs a live reference.
         cache.SetAutomationElementMode(AutomationElementMode_Full)?;
         let root = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
-        *lock(&progress.root) = Some(read_element(&root, mode));
+        let root_raw = read_element(&root, mode);
+        let root_runtime_id = root_raw.runtime_id.clone();
+        let root_control_type = root_raw.control_type;
+        *lock(&progress.root) = Some(root_raw);
         let pid = crate::window::process_id(hwnd.0 as isize);
         let walker = automation.RawViewWalker()?;
         let walk = Level {
@@ -924,16 +962,18 @@ pub(crate) fn walk_window_by_level(
             progress,
         };
         let complete = match part {
-            None => walk.collect_children(&root, None),
+            None => walk.collect_children(&root, None, root_runtime_id, root_control_type),
             Some(part) => match part_element(automation, part) {
                 Ok(element) => {
                     let element = element.BuildUpdatedCache(&cache)?;
                     let raw = read_element(&element, mode);
+                    let runtime_id = raw.runtime_id.clone();
+                    let control_type = raw.control_type;
                     let parent = is_listed(&element, raw.control_type, include_text).then(|| {
                         lock(&progress.elements).push(raw);
                         0
                     });
-                    walk.collect_children(&element, parent)
+                    walk.collect_children(&element, parent, runtime_id, control_type)
                 }
                 Err(error) => {
                     *lock(&progress.missing) = Some(error);
@@ -997,24 +1037,23 @@ impl Level<'_> {
         &self,
         element: &IUIAutomationElement,
         parent_index: Option<usize>,
+        runtime_id: Vec<i32>,
+        control_type: i32,
     ) -> bool {
         if std::time::Instant::now() >= self.deadline {
             return false;
         }
-        unsafe {
-            let runtime_id = runtime_id_of(element);
-            if !runtime_id.is_empty() && self.unanswered.contains(&runtime_id) {
-                return true;
-            }
-            // An element some toolkit gives as inside of itself has no end.
-            if !runtime_id.is_empty() && self.path.borrow().contains(&runtime_id) {
-                return true;
-            }
-            self.path.borrow_mut().push(runtime_id.clone());
-            let complete = self.collect_answered(element, parent_index, runtime_id);
-            self.path.borrow_mut().pop();
-            complete
+        if !runtime_id.is_empty() && self.unanswered.contains(&runtime_id) {
+            return true;
         }
+        // An element some toolkit gives as inside of itself has no end.
+        if !runtime_id.is_empty() && self.path.borrow().contains(&runtime_id) {
+            return true;
+        }
+        self.path.borrow_mut().push(runtime_id.clone());
+        let complete = self.collect_answered(element, parent_index, runtime_id, control_type);
+        self.path.borrow_mut().pop();
+        complete
     }
 
     /// Whether `child` is a window that has nothing to do with the one read.
@@ -1159,6 +1198,7 @@ impl Level<'_> {
         element: &IUIAutomationElement,
         parent_index: Option<usize>,
         runtime_id: Vec<i32>,
+        control_type: i32,
     ) -> bool {
         unsafe {
             *lock(&self.progress.asking) = Some(runtime_id);
@@ -1178,9 +1218,7 @@ impl Level<'_> {
             // A list holds its items whether they are scrolled into view or
             // not, and the ones out of view are not shown to the caller.
             // Asking for those on screen only spares reading the rest.
-            let holds_items = element
-                .CachedControlType()
-                .is_ok_and(|kind| ITEM_CONTAINER_TYPES.contains(&kind.0));
+            let holds_items = ITEM_CONTAINER_TYPES.contains(&control_type);
             let condition = if holds_items {
                 self.shown
             } else {
@@ -1226,6 +1264,8 @@ impl Level<'_> {
             // `list_view::name_rows`).
             let list_view_row = raw.control_type == UIA_ListItemControlTypeId.0
                 && crate::list_view::row_of(&raw.automation_id).is_some();
+            let runtime_id = raw.runtime_id.clone();
+            let control_type = raw.control_type;
             let child_parent = if is_listed(child, raw.control_type, self.include_text) {
                 raw.parent_index = parent_index;
                 let mut elements = lock(&self.progress.elements);
@@ -1234,7 +1274,9 @@ impl Level<'_> {
             } else {
                 parent_index
             };
-            hidden || list_view_row || self.collect_children(child, child_parent)
+            hidden
+                || list_view_row
+                || self.collect_children(child, child_parent, runtime_id, control_type)
         }
     }
 }
