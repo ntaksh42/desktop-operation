@@ -172,12 +172,9 @@ impl SnapshotWindow {
     /// on the same engine (VS Code, Slack, Discord) — all of which expose
     /// their page through the same Document root. Matching on the class
     /// instead of an executable allowlist keeps Electron working without
-    /// naming each app. Firefox uses its own class and is listed explicitly.
+    /// naming each app. Gecko has classes of its own.
     pub fn is_browser(&self) -> bool {
-        if matches!(
-            self.class_name.as_str(),
-            "Chrome_WidgetWin_1" | "MozillaWindowClass"
-        ) {
+        if self.class_name == "Chrome_WidgetWin_1" || self.is_gecko() {
             return true;
         }
         self.executable_name()
@@ -185,9 +182,13 @@ impl SnapshotWindow {
     }
 
     /// Whether the Gecko engine draws this window. Every application built on
-    /// it registers the same class, whatever its executable is called.
+    /// it registers these classes, for its windows and its dialogs, whatever
+    /// its executable is called.
     pub fn is_gecko(&self) -> bool {
-        self.class_name == "MozillaWindowClass"
+        matches!(
+            self.class_name.as_str(),
+            "MozillaWindowClass" | "MozillaDialogClass"
+        )
     }
 }
 
@@ -1040,8 +1041,10 @@ mod tests {
         let window = |class: &str| {
             SnapshotWindow::new(0, String::new(), class.to_string(), std::process::id())
         };
-        assert!(window("MozillaWindowClass").is_gecko());
-        assert!(window("MozillaWindowClass").is_browser());
+        for class in ["MozillaWindowClass", "MozillaDialogClass"] {
+            assert!(window(class).is_gecko());
+            assert!(window(class).is_browser());
+        }
         assert!(!window("Chrome_WidgetWin_1").is_gecko());
         assert!(!window("Notepad").is_gecko());
     }
