@@ -32,71 +32,11 @@ pub(super) fn unread_areas_of(
         return Vec::new();
     }
     let mut taken = vec![false; columns * rows];
-    let inside = |outer: &windows::Win32::Foundation::RECT,
-                  inner: &windows::Win32::Foundation::RECT| {
-        let (x, y) = (
-            inner.left + (inner.right - inner.left) / 2,
-            inner.top + (inner.bottom - inner.top) / 2,
-        );
-        (outer.left..outer.right).contains(&x) && (outer.top..outer.bottom).contains(&y)
-    };
-    // Scroll bars, their buttons along the edge, and column headings frame
-    // what a container shows rather than show it.
-    let frame_part = |container: &uia::RawElement, part: &uia::RawElement| {
-        use windows::Win32::UI::Accessibility::{
-            UIA_ButtonControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
-            UIA_ScrollBarControlTypeId, UIA_ThumbControlTypeId,
-        };
-        const EDGE: i32 = 24;
-        let (outer, inner) = (container.rect, part.rect);
-        let at_edge = inner.left - outer.left < EDGE
-            || outer.right - inner.right < EDGE
-            || inner.top - outer.top < EDGE
-            || outer.bottom - inner.bottom < EDGE;
-        [
-            UIA_ScrollBarControlTypeId,
-            UIA_ThumbControlTypeId,
-            UIA_HeaderControlTypeId,
-            UIA_HeaderItemControlTypeId,
-        ]
-        .iter()
-        .any(|kind| kind.0 == part.control_type)
-            || part.control_type == UIA_ButtonControlTypeId.0 && at_edge
-    };
-    // A container (a pane, a grid, a list) that shows UI Automation nothing
-    // inside it is where an application draws what it shows itself.
-    let empty_container = |element: &uia::RawElement| {
-        use windows::Win32::UI::Accessibility::{
-            UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_GroupControlTypeId,
-            UIA_ListControlTypeId, UIA_PaneControlTypeId, UIA_TableControlTypeId,
-            UIA_TreeControlTypeId,
-        };
-        [
-            UIA_PaneControlTypeId,
-            UIA_TableControlTypeId,
-            UIA_DataGridControlTypeId,
-            UIA_ListControlTypeId,
-            UIA_TreeControlTypeId,
-            UIA_GroupControlTypeId,
-            UIA_CustomControlTypeId,
-        ]
-        .iter()
-        .any(|kind| kind.0 == element.control_type)
-            && !elements.iter().any(|other| {
-                !std::ptr::eq(other, element)
-                    && !other.is_offscreen
-                    && !frame_part(element, other)
-                    && other.control_type != uia::WINDOW_CONTROL_TYPE
-                    && (other.rect.right - other.rect.left) * (other.rect.bottom - other.rect.top)
-                        < (element.rect.right - element.rect.left)
-                            * (element.rect.bottom - element.rect.top)
-                    && inside(&element.rect, &other.rect)
-            })
-    };
-    for element in elements {
+    let empty_flags = empty_containers(elements);
+    for (index, element) in elements.iter().enumerate() {
         let rect = element.rect;
         if element.is_offscreen
-            || empty_container(element)
+            || empty_flags[index]
             || element.control_type == uia::WINDOW_CONTROL_TYPE
             || rect.right <= rect.left
             || rect.bottom <= rect.top
@@ -218,4 +158,139 @@ pub(super) fn largest_free_rectangle(
         }
     }
     best.filter(|(_, _, wide, high)| wide * high > 0)
+}
+
+/// Marks container elements that hold no visible, non-frame element inside them.
+/// Sorts candidate centers by X so each container only checks overlapping X ranges.
+fn empty_containers(elements: &[uia::RawElement]) -> Vec<bool> {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+        UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+        UIA_ListControlTypeId, UIA_PaneControlTypeId, UIA_ScrollBarControlTypeId,
+        UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TreeControlTypeId,
+    };
+    let is_container = |control_type: i32| {
+        [
+            UIA_PaneControlTypeId.0,
+            UIA_TableControlTypeId.0,
+            UIA_DataGridControlTypeId.0,
+            UIA_ListControlTypeId.0,
+            UIA_TreeControlTypeId.0,
+            UIA_GroupControlTypeId.0,
+            UIA_CustomControlTypeId.0,
+        ]
+        .contains(&control_type)
+    };
+    let area = |rect: &windows::Win32::Foundation::RECT| {
+        i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top)
+    };
+    let frame_part = |container: &uia::RawElement, part: &uia::RawElement| {
+        const EDGE: i32 = 24;
+        let (outer, inner) = (container.rect, part.rect);
+        let at_edge = inner.left - outer.left < EDGE
+            || outer.right - inner.right < EDGE
+            || inner.top - outer.top < EDGE
+            || outer.bottom - inner.bottom < EDGE;
+        [
+            UIA_ScrollBarControlTypeId.0,
+            UIA_ThumbControlTypeId.0,
+            UIA_HeaderControlTypeId.0,
+            UIA_HeaderItemControlTypeId.0,
+        ]
+        .contains(&part.control_type)
+            || (part.control_type == UIA_ButtonControlTypeId.0 && at_edge)
+    };
+    let mut candidates: Vec<(i32, i32, i64, usize)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, other)| !other.is_offscreen && other.control_type != uia::WINDOW_CONTROL_TYPE)
+        .map(|(index, other)| {
+            let rect = other.rect;
+            (
+                rect.left + (rect.right - rect.left) / 2,
+                rect.top + (rect.bottom - rect.top) / 2,
+                area(&rect),
+                index,
+            )
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(cx, _, _, _)| cx);
+
+    elements
+        .iter()
+        .enumerate()
+        .map(|(index, element)| {
+            if element.is_offscreen || !is_container(element.control_type) {
+                return false;
+            }
+            let outer = element.rect;
+            let outer_area = area(&outer);
+            let start = candidates.partition_point(|&(cx, _, _, _)| cx < outer.left);
+            let has_child = candidates[start..]
+                .iter()
+                .take_while(|&&(cx, _, _, _)| cx < outer.right)
+                .any(|&(_, cy, inner_area, other_index)| {
+                    other_index != index
+                        && (outer.top..outer.bottom).contains(&cy)
+                        && inner_area < outer_area
+                        && !frame_part(element, &elements[other_index])
+                });
+            !has_child
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_ScrollBarControlTypeId,
+    };
+
+    fn el(control_type: i32, rect: (i32, i32, i32, i32), is_offscreen: bool) -> uia::RawElement {
+        uia::RawElement {
+            parent_index: None,
+            runtime_id: Vec::new(),
+            supported_actions: Vec::new(),
+            control_type,
+            name: String::new(),
+            automation_id: String::new(),
+            rect: RECT {
+                left: rect.0,
+                top: rect.1,
+                right: rect.2,
+                bottom: rect.3,
+            },
+            is_enabled: true,
+            is_offscreen,
+            has_keyboard_focus: false,
+            is_modal: false,
+            is_scrollable: false,
+            scroll_position: state::ScrollPosition::default(),
+            clickable_point: None,
+            value: String::new(),
+            states: Vec::new(),
+            native_window: None,
+            list_view: None,
+        }
+    }
+
+    #[test]
+    fn empty_containers_ignores_frame_and_offscreen_children() {
+        let elements = vec![
+            // Empty pane with only a scrollbar and an edge button.
+            el(UIA_PaneControlTypeId.0, (0, 0, 200, 200), false),
+            el(UIA_ScrollBarControlTypeId.0, (180, 0, 200, 200), false),
+            el(UIA_ButtonControlTypeId.0, (180, 0, 200, 20), false),
+            // Pane with a real centered button.
+            el(UIA_PaneControlTypeId.0, (300, 0, 500, 200), false),
+            el(UIA_ButtonControlTypeId.0, (360, 80, 440, 120), false),
+            // Pane with only an offscreen button.
+            el(UIA_PaneControlTypeId.0, (600, 0, 800, 200), false),
+            el(UIA_ButtonControlTypeId.0, (660, 80, 740, 120), true),
+        ];
+        let flags = empty_containers(&elements);
+        assert_eq!(flags, vec![true, false, false, false, false, true, false]);
+    }
 }
