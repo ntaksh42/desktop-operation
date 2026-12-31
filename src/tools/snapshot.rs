@@ -603,6 +603,11 @@ pub(crate) fn retain_observation(result: SnapshotResult) {
     retain(result, state::set_observed_state);
 }
 
+/// Keeps a popup capture's IDs without replacing the window a follow-up targets.
+pub(crate) fn retain_popup_observation(result: SnapshotResult) {
+    retain(result, state::set_popup_observation);
+}
+
 fn retain(result: SnapshotResult, publish_state: fn(state::DesktopState)) -> SnapshotOutput {
     // Controls of kinds window messages cannot read have no id in any read,
     // so they make no window partly read.
