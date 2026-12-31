@@ -142,6 +142,18 @@ elseif ($Scene -eq 'hiding') {
     $ok = New-Object System.Windows.Forms.Button
     $ok.Text = 'OK'
     $editor.Controls.Add($ok)
+    $check = New-Object System.Windows.Forms.Button
+    $check.Text = 'Check'
+    $check.Top = 40
+    $editor.Controls.Add($check)
+    # Stays open while it says what is wrong with the entry.
+    $check.Add_Click({ [void][System.Windows.Forms.MessageBox]::Show($editor, 'Line 1 is not valid.', 'Not valid') })
+    $preview = New-Object System.Windows.Forms.Button
+    $preview.Text = 'Preview'
+    $preview.Top = 70
+    $editor.Controls.Add($preview)
+    # Stays open while another window shows how far the work is.
+    $preview.Add_Click({ $working.Show($form); $done.Start() })
     $script:working = New-Object System.Windows.Forms.Form
     $working.StartPosition = 'Manual'
     $working.SetBounds(300, 300, 300, 100)
