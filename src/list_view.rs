@@ -13,7 +13,7 @@ use windows::core::BOOL;
 
 use crate::remote_buffer::RemoteBuffer;
 use crate::uia::{MAX_VALUE_CHARS, RawElement};
-use crate::win32_tree::{class_name, rect_of, send};
+use crate::win32_tree::{MESSAGE_TIMEOUT_MS, class_name, rect_of, send, send_with_timeout};
 
 const LVM_GETITEMCOUNT: u32 = 0x1004;
 const LVM_GETHEADER: u32 = 0x101F;
@@ -425,8 +425,22 @@ pub(crate) fn reveal_named_row(lists: &[isize], name: &str) -> Option<(isize, us
 /// Whether row `row` of the list view `list` is selected, `None` when it does
 /// not answer.
 pub(crate) fn is_row_selected(list: HWND, row: usize) -> Option<bool> {
-    send(list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize)
-        .map(|state| state as u32 & LVIS_SELECTED != 0)
+    is_row_selected_with_timeout(list, row, MESSAGE_TIMEOUT_MS)
+}
+
+pub(crate) fn is_row_selected_with_timeout(
+    list: HWND,
+    row: usize,
+    timeout_ms: u32,
+) -> Option<bool> {
+    send_with_timeout(
+        list,
+        LVM_GETITEMSTATE,
+        row,
+        LVIS_SELECTED as isize,
+        timeout_ms,
+    )
+    .map(|state| state as u32 & LVIS_SELECTED != 0)
 }
 
 /// Whether the box of row `row` is checked, in a list view that shows boxes.

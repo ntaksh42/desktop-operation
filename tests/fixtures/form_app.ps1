@@ -109,6 +109,14 @@ elseif ($Scene -eq 'parts') {
     $list.HideSelection = $false
     [void]$list.Columns.Add('Part', 180)
     foreach ($name in 'part one', 'part two', 'part late') { [void]$list.Items.Add($name) }
+    $script:lateSelected = $false
+    $list.Add_SelectedIndexChanged({
+            $script:lateSelected = $false
+            if ($list.SelectedItems.Count -and $list.SelectedItems[0].Text -eq 'part late') {
+                [System.Threading.Thread]::Sleep(60)
+                $script:lateSelected = $true
+            }
+        })
     $script:asking = New-Object System.Windows.Forms.Timer
     $asking.Interval = 200
     $asking.Add_Tick({ $asking.Stop(); [void][System.Windows.Forms.MessageBox]::Show($form, 'It does not fit there.', 'Parts') })
@@ -120,7 +128,10 @@ elseif ($Scene -eq 'parts') {
         })
     # Raised by the list itself; DoubleClick asks where the real cursor is.
     $list.Add_ItemActivate({
-            if ($list.SelectedItems.Count -and $list.SelectedItems[0].Text -eq 'part late') { $asking.Start(); return }
+            if ($list.SelectedItems.Count -and $list.SelectedItems[0].Text -eq 'part late') {
+                if ($script:lateSelected) { $asking.Start() }
+                return
+            }
             $script:presses++
             if ($script:presses -eq 1) {
                 $list.SelectedItems.Clear()

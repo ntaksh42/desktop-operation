@@ -794,6 +794,31 @@ fn a_dialog_that_follows_a_double_click_is_waited_for() {
     assert!(answer.contains("does not fit there"), "{answer}");
 }
 
+/// Measures dispatch with an explicit window wait so capturing a picture
+/// cannot consume the time budget for the selection check.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_double_click_dispatches_as_soon_as_the_native_row_is_selected() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("parts");
+    let (ok, answer, _) = session.call(
+        "InvokeElement",
+        json!({
+            "window": app.title, "find": "part late", "role": "listitem", "action": "double_click",
+            "wait_for_window": "Parts",
+        }),
+    );
+    assert!(ok && answer.contains("delivered_verified"), "{answer}");
+    assert!(answer.contains("does not fit there"), "{answer}");
+    let delivery_ms: u64 = answer
+        .split_once("delivery=")
+        .and_then(|(_, rest)| rest.split_once(','))
+        .and_then(|(value, _)| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing delivery timing: {answer}"));
+    assert!(delivery_ms < 300, "{answer}");
+}
+
 /// A list is read for the rows it shows, however many it has.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]

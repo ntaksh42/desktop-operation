@@ -937,7 +937,9 @@ fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, St
             let change = crate::tree_view::selected_item(tree) != Some(item);
             if change {
                 crate::tree_view::select_item(tree, item).map_err(refuse)?;
-                std::thread::sleep(SELECTION_SETTLE);
+                wait_for_native_selection(|timeout_ms| {
+                    crate::tree_view::selected_item_with_timeout(tree, timeout_ms) == Some(item)
+                });
             }
             Ok(Some(change))
         }
@@ -945,7 +947,10 @@ fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, St
             let change = crate::list_view::is_row_selected(list, row) != Some(true);
             if change {
                 crate::list_view::select_row(list, row).map_err(refuse)?;
-                std::thread::sleep(SELECTION_SETTLE);
+                wait_for_native_selection(|timeout_ms| {
+                    crate::list_view::is_row_selected_with_timeout(list, row, timeout_ms)
+                        == Some(true)
+                });
             }
             Ok(Some(change))
         }
@@ -953,6 +958,8 @@ fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, St
             let change = crate::item_list::is_selected(control, index) != Some(true);
             if change {
                 perform_listed_item(identity, control, index, ElementAction::Select)?;
+                // Some selection notifications are posted. The control's
+                // state can change before the app handles the notification.
                 std::thread::sleep(SELECTION_SETTLE);
             }
             Ok(Some(change))
@@ -963,6 +970,21 @@ fn select_before_double_click(identity: &ElementNode) -> Result<Option<bool>, St
             let element = ready_element(&automation, identity)?;
             select_item_before_double_click(&element, identity)
         }
+    }
+}
+
+/// The standard tree and list view report selection changes synchronously.
+/// A synchronous read confirms that the control answers and kept the selection.
+/// Both the read and the pause between attempts fit within the wait budget.
+fn wait_for_native_selection(mut selected: impl FnMut(u32) -> bool) {
+    let deadline = Instant::now() + SELECTION_SETTLE;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.min(POLL_INTERVAL).as_millis() as u32;
+        if timeout_ms == 0 || selected(timeout_ms) {
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
