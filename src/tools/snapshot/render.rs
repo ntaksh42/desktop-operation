@@ -150,10 +150,11 @@ pub(crate) fn control_line(node: &state::ElementNode) -> String {
 
 pub(super) fn format_informative_line(node: &state::ElementNode) -> String {
     format!(
-        "{} {} \"{}\"{}",
+        "{} {} \"{}\"{}{}",
         place(node),
         node.control_type,
         display_name(&node.name),
+        setting(node),
         disabled_mark(node)
     )
 }
