@@ -2433,8 +2433,9 @@ mod tests {
                 None
             ),
             "Matches: 1
+No name matches; listed items matched automation_id or value only.
 window \"Calc\"
-  id=7 button \"Equals\" #equalButton (1,2) [covered]"
+  id=7 button \"Equals\" #equalButton (1,2) [covered] [matched automation_id]"
         );
     }
 
