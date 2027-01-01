@@ -453,6 +453,39 @@ public static class Progress {
     $press.Text = 'Done'
     $form.Add_Shown({ [Progress]::Show("Working $PID") })
 }
+elseif ($Scene -in 'table', 'spokentable') {
+    # A table with far more rows than it shows, above other controls. As
+    # 'table' it is described the way applications without the newer
+    # accessibility support do.
+    if ($Scene -eq 'table') {
+        foreach ($level in '', '.2', '.3') {
+            [AppContext]::SetSwitch("Switch.UseLegacyAccessibilityFeatures$level", $true)
+        }
+    }
+    $grid = Add-Control DataGridView 'grid' (20, 20, 640, 300)
+    $grid.AllowUserToAddRows = $false
+    foreach ($column in 'Name', 'Amount', 'Place', 'Note') { [void]$grid.Columns.Add($column, $column) }
+    foreach ($number in 1..2000) {
+        [void]$grid.Rows.Add([object[]]("name $number", "$number", "place $number", "note $number"))
+    }
+    $grid.Add_CellValueChanged({ param($from, $at) & $say "cell $($at.RowIndex) $($at.ColumnIndex) $($grid.Rows[$at.RowIndex].Cells[$at.ColumnIndex].Value)" })
+    $below = Add-Control CheckedListBox 'below' (20, 340, 200, 60)
+    [void]$below.Items.Add('Below the table')
+    $below.Add_ItemCheck({ & $say "below $($_.NewValue)" })
+    $asked['middle'] = { $grid.FirstDisplayedScrollingRowIndex = 1000; & $say 'in the middle' }
+}
+elseif ($Scene -eq 'pattern') {
+    # A field that fits what is typed into a pattern and keeps it itself, and
+    # one with a length limit of its own.
+    $code = Add-Control MaskedTextBox 'code' (20, 20, 200, 24)
+    $code.AccessibleName = 'Code'
+    $code.Mask = '000-0000'
+    $short = Add-Control TextBox 'short' (20, 60, 200, 24)
+    $short.AccessibleName = 'Short'
+    $short.MaxLength = 5
+    $asked['code'] = { & $say "code $($code.Text)" }
+    $asked['short'] = { & $say "short $($short.Text)" }
+}
 
 $asked['number'] = { & $say "is $($number.Value)" }
 $asked['hang'] = { & $say 'hanging'; [System.Threading.Thread]::Sleep(8000); & $say 'awake' }
