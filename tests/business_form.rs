@@ -914,6 +914,38 @@ fn a_point_is_pressed_in_the_window_named_for_it() {
     assert!(answer.contains("outside the window"), "{answer}");
 }
 
+/// A background right-click that opens a context menu lists its items and ids;
+/// a click with no visible effect stays delivered_unverified.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_background_click_reports_an_opened_menu_and_its_item_ids() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("canvas");
+    let at = json!([300, 350]);
+
+    let (ok, answer, _) = session.call(
+        "Click",
+        json!({"window": app.title, "loc": at, "button": "right"}),
+    );
+    assert!(ok, "{answer}");
+    assert!(
+        answer.contains("Copy item") && answer.contains("Delete item") && answer.contains("id="),
+        "expected menu items with ids: {answer}"
+    );
+    let copy_id = id_of(&answer, "\"Copy item\"");
+    let (ok, chosen, _) = session.call("InvokeElement", json!({"element_id": copy_id}));
+    assert!(ok, "{chosen}");
+    app.says("menu copy");
+
+    let (ok, idle, _) = session.call("Click", json!({"window": app.title, "loc": [700, 500]}));
+    assert!(
+        ok && idle.contains("delivered_unverified")
+            && idle.contains("No window, menu, or visible change"),
+        "{idle}"
+    );
+}
+
 /// Custom-drawn areas accept background Scroll, Type and MultiEdit with
 /// window + loc, and refuse points outside the named window.
 #[test]

@@ -259,13 +259,19 @@ fn posted_click(
         .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
     crate::badge::set_target(host);
     crate::delivery::attempt_instead();
-    crate::native::post_click(host, x, y, posted)?;
-    std::thread::sleep(input_sim::input_settle_delay());
-    crate::delivery::observed(false);
+    let (confirmed, observation) = super::invoke_element::observe_posted_click(host, || {
+        crate::native::post_click(host, x, y, posted).map(|_| ())
+    })?;
+    crate::delivery::observed(confirmed);
     Ok(format!(
         "Single {} click posted at ({x},{y}) to the window there, without the mouse \
-         (background mode). Look before repeating it.",
-        button.label()
+         (background mode).{observation}{}",
+        button.label(),
+        if confirmed {
+            ""
+        } else {
+            " Look before repeating it."
+        }
     ))
 }
 
