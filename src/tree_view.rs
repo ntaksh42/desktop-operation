@@ -113,6 +113,16 @@ pub(crate) fn item_rect(tree: HWND, item: isize) -> Option<RECT> {
     Remote::open(tree)?.item_rect(tree, item)
 }
 
+/// Whether an item rectangle in client coordinates overlaps the tree's visible client area.
+fn item_rect_visible(item: &RECT, client: &RECT) -> bool {
+    item.right > item.left
+        && item.bottom > item.top
+        && item.right > client.left
+        && item.left < client.right
+        && item.bottom > client.top
+        && item.top < client.bottom
+}
+
 /// What `TVM_GETITEMW` tells of one item.
 struct ReadItem {
     text: String,
@@ -197,14 +207,27 @@ impl Remote {
         let mut bytes = [0u8; 16];
         self.0.read(0, &mut bytes)?;
         let value = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let local = RECT {
+            left: value(0),
+            top: value(4),
+            right: value(8),
+            bottom: value(12),
+        };
+        let mut client = RECT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(tree, &mut client) }
+            .is_err()
+            || !item_rect_visible(&local, &client)
+        {
+            return None;
+        }
         let mut corners = [
             POINT {
-                x: value(0),
-                y: value(4),
+                x: local.left,
+                y: local.top,
             },
             POINT {
-                x: value(8),
-                y: value(12),
+                x: local.right,
+                y: local.bottom,
             },
         ];
         unsafe {
@@ -276,6 +299,43 @@ pub(crate) fn item_of(runtime_id: &[i32]) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_rect_visible_checks_client_overlap() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 90,
+        };
+        assert!(item_rect_visible(
+            &RECT {
+                left: 10,
+                top: 10,
+                right: 80,
+                bottom: 28,
+            },
+            &client
+        ));
+        assert!(!item_rect_visible(
+            &RECT {
+                left: 10,
+                top: -30,
+                right: 80,
+                bottom: 0,
+            },
+            &client
+        ));
+        assert!(!item_rect_visible(
+            &RECT {
+                left: 10,
+                top: 90,
+                right: 80,
+                bottom: 108,
+            },
+            &client
+        ));
+    }
 
     #[test]
     fn an_items_handle_survives_its_runtime_id() {
@@ -377,6 +437,108 @@ mod tests {
             }
         });
         receiver.recv().unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+    fn offscreen_items_return_no_rect_and_can_be_selected() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Controls::{
+            HTREEITEM, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVI_LAST,
+            TVIF_TEXT as TEXT_FLAG, TVINSERTSTRUCTW, TVITEMW, TVS_HASBUTTONS, TVS_HASLINES,
+            TVS_LINESATROOT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, GetMessageW, MSG, PostMessageW, SendMessageW,
+            TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_CHILD,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        use windows::core::{PCWSTR, w};
+        const TVM_INSERTITEMW: u32 = 0x1132;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TREEVIEW_CLASSES,
+            });
+            let top = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Static"),
+                w!("tree_view scroll test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                120,
+                120,
+                260,
+                160,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let style = TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT;
+            let tree = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("SysTreeView32"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                0,
+                0,
+                220,
+                90,
+                Some(top),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut texts: Vec<Vec<u16>> = Vec::new();
+            for i in 0..25 {
+                let text = format!("Row {i}");
+                texts.push(text.encode_utf16().chain([0]).collect());
+                let mut entry = TVINSERTSTRUCTW {
+                    hParent: HTREEITEM(0),
+                    hInsertAfter: TVI_LAST,
+                    ..Default::default()
+                };
+                entry.Anonymous.item = TVITEMW {
+                    mask: TEXT_FLAG,
+                    pszText: windows::core::PWSTR(texts.last_mut().unwrap().as_mut_ptr()),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    tree,
+                    TVM_INSERTITEMW,
+                    None,
+                    Some(LPARAM(&entry as *const _ as isize)),
+                );
+            }
+            sender.send((tree.0 as isize, top.0 as isize)).unwrap();
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        });
+        let (tree, top) = receiver.recv().unwrap();
+        let tree = HWND(tree as *mut _);
+        let items = shown_items(tree, 50);
+        assert_eq!(items.len(), 25);
+        assert!(items[0].rect.is_some(), "first row should be visible");
+        assert!(
+            items[24].rect.is_none(),
+            "last scrolled row must not report a screen rect: {:?}",
+            items[24].rect
+        );
+        select_item(tree, items[24].handle).unwrap();
+        assert_eq!(selected_item(tree), Some(items[24].handle));
+        assert!(
+            item_rect(tree, items[24].handle).is_some(),
+            "selected row should scroll into view"
+        );
+        unsafe {
+            let _ = PostMessageW(Some(HWND(top as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 
     #[test]
