@@ -1167,14 +1167,18 @@ fn push_tree_view(
         let mut element = bare(
             UIA_TreeItemControlTypeId.0,
             shorten(&item.text),
-            item.rect.unwrap_or_default(),
+            item.rect.unwrap_or_else(|| rect_of(tree)),
             Some(item.parent.map_or(tree_index, |parent| first + parent)),
         );
         element.runtime_id = crate::tree_view::runtime_id(RUNTIME_ID_MARK, tree, item.handle);
         element.supported_actions = actions;
+        if item.rect.is_none() {
+            // Keep scrolled-out items addressable so InvokeElement can scroll
+            // them into view, without exposing misleading coordinates.
+            states.push(ROW_NOT_IN_VIEW);
+        }
         element.states = states;
-        // Scrolled out of view, an item has no place to show.
-        element.is_offscreen = item.rect.is_none();
+        element.is_offscreen = false;
         elements.push(element);
     }
 }

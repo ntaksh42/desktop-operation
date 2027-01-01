@@ -169,8 +169,12 @@ pub(super) fn place(node: &state::ElementNode) -> String {
         .find(|state| [ROW_NOT_IN_VIEW, ROW_UNPLACED].contains(state))
     {
         Some(unplaced) => {
-            let (left, top, right, bottom) = node.bounding_box;
-            format!("({unplaced}; grid at {left},{top}-{right},{bottom})")
+            if node.control_type == "treeitem" {
+                format!("({unplaced})")
+            } else {
+                let (left, top, right, bottom) = node.bounding_box;
+                format!("({unplaced}; grid at {left},{top}-{right},{bottom})")
+            }
         }
         None => format!("({},{})", node.center.0, node.center.1),
     }
