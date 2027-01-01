@@ -172,6 +172,14 @@ impl Performed {
         if !self.items.is_empty() {
             text += &describe_items(&self.items);
         }
+        if self.action == "context_menu"
+            && self.state.is_none()
+            && self.opened.is_empty()
+            && !self.blocked
+            && !self.busy
+        {
+            text += " No context menu opened; try the menu bar or another route.";
+        }
         text
     }
 }
@@ -859,12 +867,19 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
         let (x, y, width, height) =
             window::get_window_rect(hwnd).ok_or_else(|| refuse("its window is gone"))?;
         // An item shares its window with the others, so its own place counts.
-        let item = crate::win32_tree::listed_item(identity)
-            .map(|(control, index)| {
-                crate::item_list::item_rect(control, index)
-                    .ok_or_else(|| refuse("the item is not shown"))
-            })
-            .transpose()?;
+        let item = if let Some((tree, handle)) = tree_item(identity) {
+            Some(
+                crate::tree_view::item_rect(tree, handle)
+                    .ok_or_else(|| refuse("the item is not shown"))?,
+            )
+        } else {
+            crate::win32_tree::listed_item(identity)
+                .map(|(control, index)| {
+                    crate::item_list::item_rect(control, index)
+                        .ok_or_else(|| refuse("the item is not shown"))
+                })
+                .transpose()?
+        };
         let (x, y) = item.map_or((x + width / 2, y + height / 2), |rect| {
             ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
         });
@@ -940,6 +955,15 @@ fn context_menu(identity: &ElementNode) -> Result<Performed, String> {
         sent = watch.look();
         sent.moved_on()
     });
+    if !sent.moved_on()
+        && crate::tree_view::is_tree_view(windows::Win32::Foundation::HWND(host as *mut _))
+        && crate::native::post_click(host, x, y, crate::native::PostedButton::Right).is_ok()
+    {
+        poll_until(VERIFY_TIMEOUT, || {
+            sent = watch.look();
+            sent.moved_on()
+        });
+    }
     let state = sent.menu_opened.then_some("showing a context menu");
     Ok(sent.done(ACTION, state))
 }
