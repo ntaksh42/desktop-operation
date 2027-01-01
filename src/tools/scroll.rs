@@ -109,7 +109,14 @@ pub fn scroll(mut params: ScrollParams) -> Result<String, String> {
     // steals focus and breaks the capture path.
     let brought = bring_forward(params.loc.as_ref(), params.label)?;
     let _overlay = crate::overlay::InputOverlay::show();
+    let has_loc = params.loc.is_some();
     let point = resolve_point_optional(params.loc, params.label)?;
+    if let (Some(window), Some((x, y))) = (params.named_target.window.as_deref(), point)
+        && params.label.is_none()
+        && has_loc
+    {
+        crate::tools::click::window_containing(window, x, y)?;
+    }
     let modifier = input_sim::ModifierGuard::press(params.modifier.as_deref())?;
 
     if let Some((x, y)) = point {
@@ -216,7 +223,25 @@ fn scroll_in_background(
     }
     let forward = matches!(direction, ScrollDirection::Down | ScrollDirection::Right);
     let horizontal = scroll_type == ScrollType::Horizontal;
-    let read = resolve_node_required(params.loc.clone(), params.label, PointTarget::Any);
+    let explicit_point = (params.loc.is_some() && params.label.is_none())
+        .then(|| resolve_point_required(params.loc.clone(), None))
+        .transpose()?;
+    let target_window = match explicit_point {
+        Some((x, y)) => {
+            crate::tools::click::window_for_point(params.named_target.window.as_deref(), x, y)?
+        }
+        None => None,
+    };
+    let read = match (
+        params.named_target.window.is_some(),
+        explicit_point,
+        target_window,
+    ) {
+        (true, Some((x, y)), Some(host)) => {
+            semantic::node_in_window_at(x, y, host, PointTarget::Any)
+        }
+        _ => resolve_node_required(params.loc.clone(), params.label, PointTarget::Any),
+    };
     let scrolled = read.and_then(|node| {
         semantic::scroll(&node, horizontal, forward, wheel_times * STEPS_PER_NOTCH)
             .map(|scrolled| (node, scrolled))
@@ -224,22 +249,32 @@ fn scroll_in_background(
     let (node, scrolled) = match scrolled {
         Ok(done) => done,
         // Only where UI Automation had no way to scroll.
-        Err(error) if !semantic::has_no_uia_route(&error) => return Err(error),
+        Err(error)
+            if !(semantic::has_no_uia_route(&error)
+                || (target_window.is_some() && semantic::is_nothing_recorded(&error))) =>
+        {
+            return Err(error);
+        }
         Err(_) => {
             let (host, point) = if let Some(label) = params.label {
                 let node = resolve_node_required(None, Some(label), PointTarget::Any)?;
                 let point = semantic::live_center(&node).unwrap_or(node.center);
                 (crate::window::root_window(node.owner_handle), point)
             } else {
-                let point = resolve_point_required(params.loc, None)?;
-                let host = crate::native::host_at(point.0, point.1).ok_or_else(|| {
-                    format!(
-                        "No window is at ({},{}). {}",
-                        point.0,
-                        point.1,
-                        semantic::NOT_SENT
-                    )
-                })?;
+                let point = match explicit_point {
+                    Some(point) => point,
+                    None => resolve_point_required(params.loc, None)?,
+                };
+                let host = target_window
+                    .or_else(|| crate::native::host_at(point.0, point.1))
+                    .ok_or_else(|| {
+                        format!(
+                            "No window is at ({},{}). {}",
+                            point.0,
+                            point.1,
+                            semantic::NOT_SENT
+                        )
+                    })?;
                 (host, point)
             };
             crate::badge::set_target(host);

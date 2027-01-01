@@ -131,6 +131,7 @@ fn multi_edit_fills_fields_by_label_and_by_coordinates() {
             (edits[0].element_id as i64, "one".to_string()),
             (edits[1].element_id as i64, "two".to_string()),
         ])),
+        window: None,
     })
     .unwrap();
     assert!(app.wait_until(SETTLE, || {
@@ -143,6 +144,7 @@ fn multi_edit_fills_fields_by_label_and_by_coordinates() {
     multi_edit::multi_edit(MultiEditParams {
         locs: Some(ListOrString::List(vec![(x, y, "three".to_string())])),
         labels: None,
+        window: None,
     })
     .unwrap();
     assert!(app.wait_until(SETTLE, || {

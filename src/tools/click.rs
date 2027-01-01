@@ -65,6 +65,46 @@ pub(crate) fn window_named(name: &str) -> Result<isize, String> {
         .map_err(|error| format!("{}. {}", error.trim_end_matches('.'), semantic::NOT_SENT))
 }
 
+/// Resolves the window `name` and refuses points outside its bounds.
+pub(crate) fn window_containing(name: &str, x: i32, y: i32) -> Result<isize, String> {
+    let refuse = |error: String| format!("{error}. {}", semantic::NOT_SENT);
+    let handle = window_named(name)?;
+    let (left, top, width, height) = crate::window::get_window_rect(handle)
+        .ok_or_else(|| refuse(format!("The window {name:?} is gone")))?;
+    if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
+        return Err(refuse(format!(
+            "({x},{y}) is outside the window {:?}, which is at ({left},{top})-({},{})",
+            crate::window::shown_name(handle),
+            left + width,
+            top + height
+        )));
+    }
+    Ok(handle)
+}
+
+/// Returns the explicitly named window containing `(x, y)`, or the window of
+/// the latest Snapshot when it contains `(x, y)`.
+pub(crate) fn window_for_point(
+    name: Option<&str>,
+    x: i32,
+    y: i32,
+) -> Result<Option<isize>, String> {
+    if let Some(name) = name {
+        return window_containing(name, x, y).map(Some);
+    }
+    let Some(latest) = crate::state::latest_target() else {
+        return Ok(None);
+    };
+    let Some((left, top, width, height)) = crate::window::get_window_rect(latest) else {
+        return Ok(None);
+    };
+    if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
+        Ok(Some(latest))
+    } else {
+        Ok(None)
+    }
+}
+
 /// The window `params` names, once `loc` is known to be in it.
 fn named_window(params: &ClickParams) -> Result<Option<isize>, String> {
     let Some(name) = &params.window else {
@@ -77,18 +117,7 @@ fn named_window(params: &ClickParams) -> Result<Option<isize>, String> {
         ));
     }
     let (x, y) = resolve_point_required(params.loc.clone(), None)?;
-    let handle = window_named(name)?;
-    let (left, top, width, height) = crate::window::get_window_rect(handle)
-        .ok_or_else(|| refuse(format!("The window {name:?} is gone")))?;
-    if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
-        return Err(refuse(format!(
-            "({x},{y}) is outside the window {:?}, which is at ({left},{top})-({},{})",
-            crate::window::shown_name(handle),
-            left + width,
-            top + height
-        )));
-    }
-    Ok(Some(handle))
+    window_containing(name, x, y).map(Some)
 }
 
 /// Performs `clicks` clicks with `button` at the resolved location.

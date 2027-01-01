@@ -116,6 +116,11 @@ pub fn type_text(mut params: TypeParams) -> Result<String, String> {
         ));
     }
     let (x, y) = resolve_point_required(params.loc, params.label)?;
+    if let Some(window) = params.named_target.window.as_deref()
+        && params.label.is_none()
+    {
+        crate::tools::click::window_containing(window, x, y)?;
+    }
     let clear = opt_bool(&params.clear, false)?;
     let press_enter = opt_bool(&params.press_enter, false)?;
     let caret_position = params.caret_position.unwrap_or(CaretPosition::Idle);
@@ -241,23 +246,41 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
     let mut baseline = None;
     let mut enter_target = None;
     let mut watch = None;
-    let written = resolve_node_required(params.loc.clone(), params.label, PointTarget::Text)
-        .and_then(|node| {
-            // Found before anything is written: a field filled in with no
-            // Enter after it is neither what was asked nor what was there.
-            if press_enter {
-                enter_target = Some(enter_window(&node, params.loc.clone(), params.label)?);
-            }
-            if params.report_text == Some(true) && node.control_type == "combobox" && !press_enter {
-                baseline = Some(super::invoke_element::combo_text(window::root_window(
-                    node.owner_handle,
-                )));
-            }
-            watch = Some(semantic::OpenedWindows::since_now(window::root_window(
+    let explicit_point = (params.loc.is_some() && params.label.is_none())
+        .then(|| resolve_point_required(params.loc.clone(), None))
+        .transpose()?;
+    let target_window = match explicit_point {
+        Some((x, y)) => {
+            crate::tools::click::window_for_point(params.named_target.window.as_deref(), x, y)?
+        }
+        None => None,
+    };
+    let resolved = match (
+        params.named_target.window.is_some(),
+        explicit_point,
+        target_window,
+    ) {
+        (true, Some((x, y)), Some(host)) => {
+            semantic::node_in_window_at(x, y, host, PointTarget::Text)
+        }
+        _ => resolve_node_required(params.loc.clone(), params.label, PointTarget::Text),
+    };
+    let written = resolved.and_then(|node| {
+        // Found before anything is written: a field filled in with no
+        // Enter after it is neither what was asked nor what was there.
+        if press_enter {
+            enter_target = Some(enter_window(&node, params.loc.clone(), params.label)?);
+        }
+        if params.report_text == Some(true) && node.control_type == "combobox" && !press_enter {
+            baseline = Some(super::invoke_element::combo_text(window::root_window(
                 node.owner_handle,
             )));
-            set_value_report(&node, &params.text, edit).map(|value| (node, value))
-        });
+        }
+        watch = Some(semantic::OpenedWindows::since_now(window::root_window(
+            node.owner_handle,
+        )));
+        set_value_report(&node, &params.text, edit).map(|value| (node, value))
+    });
     match written {
         Ok((node, value)) => {
             if !press_enter {
@@ -320,7 +343,11 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
         // Only where UI Automation had no way to write: an error that may
         // have reached the application, or that refuses on purpose (a
         // read-only or password field), stands.
-        Err(error) if params.loc.is_none() || !semantic::has_no_uia_route(&error) => {
+        Err(error)
+            if params.loc.is_none()
+                || !(semantic::has_no_uia_route(&error)
+                    || (target_window.is_some() && semantic::is_nothing_recorded(&error))) =>
+        {
             return Err(error);
         }
         Err(_) => {}
@@ -333,7 +360,7 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
         ));
     }
     let point = resolve_point_required(params.loc, params.label)?;
-    posted_keys(point, &params.text, press_enter)?;
+    posted_keys(target_window, point, &params.text, press_enter)?;
     let enter = if press_enter { " and Enter" } else { "" };
     Ok(format!(
         "Clicked ({},{}) and typed {}{enter} by posting messages, without the mouse or \
@@ -377,9 +404,15 @@ fn what_is_not_known(node: &crate::state::ElementNode, text: &str) -> String {
 /// Focuses what is at the screen point by a posted click, then posts `text`
 /// and, when `enter`, the Enter key to it. Nothing is typed when the click
 /// left the keyboard focus elsewhere, such as in another field of the window.
-fn posted_keys((x, y): (i32, i32), text: &str, enter: bool) -> Result<(), String> {
+pub(crate) fn posted_keys(
+    window: Option<isize>,
+    (x, y): (i32, i32),
+    text: &str,
+    enter: bool,
+) -> Result<(), String> {
     use crate::native::{PostedButton, host_at, is_within, post_click, post_typing, thread_focus};
-    let host = host_at(x, y)
+    let host = window
+        .or_else(|| host_at(x, y))
         .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
     crate::badge::set_target(host);
     crate::delivery::attempt_instead();

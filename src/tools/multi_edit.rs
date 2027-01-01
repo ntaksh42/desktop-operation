@@ -18,6 +18,9 @@ pub struct MultiEditParams {
     /// UI element ids and text to type: `[[id, text], ...]`.
     /// Provide `locs` and/or `labels`.
     pub labels: Option<ListOrString<(i64, String)>>,
+    /// Optional window title containing `locs` (for background input on
+    /// custom-drawn surfaces without a Snapshot).
+    pub window: Option<String>,
 }
 
 /// How long to let the keyboard queue drain before moving to the next field.
@@ -62,9 +65,13 @@ pub fn multi_edit(params: MultiEditParams) -> Result<String, String> {
 
     let total = entries.len();
     for (target, _) in &entries {
-        target
+        let (x, y) = target
             .resolve()
             .map_err(|error| format!("Completed 0 of {total} edits: {error}"))?;
+        if let (InputTarget::Point(_, _), Some(window)) = (target, params.window.as_deref()) {
+            crate::tools::click::window_containing(window, x, y)
+                .map_err(|error| format!("Completed 0 of {total} edits: {error}"))?;
+        }
     }
     let _overlay = crate::overlay::InputOverlay::show();
     let mut elements = Vec::new();
@@ -112,38 +119,69 @@ fn multi_edit_in_background(params: MultiEditParams) -> Result<String, String> {
     if total == 0 {
         return Err("At least one loc or label entry must be provided.".to_string());
     }
-    let mut fields: Vec<(ElementNode, String)> = Vec::with_capacity(total);
-    let targets = locs
-        .into_iter()
-        .map(|(x, y, text)| (semantic::node_at_point(x, y, PointTarget::Text), text))
-        .chain(
-            labels
-                .into_iter()
-                .map(|(label, text)| (resolve_label_value(label), text)),
-        );
-    for (node, text) in targets {
-        let node = node.map_err(|error| format!("Completed 0 of {total} edits: {error}"))?;
-        fields.push((node, text));
+    enum EditTarget {
+        Node(Box<ElementNode>),
+        Posted(Option<isize>, (i32, i32)),
+    }
+    let mut fields: Vec<(EditTarget, String)> = Vec::with_capacity(total);
+    for (x, y, text) in locs {
+        let window = crate::tools::click::window_for_point(params.window.as_deref(), x, y)
+            .map_err(|error| format!("Completed 0 of {total} edits: {error}"))?;
+        let found = match (params.window.is_some(), window) {
+            (true, Some(host)) => semantic::node_in_window_at(x, y, host, PointTarget::Text),
+            _ => semantic::node_at_point(x, y, PointTarget::Text),
+        };
+        let target = match found {
+            Ok(node) => EditTarget::Node(Box::new(node)),
+            Err(error)
+                if semantic::has_no_uia_route(&error)
+                    || (window.is_some() && semantic::is_nothing_recorded(&error)) =>
+            {
+                EditTarget::Posted(window, (x, y))
+            }
+            Err(error) => return Err(format!("Completed 0 of {total} edits: {error}")),
+        };
+        fields.push((target, text));
+    }
+    for (label, text) in labels {
+        let node = resolve_label_value(label)
+            .map_err(|error| format!("Completed 0 of {total} edits: {error}"))?;
+        fields.push((EditTarget::Node(Box::new(node)), text));
     }
     // What can be known to fail is found before the first field changes.
     if total > 1 {
-        for (index, (node, text)) in fields.iter().enumerate() {
-            semantic::refuse_unwritable(node, text).map_err(|error| {
-                format!(
-                    "Completed 0 of {total} edits, because entry {} cannot be written: {error}",
-                    index + 1
-                )
-            })?;
+        for (index, (target, text)) in fields.iter().enumerate() {
+            if let EditTarget::Node(node) = target {
+                semantic::refuse_unwritable(node, text).map_err(|error| {
+                    format!(
+                        "Completed 0 of {total} edits, because entry {} cannot be written: {error}",
+                        index + 1
+                    )
+                })?;
+            }
         }
     }
     let mut lines = Vec::with_capacity(total);
-    for (index, (node, text)) in fields.iter().enumerate() {
-        let watch =
-            semantic::OpenedWindows::since_now(crate::window::root_window(node.owner_handle));
-        let report = typing::set_value_report(node, text, semantic::ValueEdit::Replace)
-            .map_err(|error| stopped_at(index, total, &lines, &describe_node(node), &error))?;
-        let answer = super::invoke_element::describe_answer(&watch).unwrap_or_default();
-        lines.push(format!("{}: {report}{answer}", describe_node(node)));
+    for (index, (target, text)) in fields.iter().enumerate() {
+        match target {
+            EditTarget::Node(node) => {
+                let watch = semantic::OpenedWindows::since_now(crate::window::root_window(
+                    node.owner_handle,
+                ));
+                let report = typing::set_value_report(node, text, semantic::ValueEdit::Replace)
+                    .map_err(|error| {
+                        stopped_at(index, total, &lines, &describe_node(node), &error)
+                    })?;
+                let answer = super::invoke_element::describe_answer(&watch).unwrap_or_default();
+                lines.push(format!("{}: {report}{answer}", describe_node(node)));
+            }
+            EditTarget::Posted(window, point) => {
+                let label = format!("({},{})", point.0, point.1);
+                typing::posted_keys(*window, *point, text, false)
+                    .map_err(|error| stopped_at(index, total, &lines, &label, &error))?;
+                lines.push(format!("{label}: posted '{text}' without the mouse or keyboard; look before repeating it."));
+            }
+        }
     }
     Ok(format!(
         "Multi-edited (background mode):\n{}",
@@ -186,6 +224,7 @@ mod tests {
         let result = multi_edit(MultiEditParams {
             locs: None,
             labels: Some(ListOrString::List(vec![(-1, "a".into()), (-2, "b".into())])),
+            window: None,
         });
         assert!(result.unwrap_err().contains("Completed 0 of 2"));
     }

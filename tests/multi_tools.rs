@@ -33,6 +33,7 @@ fn multi_edit_fills_every_field() {
             (x2, y2, "second field".to_string()),
         ])),
         labels: None,
+        window: None,
     })
     .expect("multi_edit failed");
 
@@ -61,6 +62,7 @@ fn multi_edit_carries_non_ascii_text() {
             (x2, y2, "ünïcödé".to_string()),
         ])),
         labels: None,
+        window: None,
     })
     .expect("multi_edit failed");
 
@@ -87,6 +89,7 @@ fn multi_edit_replaces_existing_text() {
         multi_edit(MultiEditParams {
             locs: Some(ListOrString::List(vec![(x, y, text.to_string())])),
             labels: None,
+            window: None,
         })
         .expect("multi_edit failed");
     };
@@ -109,6 +112,7 @@ fn multi_edit_without_targets_is_rejected() {
     let error = multi_edit(MultiEditParams {
         locs: None,
         labels: None,
+        window: None,
     })
     .expect_err("multi_edit with no targets should fail");
     assert!(
