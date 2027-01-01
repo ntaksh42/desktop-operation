@@ -100,6 +100,94 @@ elseif ($Scene -eq 'late') {
     $press.Text = 'Draw'
     $press.Add_Click({ $later.Start() })
 }
+elseif ($Scene -eq 'presses') {
+    # A form of many fields, which takes a while to read, and buttons that
+    # answer at once, in two steps, with a dialog a moment later, or by taking
+    # no input for a while, from the press on or from a moment later, or by
+    # making way for the next window.
+    foreach ($index in 0..59) {
+        $field = Add-Control TextBox "field$index" ((20 + 130 * [int][Math]::Floor($index / 15)), (60 + 26 * ($index % 15)), 120, 22)
+        $field.Text = "value $index"
+    }
+    $script:pressed = 0
+    $state = Add-Control Label 'state' (560, 60, 100, 22)
+    $state.Text = 'ready'
+    $now = Add-Control Button 'now' (20, 20, 80, 26)
+    $now.Text = 'Now'
+    $now.Add_Click({ $script:pressed++; $state.Text = "pressed $($script:pressed)" })
+    $ending = New-Object System.Windows.Forms.Timer
+    $ending.Interval = 200
+    $ending.Add_Tick({ $ending.Stop(); $state.Text = 'finished' })
+    $steps = Add-Control Button 'steps' (110, 20, 80, 26)
+    $steps.Text = 'Steps'
+    $steps.Add_Click({ $state.Text = 'working'; $ending.Start() })
+    $asking = New-Object System.Windows.Forms.Timer
+    $asking.Interval = 150
+    $asking.Add_Tick({ $asking.Stop(); [void][System.Windows.Forms.MessageBox]::Show($form, 'Keep the changes?', 'Question') })
+    $ask = Add-Control Button 'ask' (200, 20, 80, 26)
+    $ask.Text = 'Ask'
+    $ask.Add_Click({ $state.Text = 'asking'; $asking.Start() })
+    $freeing = New-Object System.Windows.Forms.Timer
+    $freeing.Interval = 3000
+    $freeing.Add_Tick({ $freeing.Stop(); $form.Enabled = $true; & $say 'free' })
+    $hold = Add-Control Button 'hold' (290, 20, 80, 26)
+    $hold.Text = 'Hold'
+    $hold.Add_Click({ $form.Enabled = $false; $freeing.Start() })
+    $holding = New-Object System.Windows.Forms.Timer
+    $holding.Interval = 100
+    $holding.Add_Tick({ $holding.Stop(); $form.Enabled = $false; $freeing.Start() })
+    $holdLater = Add-Control Button 'holdLater' (380, 20, 90, 26)
+    $holdLater.Text = 'Hold later'
+    $holdLater.Add_Click({ $holding.Start() })
+    $script:following = New-Object System.Windows.Forms.Form
+    $following.Text = 'Next window'
+    $turning = New-Object System.Windows.Forms.Timer
+    $turning.Interval = 150
+    $turning.Add_Tick({ $turning.Stop(); $following.Show() })
+    $next = Add-Control Button 'next' (480, 20, 80, 26)
+    $next.Text = 'Next'
+    $next.Add_Click({ $form.Hide(); $turning.Start() })
+}
+elseif ($Scene -eq 'links') {
+    # Standard controls with parts that are no windows.
+    $label = Add-Control LinkLabel 'links' (20, 20, 300, 24)
+    $label.Text = 'Read the terms or the guide.'
+    $label.Links.Clear()
+    [void]$label.Links.Add(9, 5)
+    [void]$label.Links.Add(22, 5)
+    $notes = Add-Control TextBox 'notes' (20, 60, 300, 80)
+    $notes.Multiline = $true
+    $notes.ScrollBars = 'Vertical'
+    $notes.Height = 80
+    $notes.Text = (1..40 | ForEach-Object { "line $_" }) -join "`r`n"
+    Add-Type -ReferencedAssemblies Accessibility, System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System.Drawing;
+using System.Windows.Forms;
+// A button that draws an arrow of its own and names it as a part.
+public class ArrowButton : Button {
+    class Arrow : AccessibleObject {
+        Control button;
+        AccessibleObject parent;
+        public Arrow(Control button, AccessibleObject parent) { this.button = button; this.parent = parent; }
+        public override string Name { get { return "More choices"; } }
+        public override AccessibleObject Parent { get { return parent; } }
+        public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+        public override string DefaultAction { get { return "Press"; } }
+        public override Rectangle Bounds { get { return button.RectangleToScreen(new Rectangle(button.Width - 20, 0, 20, button.Height)); } }
+    }
+    class Spoken : ButtonBaseAccessibleObject {
+        public Spoken(Control owner) : base(owner) { }
+        public override int GetChildCount() { return 1; }
+        public override AccessibleObject GetChild(int index) { return new Arrow(Owner, this); }
+    }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new Spoken(this); }
+}
+'@
+    $arrow = New-Object ArrowButton
+    $arrow.Text = 'Save'
+    $arrow.SetBounds(20, 160, 120, 30)
+    $form.Controls.Add($arrow)
+}
 elseif ($Scene -eq 'parts') {
     # A list whose rows are added to a layout by a double-click. The first one
     # only redraws the frame in the layout and drops the selection.

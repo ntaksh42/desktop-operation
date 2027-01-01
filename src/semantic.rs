@@ -128,8 +128,8 @@ pub struct Performed {
     /// Whether a double-click selected its row first, for which the
     /// application can have changed what it shows.
     pub selected_first: Option<bool>,
-    /// When a double-click was posted, while nothing has been seen of it: its
-    /// window can still open for [`POSTED_CLICK_SETTLE`] after that.
+    /// When a click was posted, while nothing has been seen of it: its window
+    /// can still open for [`POSTED_CLICK_SETTLE`] after that.
     pub posted: Option<Instant>,
 }
 
@@ -164,13 +164,8 @@ impl Performed {
             text += " ";
             text += &describe_opened(&self.opened);
         } else if self.blocked {
-            text += &match &self.dialog {
-                Some(title) => format!(
-                    " A dialog is now waiting for an answer: {title:?}. Snapshot it with window=<title> for its controls."
-                ),
-                None => " The window stopped taking input, but no dialog of it was found; the application may be busy."
-                    .to_string(),
-            };
+            text += " ";
+            text += &describe_blocked(self.dialog.as_deref());
         } else if self.busy {
             text += BUSY;
         }
@@ -178,6 +173,17 @@ impl Performed {
             text += &describe_items(&self.items);
         }
         text
+    }
+}
+
+/// Says that the window acted on stopped taking input, for `dialog` if known.
+pub(crate) fn describe_blocked(dialog: Option<&str>) -> String {
+    match dialog {
+        Some(title) => format!(
+            "A dialog is now waiting for an answer: {title:?}. Snapshot it with window=<title> for its controls."
+        ),
+        None => "The window stopped taking input, but no dialog of it was found; the application may be busy."
+            .to_string(),
     }
 }
 
@@ -416,6 +422,14 @@ impl OpenedWindows {
     /// soon as the application took what was posted: a message sent to it is
     /// answered only once it is done with that, or shows a dialog for it.
     pub(crate) fn answered(&self) -> (Vec<window::WindowInfo>, bool) {
+        self.await_taken();
+        let blocked = self.settled().blocked;
+        (self.windows(), blocked)
+    }
+
+    /// Waits, for a moment at most, until the application took what was just
+    /// posted to it.
+    fn await_taken(&self) {
         /// The first can be answered before what was posted is taken up.
         const ROUNDS: usize = 3;
         for round in 0..ROUNDS {
@@ -426,8 +440,6 @@ impl OpenedWindows {
                 break;
             }
         }
-        let blocked = self.settled().blocked;
-        (self.windows(), blocked)
     }
 
     /// Whether the window acted on is gone, as a dialog is once its button
@@ -668,15 +680,20 @@ fn begin(identity: &ElementNode) {
 
 /// Performs `action` on a Snapshot element.
 pub fn perform(identity: &ElementNode, action: ElementAction) -> Result<Performed, String> {
-    perform_measured(identity, action, &mut |_| {})
+    perform_measured(identity, action, false, &mut |_| {})
 }
 
 /// Performs `action` as [`perform`] does. A double-click calls `before_post`
 /// with where its row is once it is selected, just before the double-click
 /// is posted, so that what the double-click alone changes can be measured.
+///
+/// With `watches_on`, the press of a button returns once the application took
+/// it, and the caller watches for the window it may still open (see
+/// [`Performed::posted`]).
 pub fn perform_measured(
     identity: &ElementNode,
     action: ElementAction,
+    watches_on: bool,
     before_post: &mut dyn FnMut(ScreenRect),
 ) -> Result<Performed, String> {
     begin(identity);
@@ -727,7 +744,12 @@ pub fn perform_measured(
         return switch_document(identity, document, action);
     }
     if let Some(window) = identity.native_window {
-        return perform_native(identity, native_control(identity, window)?, action);
+        return perform_native(
+            identity,
+            native_control(identity, window)?,
+            action,
+            watches_on,
+        );
     }
     let automation = client().map_err(|error| format!("{error}. {NOT_SENT}"))?;
     let element = &ready_element(&automation, identity)?;
@@ -746,7 +768,7 @@ pub fn perform_measured(
     match action {
         ElementAction::Auto => {
             match SupportedAction::highest_priority(&identity.supported_actions) {
-                Some(SupportedAction::Invoke) => invoke(element, identity),
+                Some(SupportedAction::Invoke) => invoke(element, identity, watches_on),
                 Some(SupportedAction::SelectionItem) => {
                     select(&automation, element, identity, false)
                 }
@@ -755,7 +777,7 @@ pub fn perform_measured(
                 None => default_action(element, identity),
             }
         }
-        ElementAction::Invoke => invoke(element, identity),
+        ElementAction::Invoke => invoke(element, identity, watches_on),
         ElementAction::Select => select(&automation, element, identity, false),
         ElementAction::AddToSelection => select(&automation, element, identity, true),
         ElementAction::Toggle => toggle(element, identity, None),
@@ -1215,8 +1237,31 @@ fn click_native_button(
     element: &IUIAutomationElement,
     owner: isize,
 ) -> Option<Result<Sent, String>> {
-    let button = Control::of(element).filter(|control| control.kind == Kind::Button)?;
-    Some(click_and_watch(button, owner))
+    Some(click_and_watch(native_button(element)?, owner))
+}
+
+fn native_button(element: &IUIAutomationElement) -> Option<Control> {
+    Control::of(element).filter(|control| control.kind == Kind::Button)
+}
+
+/// Presses `button`. With `watches_on`, returns once the application is through
+/// with the click rather than when the time for a window to open is up.
+fn press_button(button: Control, owner: isize, watches_on: bool) -> Result<Performed, String> {
+    if !watches_on {
+        return Ok(click_and_watch(button, owner)?.done("invoke", None));
+    }
+    let watch = OpenedWindows::since_now(window::root_window(owner));
+    button.click()?;
+    let posted = Instant::now();
+    watch.await_taken();
+    let sent = watch.look();
+    let unseen = !sent.moved_on() && !watch.closed();
+    // A window disabled for a dialog shows the dialog a moment later.
+    let sent = if unseen { sent } else { watch.settled() };
+    Ok(Performed {
+        posted: unseen.then_some(posted),
+        ..sent.done("invoke", None)
+    })
 }
 
 /// Presses the close button of `window`, read through window messages, with
@@ -1317,9 +1362,13 @@ fn click_and_watch(button: Control, owner: isize) -> Result<Sent, String> {
     Ok(sent)
 }
 
-fn invoke(element: &IUIAutomationElement, identity: &ElementNode) -> Result<Performed, String> {
-    if let Some(sent) = click_native_button(element, identity.owner_handle) {
-        return Ok(sent?.done("invoke", None));
+fn invoke(
+    element: &IUIAutomationElement,
+    identity: &ElementNode,
+    watches_on: bool,
+) -> Result<Performed, String> {
+    if let Some(button) = native_button(element) {
+        return press_button(button, identity.owner_handle, watches_on);
     }
     let invoke = pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)
         .ok_or_else(|| unsupported(identity, "invoke"))?;
@@ -2083,15 +2132,14 @@ fn perform_native(
     identity: &ElementNode,
     control: Control,
     action: ElementAction,
+    watches_on: bool,
 ) -> Result<Performed, String> {
     use ElementAction as A;
     let id = identity.element_id;
     let name = identity.called();
     let owner = identity.owner_handle;
     match (control.kind, identity.control_type.as_str(), action) {
-        (Kind::Button, "button", A::Auto | A::Invoke) => {
-            Ok(click_and_watch(control, owner)?.done("invoke", None))
-        }
+        (Kind::Button, "button", A::Auto | A::Invoke) => press_button(control, owner, watches_on),
         (Kind::Button, "radiobutton", A::Auto | A::Select | A::Check) => {
             if control.check_state()? == 1 {
                 return Ok(already("select", "selected"));

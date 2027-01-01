@@ -346,6 +346,13 @@ pub(crate) fn walk_firefox_with_deadline(
     }
 }
 
+/// Whether the control `hwnd` says it has no children.
+pub(crate) fn has_no_children(hwnd: HWND) -> bool {
+    accessible_root(hwnd)
+        .and_then(|root| unsafe { root.accChildCount() })
+        .is_ok_and(|count| count == 0)
+}
+
 /// XTPGrid exposes column headers and rows as dispatch children. Cells
 /// are simple, one-based MSAA children, not HWNDs or actionable elements.
 /// Each row comes with the part of the screen it says it takes, if any.
