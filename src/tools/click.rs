@@ -259,9 +259,10 @@ fn posted_click(
         .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
     crate::badge::set_target(host);
     crate::delivery::attempt_instead();
-    let (confirmed, observation) = super::invoke_element::observe_posted_click(host, || {
-        crate::native::post_click(host, x, y, posted).map(|_| ())
-    })?;
+    let (confirmed, observation) =
+        super::invoke_element::observe_posted_click(host, (x, y), || {
+            crate::native::post_click(host, x, y, posted).map(|_| ())
+        })?;
     crate::delivery::observed(confirmed);
     Ok(format!(
         "Single {} click posted at ({x},{y}) to the window there, without the mouse \

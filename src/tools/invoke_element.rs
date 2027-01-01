@@ -2785,6 +2785,7 @@ struct Picture {
 /// no change stays unconfirmed.
 pub(super) fn observe_posted_click(
     host: isize,
+    point: (i32, i32),
     act: impl FnOnce() -> Result<(), String>,
 ) -> Result<(bool, String), String> {
     let root = window::root_window(host);
@@ -2852,17 +2853,35 @@ pub(super) fn observe_posted_click(
         match (picture_before, after_picture) {
             (Some(before), Some(after)) => {
                 let changed = after.changed_since(&before);
+                let far = !after.has_changed_near(&before, point, CHANGE_NEAR_MARGIN);
                 if changed >= PICTURE_CHANGE_SHARE {
                     let (left, top, right, bottom) =
                         after.small_change(&before).unwrap_or(after.screen);
-                    notes.push(format!(
-                        " The window's picture changed ({:.0}% of it, within ({left},{top})-({right},{bottom}) on the screen). A window also repaints when the focus or a selection moves, so this does not show that the action took effect; Screenshot the window to see.",
-                        (changed * 100.0).max(1.0)
-                    ));
+                    if far {
+                        notes.push(format!(
+                            " The window's picture changed ({:.0}% of it, within ({left},{top})-({right},{bottom}) on the screen), with no visible change near the clicked point ({},{}). This control may read the real mouse cursor instead of the posted click; ask the user before passing headed=true.",
+                            (changed * 100.0).max(1.0),
+                            point.0,
+                            point.1,
+                        ));
+                    } else {
+                        notes.push(format!(
+                            " The window's picture changed ({:.0}% of it, within ({left},{top})-({right},{bottom}) on the screen). A window also repaints when the focus or a selection moves, so this does not show that the action took effect; Screenshot the window to see.",
+                            (changed * 100.0).max(1.0)
+                        ));
+                    }
                 } else if let Some((left, top, right, bottom)) = after.small_change(&before) {
-                    notes.push(format!(
-                        " A small part of the window's picture changed, within ({left},{top})-({right},{bottom}) on the screen. Screenshot the window to see."
-                    ));
+                    if far {
+                        notes.push(format!(
+                            " A small part of the window's picture changed within ({left},{top})-({right},{bottom}) on the screen, with no visible change near the clicked point ({},{}). This control may read the real mouse cursor instead of the posted click; ask the user before passing headed=true.",
+                            point.0,
+                            point.1,
+                        ));
+                    } else {
+                        notes.push(format!(
+                            " A small part of the window's picture changed, within ({left},{top})-({right},{bottom}) on the screen. Screenshot the window to see."
+                        ));
+                    }
                 } else {
                     notes.push(
                         " No window, menu, or visible change was seen after the click.".to_string(),
@@ -2875,6 +2894,17 @@ pub(super) fn observe_posted_click(
         }
     }
     Ok((confirmed, notes.concat()))
+}
+
+const CHANGE_NEAR_MARGIN: i32 = 24;
+
+/// Whether the screen region `rect` is farther than `margin` pixels from `point`.
+fn point_far_from_rect(
+    (x, y): (i32, i32),
+    (left, top, right, bottom): ScreenRect,
+    margin: i32,
+) -> bool {
+    !(left - margin..=right + margin).contains(&x) || !(top - margin..=bottom + margin).contains(&y)
 }
 
 /// Runs `act`, and tells whether the picture of `window` changed after it:
@@ -2974,6 +3004,42 @@ impl Picture {
             marks,
             screen,
         }
+    }
+
+    /// Whether any changed cell since `before` lies within `margin` screen
+    /// pixels of `point`. Treated as near when the window changed size.
+    fn has_changed_near(&self, before: &Self, point: (i32, i32), margin: i32) -> bool {
+        if self.size != before.size || self.marks.len() != before.marks.len() {
+            return true;
+        }
+        let columns = self.size.0.div_ceil(PICTURE_CELL) as usize;
+        let screen = self.screen;
+        let to_x = |x: u32| {
+            screen.0
+                + (f64::from(x.min(self.size.0)) * f64::from(screen.2 - screen.0)
+                    / f64::from(self.size.0.max(1))) as i32
+        };
+        let to_y = |y: u32| {
+            screen.1
+                + (f64::from(y.min(self.size.1)) * f64::from(screen.3 - screen.1)
+                    / f64::from(self.size.1.max(1))) as i32
+        };
+        self.marks
+            .iter()
+            .zip(&before.marks)
+            .enumerate()
+            .filter(|(_, (now, then))| now != then)
+            .any(|(index, _)| {
+                let column = (index % columns) as u32;
+                let row = (index / columns) as u32;
+                let rect = (
+                    to_x(column * PICTURE_CELL),
+                    to_y(row * PICTURE_CELL),
+                    to_x((column + 1) * PICTURE_CELL),
+                    to_y((row + 1) * PICTURE_CELL),
+                );
+                !point_far_from_rect(point, rect, margin)
+            })
     }
 
     /// The screen area around every change from `before`, however slight,
@@ -3562,6 +3628,38 @@ mod tests {
         assert!(!reads_back_nothing(
             ElementAction::Expand,
             &node(vec![SupportedAction::ExpandCollapse])
+        ));
+    }
+
+    #[test]
+    fn has_changed_near_detects_disjoint_distant_repaints() {
+        let before = image::RgbaImage::from_pixel(256, 256, image::Rgba([255, 255, 255, 255]));
+        let mut after = before.clone();
+        // Change a top strip and a bottom strip while leaving the middle untouched.
+        for x in 0..256 {
+            for y in 0..32 {
+                after.put_pixel(x, y, image::Rgba([0, 0, 128, 255]));
+            }
+            for y in 224..256 {
+                after.put_pixel(x, y, image::Rgba([0, 0, 128, 255]));
+            }
+        }
+        let pic_before = Picture::from_image(&before);
+        let pic_after = Picture::from_image(&after);
+        assert!(pic_after.has_changed_near(&pic_before, (128, 16), CHANGE_NEAR_MARGIN));
+        assert!(pic_after.has_changed_near(&pic_before, (128, 240), CHANGE_NEAR_MARGIN));
+        // Middle lies inside the bounding box of the two strips, yet no cell near it changed.
+        assert!(!pic_after.has_changed_near(&pic_before, (128, 128), CHANGE_NEAR_MARGIN));
+        assert!(pic_after.has_changed_near(&pic_before, (128, 50), CHANGE_NEAR_MARGIN));
+        assert!(!point_far_from_rect(
+            (140, 100),
+            (80, 80, 120, 120),
+            CHANGE_NEAR_MARGIN
+        ));
+        assert!(point_far_from_rect(
+            (100, 300),
+            (80, 80, 120, 120),
+            CHANGE_NEAR_MARGIN
         ));
     }
 
