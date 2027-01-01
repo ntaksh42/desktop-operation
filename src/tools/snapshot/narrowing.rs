@@ -150,6 +150,51 @@ pub(super) fn labels_without_field(elements: &[(&state::ElementNode, bool)]) -> 
         .collect()
 }
 
+/// How `find` matched an element, ordered from strongest to weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FindMatch {
+    Name,
+    AutomationId,
+    Value,
+}
+
+/// Whether `id` equals `needle` (already lowercased) or contains it starting
+/// at a word boundary (start, after `_`/`-`/`.`/space, camelCase jump, or
+/// letter-to-digit transition).
+fn automation_id_matches(id: &str, needle: &str) -> bool {
+    if needle.is_empty() || id.is_empty() {
+        return false;
+    }
+    let lowered_id = id.to_lowercase();
+    if lowered_id == needle {
+        return true;
+    }
+    let chars: Vec<char> = id.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    for i in 0..chars.len() {
+        let boundary = i == 0 || {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            matches!(prev, '_' | '-' | '.' | ' ')
+                || prev.is_whitespace()
+                || (curr.is_uppercase() && prev.is_lowercase())
+                || (curr.is_ascii_digit() && !prev.is_ascii_digit())
+        };
+        if !boundary {
+            continue;
+        }
+        let mut hay = chars[i..].iter().flat_map(|c| c.to_lowercase());
+        let matches = needle_chars
+            .iter()
+            .copied()
+            .all(|want| hay.next() == Some(want));
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
 impl Narrowing {
     pub(super) fn from_params(params: &SnapshotParams) -> Result<Option<Self>, String> {
         let summary = opt_bool(&params.summary, false)?;
@@ -174,15 +219,30 @@ impl Narrowing {
         )
     }
 
-    pub(super) fn matches(&self, node: &state::ElementNode) -> bool {
-        self.role
+    fn match_kind(&self, node: &state::ElementNode) -> Option<FindMatch> {
+        if self
+            .role
             .as_ref()
-            .is_none_or(|role| node.control_type.to_lowercase() == *role)
-            && self.find.as_ref().is_none_or(|text| {
-                display_name(&node.name).to_lowercase().contains(text)
-                    || node.automation_id.to_lowercase().contains(text)
-                    || (self.find_value && holds(node, text))
-            })
+            .is_some_and(|role| node.control_type.to_lowercase() != *role)
+        {
+            return None;
+        }
+        let Some(text) = self.find.as_ref() else {
+            return Some(FindMatch::Name);
+        };
+        if display_name(&node.name).to_lowercase().contains(text) {
+            Some(FindMatch::Name)
+        } else if automation_id_matches(&node.automation_id, text) {
+            Some(FindMatch::AutomationId)
+        } else if self.find_value && holds(node, text) {
+            Some(FindMatch::Value)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn matches(&self, node: &state::ElementNode) -> bool {
+        self.match_kind(node).is_some()
     }
 
     /// Read native rows without scrolling or creating ids for invisible items.
@@ -213,7 +273,7 @@ impl Narrowing {
             |list, row| visible.contains(&(list, row)),
             |list, row, name, read_value| {
                 let named = display_name(name).to_lowercase().contains(find)
-                    || crate::list_view::row_id(row).to_lowercase().contains(find);
+                    || automation_id_matches(&crate::list_view::row_id(row), find);
                 if named || self.find_value {
                     let value = if self.summary && named {
                         String::new()
@@ -250,9 +310,10 @@ impl Narrowing {
     ) -> String {
         let mut matched: Vec<_> = elements
             .iter()
-            .filter(|(node, _)| self.matches(node))
+            .filter_map(|(node, covered)| self.match_kind(node).map(|kind| (kind, *node, *covered)))
             .collect();
-        matched.sort_unstable_by_key(|(node, _)| node.element_id);
+        matched.sort_unstable_by_key(|(kind, node, _)| (*kind, node.element_id));
+        let has_name_match = matched.iter().any(|(kind, _, _)| *kind == FindMatch::Name);
         let (mut hidden, complete) = self.offscreen(elements);
         let count = matched.len() + hidden.len();
         let mut lines = vec![if scan_complete && complete {
@@ -263,7 +324,10 @@ impl Narrowing {
         } else {
             format!("Matches: at least {count} (incomplete read)")
         }];
-        let nodes: Vec<_> = matched.iter().map(|(node, _)| *node).collect();
+        if self.find.is_some() && !matched.is_empty() && !has_name_match {
+            lines.push("No name matches; listed items matched automation_id or value only.".into());
+        }
+        let nodes: Vec<_> = matched.iter().map(|(_, node, _)| *node).collect();
         let fields = fields_meant(&nodes);
         if self.full_value && fields.len() != 1 {
             lines.push(format!(
@@ -316,13 +380,13 @@ impl Narrowing {
         };
         let omitted = count.saturating_sub(limit);
         let all: Vec<_> = elements.iter().map(|(node, _)| *node).collect();
-        let listed: Vec<_> = matched.iter().map(|(node, _)| *node).collect();
+        let listed: Vec<_> = matched.iter().map(|(_, node, _)| *node).collect();
         matched.truncate(limit);
         hidden.truncate(limit - matched.len());
         for (handle, name) in windows {
             let owned: Vec<_> = matched
                 .iter()
-                .filter(|(node, _)| node.owner_handle == *handle)
+                .filter(|(_, node, _)| node.owner_handle == *handle)
                 .collect();
             let extra = hidden
                 .iter()
@@ -337,7 +401,7 @@ impl Narrowing {
                 if !extra.is_empty() {
                     counts.insert("listitem", extra.len());
                 }
-                for (node, _) in &owned {
+                for (_, node, _) in &owned {
                     *counts.entry(node.control_type.as_str()).or_default() += 1;
                 }
                 lines.extend(
@@ -347,16 +411,22 @@ impl Narrowing {
                 );
                 continue;
             }
-            lines.extend(owned.iter().map(|(node, covered)| {
+            lines.extend(owned.iter().map(|(kind, node, covered)| {
                 let identity = if node.automation_id.trim().is_empty() {
                     String::new()
                 } else {
                     format!(" #{}", node.automation_id)
                 };
+                let match_note = if self.find.is_some() && *kind == FindMatch::AutomationId {
+                    " [matched automation_id]"
+                } else {
+                    ""
+                };
                 let covered = format!(
-                    "{}{}",
+                    "{}{}{}",
                     disabled_mark(node),
-                    if *covered { " [covered]" } else { "" }
+                    if *covered { " [covered]" } else { "" },
+                    match_note
                 );
                 let id = if node.informative {
                     String::new()
@@ -463,6 +533,82 @@ pub(crate) fn branch_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_prefers_name_marks_id_only_and_skips_midword_id_matches() {
+        let make = |id: u64, name: &str, automation_id: &str| state::ElementNode {
+            element_id: id,
+            control_type: "button".into(),
+            name: name.into(),
+            automation_id: automation_id.into(),
+            owner_handle: 1,
+            ..Default::default()
+        };
+        let id_only_mid = make(1, "", "_buttonExpand");
+        let id_only_word = make(2, "", "_buttonClose");
+        let by_name = make(3, "Settings", "panelAction");
+        let elements = [
+            (&id_only_mid, false),
+            (&id_only_word, false),
+            (&by_name, false),
+        ];
+        let windows = [(1, "App".to_string())];
+
+        // Mid-word "TON" must not match "_buttonExpand" or "_buttonClose".
+        let ton = Narrowing {
+            full_value: false,
+            find_value: false,
+            find: Some("ton".into()),
+            role: None,
+            summary: false,
+        };
+        let ton_out = ton.render(&windows, &elements, true, None);
+        assert!(ton_out.starts_with("Matches: 0"), "{ton_out}");
+
+        // Word-boundary "button" matches both automation ids and marks them id-only.
+        let button = Narrowing {
+            full_value: false,
+            find_value: false,
+            find: Some("button".into()),
+            role: None,
+            summary: false,
+        };
+        let button_out = button.render(&windows, &elements, true, None);
+        assert!(button_out.contains("Matches: 2"), "{button_out}");
+        assert!(button_out.contains("No name matches"), "{button_out}");
+        assert!(
+            button_out.contains("[matched automation_id]"),
+            "{button_out}"
+        );
+
+        // Name match ranks ahead of automation_id-only match even with a higher id.
+        let id_named = make(1, "", "openSettings");
+        let name_match = make(2, "Settings", "other");
+        let mixed = [(&id_named, false), (&name_match, false)];
+        let settings = Narrowing {
+            full_value: false,
+            find_value: false,
+            find: Some("settings".into()),
+            role: None,
+            summary: false,
+        };
+        let settings_out = settings.render(&windows, &mixed, true, None);
+        let name_pos = settings_out.find("id=2 ").unwrap();
+        let id_pos = settings_out.find("id=1 ").unwrap();
+        assert!(name_pos < id_pos, "{settings_out}");
+        assert!(
+            settings_out
+                .lines()
+                .any(|l| l.contains("id=1 ") && l.contains("[matched automation_id]")),
+            "{settings_out}"
+        );
+        assert!(
+            settings_out
+                .lines()
+                .any(|l| l.contains("id=2 ") && !l.contains("[matched automation_id]")),
+            "{settings_out}"
+        );
+    }
 
     #[test]
     fn a_combo_box_and_the_field_in_it_are_one_field() {
