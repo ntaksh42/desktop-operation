@@ -581,11 +581,7 @@ fn describe_stall_dialogs(dialogs: &[crate::win32_tree::Dialog]) -> String {
             text.push_str(&format!(", saying \"{}\"", dialog.text));
         }
         if !dialog.buttons.is_empty() {
-            let buttons: Vec<String> = dialog
-                .buttons
-                .iter()
-                .map(|button| format!("\"{button}\""))
-                .collect();
+            let buttons = dialog.formatted_buttons();
             text.push_str(&format!(", with buttons {}", buttons.join(", ")));
         }
         if dialog.unread {
@@ -683,6 +679,7 @@ mod tests {
             title: "変更の適用中".into(),
             text: String::new(),
             buttons: vec![],
+            button_enabled: Vec::new(),
             choices: Vec::new(),
             progress: false,
             unread: false,
@@ -953,6 +950,7 @@ mod tests {
             title: "Data transfer [sending]".to_string(),
             text: "Sending data...".to_string(),
             buttons: vec!["Cancel".to_string()],
+            button_enabled: Vec::new(),
             choices: Vec::new(),
             progress: false,
             unread: false,
@@ -968,6 +966,7 @@ mod tests {
             title: "Confirm".to_string(),
             text: "Overwrite?".to_string(),
             buttons: vec!["OK".to_string(), "Cancel".to_string()],
+            button_enabled: Vec::new(),
             choices: Vec::new(),
             progress: false,
             unread: false,
