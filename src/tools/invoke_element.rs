@@ -2372,6 +2372,13 @@ impl Acted {
                 if !control.states.is_empty() {
                     entry["state"] = json!(control.states.join("+"));
                 }
+                let value = control.value.trim();
+                if !control.states.contains(&"protected")
+                    && !value.is_empty()
+                    && snapshot::display_name(value) != snapshot::display_name(&control.name)
+                {
+                    entry["value"] = json!(value);
+                }
                 entry
             })
             .collect();
