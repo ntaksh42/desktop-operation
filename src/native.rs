@@ -481,6 +481,11 @@ pub(crate) fn post_double_click(host: isize, x: i32, y: i32) -> Result<(), Strin
     if !unsafe { IsWindow(Some(host)).as_bool() } {
         return Err(format!("The window is gone. {NOT_SENT}"));
     }
+    if !crate::window::is_enabled(crate::window::root_window(host.0 as isize)) {
+        return Err(format!(
+            "The window is blocked by a dialog; answer the dialog first. {NOT_SENT}"
+        ));
+    }
     let target = double_click_target(host, x, y);
     let (x, y) = if crate::list_view::is_list_view(target) {
         crate::list_view::pressable_point(target, x, y)

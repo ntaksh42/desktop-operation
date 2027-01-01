@@ -51,7 +51,8 @@ pub struct ClickParams {
     /// Mouse button to use. Defaults to `left`.
     pub button: Option<ClickButton>,
     /// Number of clicks: 0 = hover only, 1 = single, 2 = double, 3 = triple.
-    /// Defaults to 1.
+    /// Defaults to 1. In background mode, plain single left/right clicks and
+    /// double left clicks are posted without moving the mouse.
     pub clicks: Option<i64>,
     /// Optional keyboard modifier held atomically during the click.
     pub modifier: Option<String>,
@@ -129,10 +130,18 @@ pub fn click(params: ClickParams) -> Result<String, String> {
     }
     let window = named_window(&params)?;
     if crate::background::reason().is_some() {
-        if button == ClickButton::Middle || clicks != 1 || params.modifier.is_some() {
+        let allowed_double = clicks == 2 && button == ClickButton::Left;
+        if button == ClickButton::Middle
+            || (clicks != 1 && !allowed_double)
+            || params.modifier.is_some()
+        {
             crate::background::ensure_input_allowed(
-                "Click other than a plain single left or right click",
+                "Click other than a plain single left/right click or double left click",
             )?;
+        }
+        if allowed_double {
+            let point = resolve_point_required(params.loc, params.label)?;
+            return posted_double_click(point, window);
         }
         let has_loc = params.loc.is_some();
         if button == ClickButton::Left {
@@ -268,6 +277,30 @@ fn posted_click(
         "Single {} click posted at ({x},{y}) to the window there, without the mouse \
          (background mode).{observation}{}",
         button.label(),
+        if confirmed {
+            ""
+        } else {
+            " Look before repeating it."
+        }
+    ))
+}
+
+/// Background-mode double-click at a point: posted with `WM_LBUTTONDBLCLK`
+/// and `WM_LBUTTONUP` without moving the mouse or bringing the window forward.
+fn posted_double_click((x, y): (i32, i32), window: Option<isize>) -> Result<String, String> {
+    let host = window
+        .or_else(|| crate::native::host_at(x, y))
+        .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
+    crate::badge::set_target(host);
+    crate::delivery::attempt_instead();
+    let (confirmed, observation) =
+        super::invoke_element::observe_posted_click(host, (x, y), || {
+            crate::native::post_double_click(host, x, y)
+        })?;
+    crate::delivery::observed(confirmed);
+    Ok(format!(
+        "Double left click posted at ({x},{y}) to the window there, without the mouse \
+         (background mode).{observation}{}",
         if confirmed {
             ""
         } else {
