@@ -180,6 +180,9 @@ impl Narrowing {
             .is_none_or(|role| node.control_type.to_lowercase() == *role)
             && self.find.as_ref().is_none_or(|text| {
                 display_name(&node.name).to_lowercase().contains(text)
+                    || display_name(&node.placeholder)
+                        .to_lowercase()
+                        .contains(text)
                     || node.automation_id.to_lowercase().contains(text)
                     || (self.find_value && holds(node, text))
             })

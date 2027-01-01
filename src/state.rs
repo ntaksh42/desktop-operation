@@ -82,6 +82,8 @@ pub struct ElementNode {
     pub states: Vec<&'static str>,
     /// `ValuePattern.Value`, shortened; empty for a password field.
     pub value: String,
+    /// Hint text shown when an input field is empty (cue banner or HelpText).
+    pub placeholder: String,
     pub scroll_position: ScrollPosition,
     /// The control's own window, when it was read through window messages
     /// because UI Automation could not read it. Such a control is acted on

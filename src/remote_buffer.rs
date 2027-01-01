@@ -108,6 +108,15 @@ impl RemoteBuffer {
         answer
     }
 
+    /// Sends `message` to `window` with the buffer as its `wParam`.
+    pub fn ask_wparam(&self, window: HWND, message: u32, lparam: isize) -> Option<usize> {
+        let answer = send(window, message, self.buffer as usize, lparam);
+        if answer.is_none() {
+            self.unanswered.set(true);
+        }
+        answer
+    }
+
     /// Whether a control did not answer, so that it is asked nothing more.
     pub fn is_unanswered(&self) -> bool {
         self.unanswered.get()
