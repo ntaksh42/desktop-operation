@@ -1226,6 +1226,9 @@ pub struct Acted {
     picture_after: Option<(Instant, Picture)>,
     /// Whether that picture was seen to change by more than a little.
     picture_changed: bool,
+    /// Other visible windows of the same process before the action, checked
+    /// only when the acted-on window itself showed no change.
+    other_windows_before: Vec<(isize, String, Picture)>,
     /// The row or item double-clicked, when that was the action.
     double_clicked: Option<ElementNode>,
     _observation: Observation,
@@ -1466,6 +1469,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
     let mut failed = None;
     let mut closure = None;
     let mut picture_before = None;
+    let mut other_windows_before = Vec::new();
     for index in 0..elements.len() {
         let mut element = elements[index].clone();
         if stopped.is_some() {
@@ -1523,6 +1527,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             && reads_back_nothing(action, &element);
         if measure && action != ElementAction::DoubleClick {
             picture_before = Picture::of(owner, None).map(|picture| (owner, picture, None));
+            other_windows_before = sibling_pictures(owner);
         }
         // What a lone press does is watched for while the window is read, by
         // its picture (see `report_press`).
@@ -1637,6 +1642,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         started,
         picture_after: None,
         picture_changed: false,
+        other_windows_before,
         double_clicked: elements
             .pop()
             .filter(|_| action == ElementAction::DoubleClick),
@@ -1932,7 +1938,76 @@ impl Acted {
         if self.text_poll_budget.is_some() {
             self.read_opened_windows();
         }
+        if opened.is_empty()
+            && !self.picture_changed
+            && !self.other_windows_before.is_empty()
+            && self
+                .steps
+                .last()
+                .is_some_and(|step| step.sent == Delivery::Yes && !step.confirmed)
+        {
+            self.check_other_windows();
+        }
         self.finish("completed", &opened)
+    }
+
+    /// Checks sibling windows of the same process captured before the action
+    /// when the acted-on window itself showed no change.
+    fn check_other_windows(&mut self) {
+        let others = std::mem::take(&mut self.other_windows_before);
+        let until = Instant::now() + OTHER_WINDOW_PATIENCE;
+        let mut reported = false;
+        loop {
+            for (handle, title_before, before) in &others {
+                if !window::is_shown(*handle) {
+                    continue;
+                }
+                let Some(after) = Picture::of(*handle, None) else {
+                    continue;
+                };
+                let changed = after.changed_since(before);
+                let rect = after.small_change(before);
+                if changed < PICTURE_CHANGE_SHARE && rect.is_none() {
+                    continue;
+                }
+                let title = window::window_title(HWND(*handle as *mut _));
+                let title = if title.trim().is_empty() {
+                    title_before.as_str()
+                } else {
+                    title.as_str()
+                };
+                let (left, top, right, bottom) = rect.unwrap_or(after.screen);
+                let mut note = if changed >= PICTURE_CHANGE_SHARE {
+                    format!(
+                        "Other window {title:?} in the same process changed ({:.0}% of it, within ({left},{top})-({right},{bottom}) on the screen).",
+                        (changed * 100.0).max(1.0)
+                    )
+                } else {
+                    format!(
+                        "Other window {title:?} in the same process showed a small change within ({left},{top})-({right},{bottom}) on the screen."
+                    )
+                };
+                if let Some(kept) = snapshot::recent_read_of(Some(title)) {
+                    let report =
+                        text_change_report(*handle, Some(&kept), DEFAULT_TEXT_TIMEOUT, None);
+                    let changes: Vec<_> = report
+                        .changes
+                        .into_iter()
+                        .map(|change| change.line)
+                        .collect();
+                    if let Some(text) = describe_changes(&changes) {
+                        note.push(' ');
+                        note.push_str(&text);
+                    }
+                }
+                self.messages.push(note);
+                reported = true;
+            }
+            if reported || Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(PICTURE_INTERVAL);
+        }
     }
 
     /// Says which window acted on closed. A menu's popup has no title and
@@ -2907,6 +2982,42 @@ const PICTURE_INTERVAL: Duration = Duration::from_millis(50);
 const PRESS_READ_LIMIT: Duration = Duration::from_millis(1700);
 /// Most colour difference within a cell that is taken for no change.
 const PICTURE_TOLERANCE: u32 = 6;
+
+/// Most sibling windows of the same process sampled before an action.
+const MAX_OTHER_WINDOWS: usize = 4;
+
+/// How long sibling windows are watched when the acted-on window showed no change.
+const OTHER_WINDOW_PATIENCE: Duration = Duration::from_millis(150);
+
+/// Captures pictures of other visible titled top-level windows of `owner`'s
+/// process, preferring `owner`'s owning window first.
+fn sibling_pictures(owner: isize) -> Vec<(isize, String, Picture)> {
+    let root = window::root_window(owner);
+    let pid = window::process_id(root);
+    let direct_owner = window::owner_of(root);
+    let mut handles: Vec<isize> = window::all_top_level()
+        .into_iter()
+        .filter(|&handle| {
+            handle != root
+                && window::is_shown(handle)
+                && window::process_id(handle) == pid
+                && !window::is_captionless_popup(handle)
+                && !window::window_title(HWND(handle as *mut _))
+                    .trim()
+                    .is_empty()
+        })
+        .collect();
+    handles.sort_by_key(|&handle| if Some(handle) == direct_owner { 0 } else { 1 });
+    handles
+        .into_iter()
+        .take(MAX_OTHER_WINDOWS)
+        .filter_map(|handle| {
+            let title = window::window_title(HWND(handle as *mut _));
+            let picture = Picture::of(handle, None)?;
+            Some((handle, title, picture))
+        })
+        .collect()
+}
 
 /// What a window looked like, as the mean colour of each cell, for telling
 /// whether an action changed what it shows when no text or control did: a
