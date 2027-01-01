@@ -2780,6 +2780,103 @@ struct Picture {
     screen: ScreenRect,
 }
 
+/// Runs `act` and reports any window, dialog, popup menu, or picture change
+/// that followed on `host`. Returns `(confirmed, note)`. A picture change or
+/// no change stays unconfirmed.
+pub(super) fn observe_posted_click(
+    host: isize,
+    act: impl FnOnce() -> Result<(), String>,
+) -> Result<(bool, String), String> {
+    let root = window::root_window(host);
+    let pid = window::process_id(root);
+    let watch = semantic::OpenedWindows::since_now(root);
+    let popups_before = shown_popups(pid);
+    let picture_before = Picture::of(root, None);
+    act()?;
+
+    let mut new_popups: Vec<isize>;
+    let mut after_picture = None;
+    let deadline = Instant::now() + semantic::POSTED_CLICK_SETTLE;
+    loop {
+        new_popups = shown_popups(pid)
+            .into_iter()
+            .filter(|handle| !popups_before.contains(handle))
+            .collect();
+        let opened = !watch.titles().is_empty()
+            || !new_popups.is_empty()
+            || !window::is_shown(root)
+            || !window::is_enabled(root);
+        let picture = Picture::of(root, None);
+        if picture.is_some() {
+            after_picture = picture;
+        }
+        if opened || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(
+            PICTURE_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+
+    let mut notes = Vec::new();
+    let mut confirmed = false;
+    if !new_popups.is_empty() {
+        let mut controls = Vec::new();
+        for popup in new_popups.into_iter().take(MAX_OPENED_READS) {
+            if let Ok(capture) = snapshot::capture_popup_with_ids(popup) {
+                let nodes = capture
+                    .interactive_nodes
+                    .iter()
+                    .chain(&capture.scrollable_nodes);
+                controls.extend(new_controls(nodes, None));
+                snapshot::retain_popup_observation(capture);
+            }
+        }
+        if !controls.is_empty() {
+            confirmed = true;
+            let known = state::combined_state();
+            if let Some(listed) =
+                describe_new_controls(&controls, &WindowTitles::of(&controls), known.as_ref())
+            {
+                notes.push(format!("\n{listed}"));
+            }
+        }
+    }
+    if let Some(answer) = describe_answer(&watch) {
+        if !watch.titles().is_empty() {
+            confirmed = true;
+        }
+        notes.push(answer);
+    }
+    if notes.is_empty() {
+        match (picture_before, after_picture) {
+            (Some(before), Some(after)) => {
+                let changed = after.changed_since(&before);
+                if changed >= PICTURE_CHANGE_SHARE {
+                    let (left, top, right, bottom) =
+                        after.small_change(&before).unwrap_or(after.screen);
+                    notes.push(format!(
+                        " The window's picture changed ({:.0}% of it, within ({left},{top})-({right},{bottom}) on the screen). A window also repaints when the focus or a selection moves, so this does not show that the action took effect; Screenshot the window to see.",
+                        (changed * 100.0).max(1.0)
+                    ));
+                } else if let Some((left, top, right, bottom)) = after.small_change(&before) {
+                    notes.push(format!(
+                        " A small part of the window's picture changed, within ({left},{top})-({right},{bottom}) on the screen. Screenshot the window to see."
+                    ));
+                } else {
+                    notes.push(
+                        " No window, menu, or visible change was seen after the click.".to_string(),
+                    );
+                }
+            }
+            _ => {
+                notes.push(" No window or menu opened, and the window gave no picture to compare; Screenshot the window to see.".to_string());
+            }
+        }
+    }
+    Ok((confirmed, notes.concat()))
+}
+
 /// Runs `act`, and tells whether the picture of `window` changed after it:
 /// `None` when no picture could be taken.
 pub(super) fn picture_changes(

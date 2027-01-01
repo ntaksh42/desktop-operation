@@ -335,12 +335,17 @@ elseif ($Scene -eq 'canvas') {
     # Areas drawn by the application, one window's over the other's.
     $canvas = Add-Control Panel 'canvas' (20, 20, 400, 300)
     $canvas.BackColor = 'White'
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    [void]$menu.Items.Add('Copy item', $null, { & $say 'menu copy' })
+    [void]$menu.Items.Add('Delete item', $null, { & $say 'menu delete' })
+    $canvas.ContextMenuStrip = $menu
     $canvas.Add_MouseDown({ & $say 'canvas' })
     $canvas.Add_MouseWheel({ & $say 'wheel' })
     $canvasEditor = New-Object System.Windows.Forms.TextBox
     $canvasEditor.Visible = $false
     $canvas.Controls.Add($canvasEditor)
     $canvas.Add_MouseDown({
+            if ($_.Button -ne 'Left') { return }
             $canvasEditor.SetBounds($_.X - 10, $_.Y - 10, 120, 24)
             $canvasEditor.Visible = $true
             $canvasEditor.Focus()
