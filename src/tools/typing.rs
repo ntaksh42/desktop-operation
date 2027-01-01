@@ -318,18 +318,37 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
             // application or drops it; the window still showing the text
             // tells which.
             let owner = crate::window::root_window(node.owner_handle);
-            if !params.text.trim().is_empty() && window_shows(owner, &params.text) == Some(false) {
-                return Ok(format!(
-                    "Typed into {} and posted Enter (background mode), but the window no \
-                     longer shows {}: the application dropped the text. It takes it only \
-                     from a real Enter; ask the user before passing headed=true.",
-                    describe_node(&node),
-                    quoted(&params.text).0
-                ));
-            }
+            let shown = if params.text.trim().is_empty() {
+                None
+            } else {
+                shown_after_enter(owner, &params.text, node.bounding_box)
+            };
             let answer = watch
                 .as_ref()
                 .and_then(super::invoke_element::describe_answer);
+            match shown {
+                Some(AfterEnter::Dropped) => {
+                    return Ok(format!(
+                        "Typed into {} and posted Enter (background mode), but the window no \
+                         longer shows {}: the application dropped the text. It takes it only \
+                         from a real Enter; ask the user before passing headed=true.{}",
+                        describe_node(&node),
+                        quoted(&params.text).0,
+                        answer.unwrap_or_default()
+                    ));
+                }
+                Some(AfterEnter::Unreadable) => {
+                    return Ok(format!(
+                        "Typed into {} and posted Enter (background mode). {value} The window \
+                         no longer shows the text, and what is in the field's place now cannot \
+                         be read, so whether the application took it is not known. Screenshot \
+                         the window to see before typing it again.{}",
+                        describe_node(&node),
+                        answer.unwrap_or_default()
+                    ));
+                }
+                Some(AfterEnter::Shown) | None => {}
+            }
             return Ok(format!(
                 "Typed into {} and posted Enter (background mode). {value} {}",
                 describe_node(&node),
@@ -360,15 +379,15 @@ fn type_in_background(params: TypeParams) -> Result<String, String> {
         ));
     }
     let point = resolve_point_required(params.loc, params.label)?;
-    posted_keys(target_window, point, &params.text, press_enter)?;
+    let landing = posted_keys(target_window, point, &params.text, press_enter)?;
     let enter = if press_enter { " and Enter" } else { "" };
     Ok(format!(
         "Clicked ({},{}) and typed {}{enter} by posting messages, without the mouse or \
-         keyboard (background mode); the text went where that click put the caret. \
-         Look before repeating it.",
+         keyboard (background mode); {}. Look before repeating it.",
         point.0,
         point.1,
-        quoted(&params.text).0
+        quoted(&params.text).0,
+        landing.describe()
     ))
 }
 
@@ -401,6 +420,43 @@ fn what_is_not_known(node: &crate::state::ElementNode, text: &str) -> String {
     note
 }
 
+/// What is known of where posted characters went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Landing {
+    /// Into an editor the application opened at the point.
+    Editor,
+    /// Into the control at the point, which has a text caret of its own.
+    Control,
+    /// Into the control at the point, which did not tell which part took them.
+    Unknown,
+}
+
+impl Landing {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Editor => "the application opened its editor there for the text",
+            Self::Control => "the text went to the control there",
+            Self::Unknown => {
+                "the text went to the control there, but which part of it, such as which cell of \
+                 a grid, could not be told"
+            }
+        }
+    }
+}
+
+/// How long an application that does not answer gets to handle the first
+/// character, or Escape.
+const EDITOR_WAIT: Duration = Duration::from_secs(2);
+
+/// Answers of an application after which it has handled a posted character: it
+/// answers a sent message before it takes the next posted one, and not while
+/// it handles one. The one past the second leaves room for an editor opened by
+/// a message the application posts to itself. One opened by a timer can still
+/// come later.
+const ANSWERS_AFTER_KEY: usize = 3;
+const ANSWER_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_QUICK_ANSWERS: usize = 100;
+
 /// Focuses what is at the screen point by a posted click, then posts `text`
 /// and, when `enter`, the Enter key to it. Nothing is typed when the click
 /// left the keyboard focus elsewhere, such as in another field of the window.
@@ -409,8 +465,8 @@ pub(crate) fn posted_keys(
     (x, y): (i32, i32),
     text: &str,
     enter: bool,
-) -> Result<(), String> {
-    use crate::native::{PostedButton, host_at, is_within, post_click, post_typing, thread_focus};
+) -> Result<Landing, String> {
+    use crate::native::{PostedButton, host_at, is_within, post_click, thread_focus};
     let host = window
         .or_else(|| host_at(x, y))
         .ok_or_else(|| format!("No window is at ({x},{y}). {}", semantic::NOT_SENT))?;
@@ -444,16 +500,234 @@ pub(crate) fn posted_keys(
             crate::semantic::MAYBE_SENT
         ));
     };
-    post_typing(focus, text, enter)
-        .map_err(|error| error.replace(semantic::NOT_SENT, crate::semantic::MAYBE_SENT))?;
+    let landing = post_to_focus(focus, (x, y), text, enter).map_err(|error| {
+        crate::delivery::observed(false);
+        error.replace(semantic::NOT_SENT, crate::semantic::MAYBE_SENT)
+    })?;
     std::thread::sleep(input_sim::input_settle_delay());
     crate::delivery::observed(false);
-    Ok(())
+    Ok(landing)
 }
 
-/// Whether the window `owner` shows `text` as the name or value of any of
-/// its elements, or `None` when it could not be read.
-fn window_shows(owner: isize, text: &str) -> Option<bool> {
+/// Posts `text` and Enter to `focus`, which a click at the point focused.
+///
+/// A grid takes the focus as a whole, so the focus does not tell which cell
+/// the click chose, and some grids choose none for a posted click. Most open
+/// an editor over the current cell for the first character, so that one is
+/// sent alone: an editor elsewhere than the point is closed with Escape before
+/// it holds more, and one at the point gets the rest and Enter, as it would
+/// from a keyboard. A grid can pass over spaces, so they are sent alone too.
+/// Where the first other character opens no editor, the rest goes to the
+/// control, and one that opened after all is checked before Enter.
+fn post_to_focus(
+    focus: windows::Win32::Foundation::HWND,
+    point: (i32, i32),
+    text: &str,
+    enter: bool,
+) -> Result<Landing, String> {
+    use crate::native::{has_caret, post_typing, shown_children};
+    if has_caret(focus) {
+        post_typing(focus, text, enter)?;
+        return Ok(Landing::Control);
+    }
+    let shown_before = shown_children(window::root_window(focus.0 as isize));
+    let mut left = text;
+    while let Some(next) = left.chars().next() {
+        let (one, rest) = left.split_at(next.len_utf8());
+        post_typing(focus, one, false)?;
+        left = rest;
+        if let Some(editor) = editor_after_keys(focus, 1)? {
+            check_editor(focus, editor, point, &shown_before)?;
+            post_typing(editor, left, enter)?;
+            return Ok(Landing::Editor);
+        }
+        if has_caret(focus) {
+            post_typing(focus, left, enter)?;
+            return Ok(Landing::Control);
+        }
+        if !next.is_whitespace() {
+            break;
+        }
+    }
+    if !left.is_empty() {
+        post_typing(focus, left, false)?;
+        if let Some(editor) = editor_after_keys(focus, left.chars().count())? {
+            check_editor(focus, editor, point, &shown_before)?;
+            // The characters before the one that opened it went to the grid,
+            // and maybe some after it.
+            let held = is_edit(editor)
+                .then(|| crate::win32_tree::window_text(editor))
+                .flatten();
+            if held.as_deref() != Some(text) {
+                return Err(format!(
+                    "The application opened its editor at the point only after some of the text, \
+                     and it holds {} now, so Enter was not sent. {}",
+                    held.map_or("what cannot be read".to_string(), |held| quoted(&held).0),
+                    semantic::MAYBE_SENT
+                ));
+            }
+            post_typing(editor, "", enter)?;
+            return Ok(Landing::Editor);
+        }
+    }
+    post_typing(focus, "", enter)?;
+    Ok(Landing::Unknown)
+}
+
+fn is_edit(window: windows::Win32::Foundation::HWND) -> bool {
+    crate::win32_tree::class_name(window)
+        .to_ascii_lowercase()
+        .contains("edit")
+}
+
+/// The window that `focus` handed the keyboard focus to for the `keys`
+/// characters posted to it, or `None` once it has handled them and kept the
+/// focus.
+fn editor_after_keys(
+    focus: windows::Win32::Foundation::HWND,
+    keys: usize,
+) -> Result<Option<windows::Win32::Foundation::HWND>, String> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_NULL;
+    let start = std::time::Instant::now();
+    // Between two answers the application takes at least one more character.
+    let quick = keys.saturating_sub(1).min(MAX_QUICK_ANSWERS);
+    let mut answers = 0;
+    loop {
+        let editor = crate::native::thread_focus(focus).filter(|&now| now != focus);
+        if editor.is_some()
+            || crate::native::has_caret(focus)
+            || answers >= quick + ANSWERS_AFTER_KEY
+        {
+            return Ok(editor);
+        }
+        if start.elapsed() >= EDITOR_WAIT {
+            return Err(format!(
+                "The application stopped answering while it was typed into, so where the text \
+                 goes could not be told; the rest of it and Enter were not sent. {}",
+                semantic::MAYBE_SENT
+            ));
+        }
+        if crate::win32_tree::send(focus, WM_NULL, 0, 0).is_some() {
+            answers += 1;
+        }
+        std::thread::sleep(if answers < quick {
+            Duration::from_millis(1)
+        } else {
+            ANSWER_INTERVAL
+        });
+    }
+}
+
+/// Makes sure that `editor`, which took the focus for characters posted to
+/// `focus`, is at the point and ready for more. One the application opened
+/// elsewhere is closed with Escape.
+fn check_editor(
+    focus: windows::Win32::Foundation::HWND,
+    editor: windows::Win32::Foundation::HWND,
+    (x, y): (i32, i32),
+    shown_before: &[isize],
+) -> Result<(), String> {
+    use crate::win32_tree::{rect_of, send, window_text};
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, WM_NULL};
+    let root = window::root_window(focus.0 as isize);
+    if window::root_window(editor.0 as isize) != root {
+        return Err(format!(
+            "The text brought up {:?}, which took the keyboard focus, so it was not typed to \
+             the end and Enter was not sent. {}",
+            window::shown_name(window::root_window(editor.0 as isize)),
+            semantic::MAYBE_SENT
+        ));
+    }
+    let opened = |window: windows::Win32::Foundation::HWND| {
+        !shown_before.contains(&(window.0 as isize)) && window::is_shown(window.0 as isize)
+    };
+    let at_point = || {
+        is_near(rect_of(editor), (x, y))
+            || unsafe { GetParent(editor) }
+                .is_ok_and(|parent| opened(parent) && is_near(rect_of(parent), (x, y)))
+    };
+    // The focus moves while the application still handles the character, maybe
+    // before the editor is in its place. It answers once it is done with it.
+    let _ = send(editor, WM_NULL, 0, 0);
+    if semantic::poll_until(Duration::from_millis(50), at_point) {
+        // Once the editor shows the character, the rest comes after it.
+        if is_edit(editor) {
+            semantic::poll_until(Duration::from_millis(100), || {
+                window_text(editor).is_none_or(|text| !text.is_empty())
+            });
+        }
+        return Ok(());
+    }
+    let rect = rect_of(editor);
+    let place = format!(
+        "({},{}), {}x{}",
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top
+    );
+    if !opened(editor) {
+        return Err(format!(
+            "The text moved the keyboard focus to another control, at {place}, so it was not \
+             typed to the end. {}",
+            semantic::MAYBE_SENT
+        ));
+    }
+    let undone = if escape_cancels_window(editor, root) {
+        "and it was left open with what was typed, because Escape could close the whole dialog"
+    } else {
+        crate::native::post_key_escape(editor)?;
+        if semantic::poll_until(EDITOR_WAIT, || !window::is_shown(editor.0 as isize)) {
+            "which Escape took back"
+        } else {
+            "and it is still open after Escape, so what was typed may be left in it"
+        }
+    };
+    Err(format!(
+        "The posted click did not choose what is at ({x},{y}): the application opened its \
+         editor for the text at {place} instead, {undone}. Enter was not sent. \
+         It may take only a real click there; look for another way in, such as a file \
+         it can import, or ask the user before passing headed=true. {}",
+        semantic::MAYBE_SENT
+    ))
+}
+
+/// Whether Escape posted to `editor` can be taken as Cancel by the dialog
+/// `root` around it: a dialog takes it unless the editor asks for all keys.
+fn escape_cancels_window(editor: windows::Win32::Foundation::HWND, root: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{DLGC_WANTALLKEYS, WM_GETDLGCODE};
+    let owner = window::owner_of(root);
+    let is_dialog = crate::win32_tree::class_name(windows::Win32::Foundation::HWND(root as *mut _))
+        == "#32770"
+        || owner.is_some_and(|owner| !window::is_enabled(owner));
+    is_dialog
+        && crate::win32_tree::send(editor, WM_GETDLGCODE, 0, 0)
+            .is_none_or(|code| code & DLGC_WANTALLKEYS as usize == 0)
+}
+
+/// Whether the point is in `rect`, or on the border an editor leaves free in
+/// the cell it covers.
+fn is_near(rect: windows::Win32::Foundation::RECT, (x, y): (i32, i32)) -> bool {
+    const BORDER: i32 = 2;
+    (rect.left - BORDER..rect.right + BORDER).contains(&x)
+        && (rect.top - BORDER..rect.bottom + BORDER).contains(&y)
+}
+
+/// What a window shows of a text after Enter was posted to its field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterEnter {
+    Shown,
+    /// Nowhere, though what is in the field's place can be read.
+    Dropped,
+    /// Nowhere, and nothing in the field's place can be read, as in a grid
+    /// that draws its cells.
+    Unreadable,
+}
+
+/// Looks for `text` as the name or value of any element of the window
+/// `owner`. `place` is where the field was. `None` when the window could not
+/// be read.
+fn shown_after_enter(owner: isize, text: &str, place: (i32, i32, i32, i32)) -> Option<AfterEnter> {
     let read = crate::tools::snapshot::capture_window_with_ids(owner).ok()?;
     let text = text.trim();
     let shows = read
@@ -466,7 +740,47 @@ fn window_shows(owner: isize, text: &str) -> Option<bool> {
             .value_text
             .iter()
             .any(|(_, value)| value.contains(text));
-    Some(shows)
+    if shows {
+        return Some(AfterEnter::Shown);
+    }
+    let readable = read
+        .interactive_nodes
+        .iter()
+        .chain(&read.informative_nodes)
+        .any(|node| {
+            reads_place(
+                (&node.control_type, &node.name, &node.value),
+                node.bounding_box,
+                place,
+            )
+        });
+    Some(if readable {
+        AfterEnter::Dropped
+    } else {
+        AfterEnter::Unreadable
+    })
+}
+
+/// Whether an element is what a field at `place` left behind, such as the cell
+/// it was open over, and tells its text: not the row, grid or pane around it,
+/// whose name says nothing of the one cell.
+fn reads_place(
+    (control_type, name, value): (&str, &str, &str),
+    (left, top, right, bottom): (i32, i32, i32, i32),
+    place: (i32, i32, i32, i32),
+) -> bool {
+    // An editor can reach a little into the next row.
+    let middle = (place.1 + place.3) / 2;
+    let overlaps = left.max(place.0) < right.min(place.2) && (top..bottom).contains(&middle);
+    let cell_sized =
+        bottom - top <= 2 * (place.3 - place.1) && right - left <= 2 * (place.2 - place.0);
+    let tells_text = match control_type {
+        "list" | "table" | "datagrid" | "tree" | "pane" | "group" | "window" => false,
+        // Their value is read, so an empty one is known to be empty.
+        "edit" | "combobox" | "spinner" => true,
+        _ => !name.trim().is_empty() || !value.trim().is_empty(),
+    };
+    overlaps && cell_sized && tells_text
 }
 
 /// The window that gets the Enter after the text of `node` was set: the one
@@ -770,6 +1084,33 @@ fn wait_for_pasted_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_editor_covers_its_cell_but_not_the_next_one() {
+        let editor = windows::Win32::Foundation::RECT {
+            left: 100,
+            top: 50,
+            right: 200,
+            bottom: 66,
+        };
+        assert!(is_near(editor, (150, 58)));
+        assert!(is_near(editor, (150, 48)), "the border of the cell");
+        assert!(!is_near(editor, (150, 76)), "the middle of the next row");
+        assert!(!is_near(editor, (250, 58)), "the next column");
+    }
+
+    #[test]
+    fn only_the_cell_itself_tells_what_it_holds() {
+        let place = (100, 50, 200, 66);
+        let reads = |element, bounds| reads_place(element, bounds, place);
+        assert!(reads(("text", "two", ""), (102, 52, 130, 64)));
+        assert!(reads(("edit", "", ""), place));
+        assert!(!reads(("text", "three", ""), (100, 74, 200, 90)));
+        assert!(!reads(("text", "next row", ""), (100, 65, 200, 81)));
+        assert!(!reads(("dataitem", "", ""), place));
+        assert!(!reads(("listitem", "first column", ""), (0, 50, 400, 66)));
+        assert!(!reads(("pane", "Values", ""), (100, 50, 200, 80)));
+    }
 
     #[test]
     fn paste_confirmation_does_not_trust_existing_or_partial_text() {

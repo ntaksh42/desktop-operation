@@ -209,6 +209,8 @@ Without `headed`, the value is set and read back: `Field now holds "..."` (a lon
 
 When the value makes the application open a window, such as a question before a setting applies, the answer gives its title, text and buttons with their ids. MultiEdit does the same.
 
+Where UI Automation cannot write the field at `loc`, a click and the characters are posted instead. The first character goes alone to see where the application opens its editor. At the point, the editor gets the rest and Enter. Elsewhere, as in a grid that ignores posted clicks, the editor is closed with Escape and the call fails without overwriting that cell. After Enter, an answer that what is in the field's place cannot be read means the text may have been taken: take a Screenshot before typing it again.
+
 With `headed`, the field is clicked and typed into, and `clear=true` tries UIA `ValuePattern::SetValue("")` first, falling back to Ctrl+A then Backspace when no writable `ValuePattern` exists. If the click does not bring the keyboard to the clicked window, as when another program's floating button lies over the field, nothing is typed and the call fails; with an id, a part of the field that is not covered is clicked instead. Text of 20+ UTF-8 bytes containing none of `\n`, `\t`, `\r` uses clipboard paste only when the clipboard has no non-text formats; otherwise it is sent per keystroke. The prior text is restored unless another application changed the clipboard. Partial paste delivery returns an error without resending; unverifiable delivery returns a warning. `\n` becomes Enter, `\t` becomes Tab.
 
 ### Scroll

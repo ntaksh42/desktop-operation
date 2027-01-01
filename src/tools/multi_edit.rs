@@ -177,9 +177,9 @@ fn multi_edit_in_background(params: MultiEditParams) -> Result<String, String> {
             }
             EditTarget::Posted(window, point) => {
                 let label = format!("({},{})", point.0, point.1);
-                typing::posted_keys(*window, *point, text, false)
+                let landing = typing::posted_keys(*window, *point, text, false)
                     .map_err(|error| stopped_at(index, total, &lines, &label, &error))?;
-                lines.push(format!("{label}: posted '{text}' without the mouse or keyboard; look before repeating it."));
+                lines.push(format!("{label}: posted '{text}' without the mouse or keyboard; {}. Look before repeating it.", landing.describe()));
             }
         }
     }
