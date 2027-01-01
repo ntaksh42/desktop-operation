@@ -779,6 +779,37 @@ pub(crate) fn has_usable_child(window: HWND) -> bool {
     found
 }
 
+/// The child windows of `window`, at any depth, that are shown.
+pub(crate) fn shown_children(window: isize) -> Vec<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, IsWindowVisible};
+    unsafe extern "system" fn look(child: HWND, shown: LPARAM) -> windows::core::BOOL {
+        if unsafe { IsWindowVisible(child) }.as_bool() {
+            unsafe { (*(shown.0 as *mut Vec<isize>)).push(child.0 as isize) };
+        }
+        true.into()
+    }
+    let mut shown = Vec::new();
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(HWND(window as *mut _)),
+            Some(look),
+            LPARAM(&mut shown as *mut Vec<isize> as isize),
+        )
+    };
+    shown
+}
+
+/// Posts Escape to `window` itself.
+pub(crate) fn post_key_escape(window: HWND) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+    let escape = WPARAM(VK_ESCAPE.0 as usize);
+    unsafe { PostMessageW(Some(window), WM_KEYDOWN, escape, LPARAM(1)) }
+        .map_err(|error| format!("Escape could not be posted: {error}. {MAYBE_SENT}"))?;
+    let _ = unsafe { PostMessageW(Some(window), WM_KEYUP, escape, LPARAM(0xC000_0001)) };
+    Ok(())
+}
+
 /// Whether `window` itself shows a text caret, as a field that is typed into
 /// does while it has the focus.
 pub(crate) fn has_caret(window: HWND) -> bool {
