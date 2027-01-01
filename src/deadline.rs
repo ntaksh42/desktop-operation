@@ -169,6 +169,14 @@ pub fn sent(delivered: Option<bool>) {
     }
 }
 
+/// Notes that the call this thread runs waits out work the application shows
+/// progress of, so a progress dialog does not end the call early.
+pub fn allow_progress() {
+    if let Some(call) = current() {
+        call.waits_out_progress.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Notes the step the call this thread runs is about to begin, and whether
 /// that or a later one waits out work the application shows progress of, so
 /// that a progress dialog does not end the call.
@@ -525,40 +533,7 @@ impl Stall {
             };
         }
         let mut text = lead(waited, sent);
-        for dialog in &dialogs {
-            // A dialog whose own thread stopped is not what the call waits
-            // for: its application is busy, and answering it does nothing.
-            if crate::window::is_hung(dialog.handle) {
-                text.push_str(&format!(
-                    "\nDialog \"{}\" is open but not responding: its application is busy.",
-                    dialog.title
-                ));
-                continue;
-            }
-            text.push_str(&format!(
-                "\nA dialog is waiting for an answer: \"{}\"",
-                dialog.title
-            ));
-            if !dialog.text.is_empty() {
-                text.push_str(&format!(", saying \"{}\"", dialog.text));
-            }
-            if !dialog.buttons.is_empty() {
-                let buttons: Vec<String> = dialog
-                    .buttons
-                    .iter()
-                    .map(|button| format!("\"{button}\""))
-                    .collect();
-                text.push_str(&format!(", with buttons {}", buttons.join(", ")));
-            }
-            if dialog.unread {
-                text.push_str(" (a part of it did not answer, so it may say more)");
-            }
-            text.push('.');
-        }
-        text.push_str(
-            "\nWhen the task says which answer to give, press that button with InvokeElement \
-             (window=<dialog title>, find=<button>, role=button); otherwise ask the user.",
-        );
+        text.push_str(&describe_stall_dialogs(&dialogs));
         let dialog = dialogs
             .iter()
             .find(|dialog| involved.contains(&dialog.pid))
@@ -574,6 +549,61 @@ impl Stall {
             pictures: Vec::new(),
         }
     }
+}
+
+fn describe_stall_dialogs(dialogs: &[crate::win32_tree::Dialog]) -> String {
+    let mut text = String::new();
+    let mut any_asks = false;
+    for dialog in dialogs {
+        // A dialog whose own thread stopped is not what the call waits
+        // for: its application is busy, and answering it does nothing.
+        if crate::window::is_hung(dialog.handle) {
+            text.push_str(&format!(
+                "\nDialog \"{}\" is open but not responding: its application is busy.",
+                dialog.title
+            ));
+            continue;
+        }
+        let asks = dialog.asks() || dialog.unread;
+        any_asks |= asks;
+        if asks {
+            text.push_str(&format!(
+                "\nA dialog is waiting for an answer: \"{}\"",
+                dialog.title
+            ));
+        } else {
+            text.push_str(&format!(
+                "\nDialog \"{}\" is open (it may be showing progress, not asking a question)",
+                dialog.title
+            ));
+        }
+        if !dialog.text.is_empty() {
+            text.push_str(&format!(", saying \"{}\"", dialog.text));
+        }
+        if !dialog.buttons.is_empty() {
+            let buttons: Vec<String> = dialog
+                .buttons
+                .iter()
+                .map(|button| format!("\"{button}\""))
+                .collect();
+            text.push_str(&format!(", with buttons {}", buttons.join(", ")));
+        }
+        if dialog.unread {
+            text.push_str(" (a part of it did not answer, so it may say more)");
+        }
+        if asks {
+            text.push('.');
+        } else {
+            text.push_str(". Do not press its button unless the user asks to cancel.");
+        }
+    }
+    if any_asks {
+        text.push_str(
+            "\nWhen the task says which answer to give, press that button with InvokeElement \
+             (window=<dialog title>, find=<button>, role=button); otherwise ask the user.",
+        );
+    }
+    text
 }
 
 /// What to say about the window `handle` titled `title`, and a picture of it
@@ -913,5 +943,37 @@ mod tests {
         assert!(is_stalled(u32::MAX - 2));
         end(&call);
         assert!(!is_stalled(u32::MAX - 2));
+    }
+
+    #[test]
+    fn describe_stall_dialogs_does_not_prompt_to_cancel_progress_dialog() {
+        let cancel_only = crate::win32_tree::Dialog {
+            handle: 0,
+            pid: 7,
+            title: "Data transfer [sending]".to_string(),
+            text: "Sending data...".to_string(),
+            buttons: vec!["Cancel".to_string()],
+            choices: Vec::new(),
+            progress: false,
+            unread: false,
+        };
+        let text = describe_stall_dialogs(&[cancel_only]);
+        assert!(text.contains("may be showing progress"), "{text}");
+        assert!(!text.contains("waiting for an answer"), "{text}");
+        assert!(!text.contains("press that button"), "{text}");
+
+        let question = crate::win32_tree::Dialog {
+            handle: 0,
+            pid: 7,
+            title: "Confirm".to_string(),
+            text: "Overwrite?".to_string(),
+            buttons: vec!["OK".to_string(), "Cancel".to_string()],
+            choices: Vec::new(),
+            progress: false,
+            unread: false,
+        };
+        let text = describe_stall_dialogs(&[question]);
+        assert!(text.contains("waiting for an answer"), "{text}");
+        assert!(text.contains("press that button"), "{text}");
     }
 }

@@ -825,6 +825,7 @@ pub fn wait_for(params: WaitForParams) -> Result<String, String> {
     let condition = normalize_condition(&params.condition)?;
 
     let timeout = validate_timeout(params.timeout)?.as_secs_f64();
+    crate::deadline::allow_progress();
     let interval = params.interval.unwrap_or(DEFAULT_INTERVAL);
     if !(interval > MIN_INTERVAL && interval <= MAX_INTERVAL) {
         return Err(format!(

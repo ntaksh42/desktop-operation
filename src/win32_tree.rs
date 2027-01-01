@@ -1239,12 +1239,19 @@ pub(crate) fn is_dialog(window: HWND) -> bool {
 /// shows progress not counted when `progress_is_fine`.
 pub(crate) fn has_dialog(pids: &[u32], except: &[isize], progress_is_fine: bool) -> bool {
     open_dialogs().into_iter().any(|handle| {
-        !except.contains(&handle)
-            && pids.contains(&crate::window::process_id(handle))
-            && !(progress_is_fine
-                && is_progress_title(&crate::window::window_title(HWND(
-                    handle as *mut core::ffi::c_void,
-                ))))
+        if except.contains(&handle) || !pids.contains(&crate::window::process_id(handle)) {
+            return false;
+        }
+        if !progress_is_fine {
+            return true;
+        }
+        let title = crate::window::window_title(HWND(handle as *mut core::ffi::c_void));
+        if is_progress_title(&title) {
+            return false;
+        }
+        // A dialog with a progress bar, no buttons, or only a non-OK button
+        // (such as Cancel) may be showing progress rather than asking.
+        dialog_at(handle).is_none_or(|dialog| dialog.asks() || dialog.unread)
     })
 }
 
