@@ -2570,11 +2570,7 @@ pub(super) fn describe_dialog(dialog: &crate::win32_tree::Dialog) -> String {
             crate::tools::snapshot::one_line(&format!("{text}{cut}"))
         );
     }
-    let buttons: Vec<String> = dialog
-        .buttons
-        .iter()
-        .map(|button| format!("{button:?}"))
-        .collect();
+    let buttons = dialog.formatted_buttons();
     line += &format!(", with buttons {}.", buttons.join(", "));
     if !dialog.choices.is_empty() {
         line += &format!(" It also has {}.", dialog.choices.join(", "));
@@ -3988,6 +3984,7 @@ mod tests {
             title: "App".to_string(),
             text: "x".repeat(MAX_DIALOG_TEXT + 5),
             buttons: vec!["OK".to_string(), "Cancel".to_string()],
+            button_enabled: Vec::new(),
         };
         let line = describe_dialog(&dialog);
         assert!(line.starts_with("Dialog \"App\" says \"xxx"), "{line}");

@@ -1344,6 +1344,8 @@ pub(crate) struct Dialog {
     /// Its static text, lines joined with spaces.
     pub text: String,
     pub buttons: Vec<String>,
+    /// Whether each entry in `buttons` is currently enabled (parallel to `buttons`).
+    pub button_enabled: Vec<bool>,
     /// Its check boxes and radio buttons, each with its role and state.
     pub choices: Vec<String>,
     /// Whether it shows a progress bar.
@@ -1353,6 +1355,21 @@ pub(crate) struct Dialog {
 }
 
 impl Dialog {
+    /// Formats button labels for display, marking disabled ones with `[disabled]`.
+    pub fn formatted_buttons(&self) -> Vec<String> {
+        self.buttons
+            .iter()
+            .enumerate()
+            .map(|(index, button)| {
+                if self.button_enabled.get(index).copied().unwrap_or(true) {
+                    format!("{button:?}")
+                } else {
+                    format!("{button:?} [disabled]")
+                }
+            })
+            .collect()
+    }
+
     /// Whether it asks something that only an answer takes away, rather than
     /// shows how far some work is: it offers a choice, or only to be
     /// acknowledged.
@@ -1409,6 +1426,7 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
     let mut labels: Vec<(Option<RECT>, String)> = Vec::new();
     let mut fields: Vec<(Option<RECT>, String)> = Vec::new();
     let mut buttons = Vec::new();
+    let mut button_enabled = Vec::new();
     let mut choices = Vec::new();
     let mut progress = false;
     let mut unread = false;
@@ -1446,7 +1464,10 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
             continue;
         }
         match role {
-            Some(Role::Button) => buttons.push(label),
+            Some(Role::Button) => {
+                buttons.push(label);
+                button_enabled.push(unsafe { IsWindowEnabled(child) }.as_bool());
+            }
             Some(Role::Label) => labels.push((window_rect(child), label)),
             Some(Role::Edit) => fields.push((window_rect(child), label)),
             Some(kind @ (Role::CheckBox | Role::Radio)) => {
@@ -1473,6 +1494,7 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
         title: crate::window::window_title(window),
         text: shorten(&text.join(" ")),
         buttons,
+        button_enabled,
         choices,
         progress,
         unread,
@@ -1531,6 +1553,25 @@ fn window_rect(window: HWND) -> Option<RECT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_buttons_marks_only_disabled_buttons() {
+        let dialog = Dialog {
+            handle: 0,
+            pid: 0,
+            title: "Entry Check".into(),
+            text: String::new(),
+            buttons: vec!["OK".into(), "Cancel".into()],
+            button_enabled: vec![false, true],
+            choices: Vec::new(),
+            progress: false,
+            unread: false,
+        };
+        assert_eq!(
+            dialog.formatted_buttons(),
+            vec!["\"OK\" [disabled]", "\"Cancel\""]
+        );
+    }
 
     #[test]
     fn pair_dialog_labels_and_fields_joins_same_row_values() {
