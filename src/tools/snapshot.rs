@@ -1881,6 +1881,12 @@ fn capture_inner_with_format(
                 scan_notes += "\n  ";
                 scan_notes += line;
             }
+            if unlisted.len() > MAX_UNREAD_AREAS {
+                scan_notes += &format!(
+                    "\n  ... ({} more areas omitted)",
+                    unlisted.len() - MAX_UNREAD_AREAS
+                );
+            }
         }
     }
     scan_notes.extend(partial_lists);
@@ -1891,6 +1897,11 @@ fn capture_inner_with_format(
         for (_, line) in unread_areas.iter().take(MAX_UNREAD_AREAS) {
             scan_notes += "\n  ";
             scan_notes += line;
+        }
+        if unread_areas.len() > MAX_UNREAD_AREAS {
+            let omitted = unread_areas.len() - MAX_UNREAD_AREAS;
+            let noun = if omitted == 1 { "area" } else { "areas" };
+            scan_notes += &format!("\n  ... ({omitted} more {noun} omitted)");
         }
     }
     for (label, pid) in &disabled_windows {
