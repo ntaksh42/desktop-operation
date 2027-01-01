@@ -757,6 +757,111 @@ fn popup_item(
         })
 }
 
+/// Normalizes a menu item name by removing Windows access-key markers (`&`
+/// prefixes and trailing `(&X)` / `（&X）`) while keeping doubled `&&`.
+fn strip_access_key(name: &str) -> String {
+    let trimmed = name.trim_end();
+    let without_suffix = [("(&", ')'), ("（&", '）')]
+        .into_iter()
+        .find_map(|(open, close)| {
+            let body = trimmed.strip_suffix(close)?;
+            let (head, marker) = body.rsplit_once(open)?;
+            let mut chars = marker.chars();
+            let key = chars.next()?;
+            (key.is_ascii_alphanumeric() && chars.next().is_none()).then_some(head.trim_end())
+        })
+        .unwrap_or(trimmed);
+    let mut out = String::with_capacity(without_suffix.len());
+    let mut chars = without_suffix.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                chars.next();
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    snapshot::display_name(&out).to_lowercase()
+}
+
+/// Interactive menu items that belong to the level currently being searched.
+fn menu_level_items<'a>(
+    nodes: &'a [ElementNode],
+    in_opened: bool,
+    root: Option<(isize, u32)>,
+    parent: Option<(&ElementNode, &[isize])>,
+) -> Vec<&'a ElementNode> {
+    let found: Vec<_> = nodes
+        .iter()
+        .filter(|node| {
+            node.control_type == "menuitem"
+                && (!in_opened || opened::includes(node.owner_handle))
+                && root.is_none_or(|(_, pid)| window::process_id(node.owner_handle) == pid)
+                && parent.is_none_or(|(parent, shown_before)| {
+                    in_submenu(node, parent, shown_before, nodes)
+                })
+        })
+        .collect();
+    match parent {
+        Some((parent, _)) => in_opened_level(found, parent),
+        None => found,
+    }
+}
+
+/// Explains a missing menu item with the items read at that level, leading
+/// with a unique access-key-only match when there is one, without choosing it.
+fn missing_menu_item_error(
+    name: &str,
+    items: &[&ElementNode],
+    complete: bool,
+    has_parent: bool,
+) -> String {
+    let normalized = strip_access_key(name);
+    let access_key_matches: Vec<_> = if !normalized.is_empty() {
+        items
+            .iter()
+            .copied()
+            .filter(|node| strip_access_key(&node.name) == normalized)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut message = if complete {
+        format!("Menu item {name:?} was not found at this level.")
+    } else {
+        format!("Menu item {name:?} was not found among the items read at this level.")
+    };
+    if let [only] = access_key_matches.as_slice() {
+        message.push_str(&format!(
+            " Closest match (differs only by access key):\n  {}",
+            snapshot::control_line(only)
+        ));
+    }
+    if !items.is_empty() {
+        let shown: Vec<_> = items
+            .iter()
+            .take(MAX_REPORTED_CONTROLS)
+            .map(|node| format!("\n  {}", snapshot::control_line(node)))
+            .collect();
+        message.push_str(" Available items:");
+        message.push_str(&shown.concat());
+        if items.len() > MAX_REPORTED_CONTROLS {
+            message.push_str(&format!(
+                "\n  ... ({} more items omitted)",
+                items.len() - MAX_REPORTED_CONTROLS
+            ));
+        }
+    }
+    if has_parent {
+        message.push_str(
+            " The opened menu stays open; invoke an item id above or press Escape to close it.",
+        );
+    }
+    format!("{message} {NOT_SENT}")
+}
+
 /// Says that a menu item is there but greyed out, and what was left open on
 /// the way to it.
 fn disabled_item(name: &str, parent: Option<&ElementNode>) -> String {
@@ -883,6 +988,39 @@ fn menu_item(
             return Err(disabled_item(name, parent.map(|(parent, _)| parent)));
         }
         if !exact.is_empty() || parent.is_none() || Instant::now() >= deadline {
+            if exact.is_empty() {
+                let level_items =
+                    menu_level_items(&capture.interactive_nodes, in_opened, root, parent);
+                if level_items.is_empty()
+                    && let Some(((parent_item, shown_before), (_, pid))) = parent.zip(root)
+                    && let Some(popup_capture) = shown_popups(pid)
+                        .into_iter()
+                        .find(|&handle| is_popup_of(handle, parent_item, shown_before))
+                        .and_then(|handle| snapshot::capture_popup_with_ids(handle).ok())
+                {
+                    let popup_items: Vec<_> = popup_capture
+                        .interactive_nodes
+                        .iter()
+                        .filter(|node| node.control_type == "menuitem")
+                        .collect();
+                    let error = missing_menu_item_error(
+                        name,
+                        &popup_items,
+                        popup_capture.actionable_complete,
+                        true,
+                    );
+                    snapshot::retain_popup_observation(popup_capture);
+                    return Err(error);
+                }
+                let error = missing_menu_item_error(
+                    name,
+                    &level_items,
+                    capture.actionable_complete,
+                    parent.is_some(),
+                );
+                snapshot::retain_observation(capture);
+                return Err(error);
+            }
             let id = choose(&exact, &[], capture.actionable_complete, "element_id");
             snapshot::retain_observation(capture);
             return state::resolve_element(id?).map_err(|e| format!("{e}. {NOT_SENT}"));
@@ -3438,6 +3576,48 @@ mod tests {
         assert!(row_needs_search(&row, Some("kv-xh16ml")));
         assert!(!row_needs_search(&row, Some("ListViewItem-37")));
         assert!(!row_needs_search(&ElementNode::default(), Some("KV")));
+    }
+
+    #[test]
+    fn strip_access_key_ignores_only_access_key_markers() {
+        assert_eq!(strip_access_key("保存(&S)"), strip_access_key("保存"));
+        assert_eq!(strip_access_key("保存（&S）"), strip_access_key("保存"));
+        assert_eq!(
+            strip_access_key("Save &As..."),
+            strip_access_key("Save As...")
+        );
+        assert_eq!(strip_access_key("&Open"), strip_access_key("Open"));
+        assert_eq!(strip_access_key("A && B"), "a & b");
+        assert_eq!(strip_access_key("Export (PDF)"), "export (pdf)");
+    }
+
+    #[test]
+    fn missing_menu_item_error_leads_with_unique_access_key_match() {
+        let save = ElementNode {
+            element_id: 10,
+            control_type: "menuitem".to_string(),
+            name: "保存(&S)".to_string(),
+            ..ElementNode::default()
+        };
+        let close = ElementNode {
+            element_id: 11,
+            control_type: "menuitem".to_string(),
+            name: "閉じる(&C)".to_string(),
+            ..ElementNode::default()
+        };
+        let message = missing_menu_item_error("保存", &[&save, &close], true, true);
+        let closest_at = message
+            .find("Closest match (differs only by access key):")
+            .unwrap();
+        let available_at = message.find("Available items:").unwrap();
+        assert!(closest_at < available_at, "{message}");
+        assert!(message.contains("id=10 menuitem \"保存(&S)\""), "{message}");
+        assert!(
+            message.contains("id=11 menuitem \"閉じる(&C)\""),
+            "{message}"
+        );
+        assert!(message.contains("stays open"), "{message}");
+        assert!(message.ends_with(NOT_SENT), "{message}");
     }
 
     #[test]
