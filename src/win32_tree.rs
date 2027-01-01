@@ -1353,7 +1353,8 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
             LPARAM(&mut children as *mut Vec<HWND> as isize),
         );
     }
-    let mut text = Vec::new();
+    let mut labels: Vec<(Option<RECT>, String)> = Vec::new();
+    let mut fields: Vec<(Option<RECT>, String)> = Vec::new();
     let mut buttons = Vec::new();
     let mut choices = Vec::new();
     let mut progress = false;
@@ -1368,7 +1369,22 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
         }
         let class = class_name(child);
         progress |= class.to_ascii_lowercase().contains("msctls_progress32");
-        let Some(label) = window_text(child).map(|label| strip_mnemonic(&label)) else {
+        let child_style = style(child);
+        let mut role = role_of(&class, child_style);
+        if role == Some(Role::Button) && child_style & BS_TYPEMASK == BS_OWNERDRAW {
+            role = drawn_button(child).map_or(role, |(drawn, _)| Some(drawn));
+        }
+        // Never read text from password fields.
+        if role == Some(Role::Edit) && child_style & ES_PASSWORD != 0 {
+            continue;
+        }
+        let Some(label) = window_text(child).map(|label| {
+            if role == Some(Role::Edit) {
+                label
+            } else {
+                strip_mnemonic(&label)
+            }
+        }) else {
             unread = true;
             continue;
         };
@@ -1376,13 +1392,10 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
         if label.is_empty() {
             continue;
         }
-        let mut role = role_of(&class, style(child));
-        if role == Some(Role::Button) && style(child) & BS_TYPEMASK == BS_OWNERDRAW {
-            role = drawn_button(child).map_or(role, |(drawn, _)| Some(drawn));
-        }
         match role {
             Some(Role::Button) => buttons.push(label),
-            Some(Role::Label) => text.push(label),
+            Some(Role::Label) => labels.push((window_rect(child), label)),
+            Some(Role::Edit) => fields.push((window_rect(child), label)),
             Some(kind @ (Role::CheckBox | Role::Radio)) => {
                 let (kind, off, on) = if kind == Role::CheckBox {
                     ("checkbox", "unchecked", "checked")
@@ -1400,6 +1413,7 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
             _ => {}
         }
     }
+    let text = pair_dialog_labels_and_fields(labels, fields);
     Dialog {
         handle: window.0 as isize,
         pid: crate::window::process_id(window.0 as isize),
@@ -1412,9 +1426,83 @@ fn read_dialog(window: HWND, until: std::time::Instant) -> Dialog {
     }
 }
 
+/// Joins dialog labels with nearby non-password field values on the same row.
+fn pair_dialog_labels_and_fields(
+    labels: Vec<(Option<RECT>, String)>,
+    fields: Vec<(Option<RECT>, String)>,
+) -> Vec<String> {
+    let mut text: Vec<String> = labels.iter().map(|(_, label)| label.clone()).collect();
+    let mut used = vec![false; labels.len()];
+    for (field_rect, value) in fields {
+        let matched = field_rect.and_then(|field| {
+            let field_mid_y = (field.top + field.bottom) / 2;
+            labels
+                .iter()
+                .enumerate()
+                .filter(|(i, (rect, _))| {
+                    !used[*i]
+                        && rect.is_some_and(|label| {
+                            let label_mid_y = (label.top + label.bottom) / 2;
+                            label.right <= field.left + 8
+                                && field.left - label.right <= 200
+                                && (label_mid_y - field_mid_y).abs() <= 20
+                        })
+                })
+                .min_by_key(|(_, (rect, _))| {
+                    let label = rect.unwrap();
+                    let label_mid_y = (label.top + label.bottom) / 2;
+                    (
+                        (label_mid_y - field_mid_y).abs(),
+                        (field.left - label.right).max(0),
+                    )
+                })
+                .map(|(i, _)| i)
+        });
+        if let Some(index) = matched {
+            used[index] = true;
+            text[index] = format!("{}: {value}", text[index].trim_end_matches([':', '：']));
+        } else {
+            text.push(value);
+        }
+    }
+    text
+}
+
+fn window_rect(window: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }
+        .ok()
+        .map(|_| rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_dialog_labels_and_fields_joins_same_row_values() {
+        let rect = |left, top, right, bottom| {
+            Some(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        };
+        let labels = vec![
+            (rect(20, 20, 120, 42), "Total Words".to_string()),
+            (rect(20, 52, 120, 74), "Total Steps:".to_string()),
+            (rect(20, 90, 200, 112), "Done".to_string()),
+        ];
+        let fields = vec![
+            (rect(130, 18, 250, 42), "42".to_string()),
+            (rect(130, 50, 250, 74), "7".to_string()),
+        ];
+        assert_eq!(
+            pair_dialog_labels_and_fields(labels, fields),
+            vec!["Total Words: 42", "Total Steps: 7", "Done"]
+        );
+    }
 
     #[test]
     fn a_progress_title_says_that_work_is_under_way() {
