@@ -186,8 +186,8 @@ If a window wait times out and there is one visible, titled candidate in the tar
 | loc | [x,y]? | null | one of loc/label required |
 | label | int? | null | element id from a retained Snapshot |
 | window | string? | null | the window `loc` is in, by title, `pid:<id> <title>`, or `@opened` in a Sequence; with `loc` only. It needs no Snapshot first; a point outside the window is refused |
-| button | left \| right \| middle | left | other than left needs `headed` |
-| clicks | int | 1 | 0=hover, 1=single, 2=double, 3=triple; other than 1 needs `headed` |
+| button | left \| right \| middle | left | middle needs `headed`; right single click posts messages in background mode |
+| clicks | int | 1 | 0=hover, 1=single, 2=double, 3=triple; in background mode, single left/right and double left clicks are posted without the mouse |
 | modifier | string? | null | shift / ctrl / alt / win — held down for the whole click, released even on failure; needs `headed` |
 
 Without `headed`, the control at the point in the last Snapshot's windows is pressed through UI Automation, also when another window covers it. With `window`, the point is taken in that window instead, so one that has just opened can be clicked without a Snapshot of it. Text fields are refused: write into them with Type.
