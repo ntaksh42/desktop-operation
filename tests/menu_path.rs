@@ -193,3 +193,43 @@ fn a_menu_path_reuses_the_recent_read_for_its_first_level() {
         "expected level-1 id {file_id} from the recent Snapshot: {text}"
     );
 }
+
+/// When a level-2 Menu item is missing, the error lists the items at that
+/// level with usable ids and keeps the opened menu up so the caller can invoke
+/// the right item directly without another Snapshot.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_missing_menu_item_lists_level_candidates_and_keeps_the_menu_open() {
+    let _desktop = desktop_lock();
+    let app = MenuApp::launch();
+    let mut server = McpServer::spawn("");
+    server.initialize();
+
+    let answer = server.call_tool(
+        2,
+        "Sequence",
+        json!({"steps": [{"tool": "Menu", "window": app.title, "path": ["File", "Wrong name"]}]}),
+    );
+    let text = result_text(&answer).to_string();
+    println!("missing response:\n{text}");
+    assert_eq!(answer["result"]["isError"], json!(true), "{text}");
+    assert!(text.contains("stays open"), "{text}");
+    assert!(text.contains("More"), "{text}");
+    let open_id = text
+        .lines()
+        .find(|line| line.contains("menuitem") && line.contains("\"Open thing\""))
+        .and_then(|line| line.split_once("id="))
+        .and_then(|(_, rest)| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        })
+        .unwrap_or_else(|| panic!("missing Open thing id in error:\n{text}"));
+
+    let chosen = server.call_tool(
+        3,
+        "InvokeElement",
+        json!({"element_id": open_id, "action": "invoke"}),
+    );
+    assert_ne!(chosen["result"]["isError"], json!(true), "{chosen}");
+    assert_eq!(app.said(), "first level", "{}", result_text(&chosen));
+}
