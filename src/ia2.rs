@@ -457,6 +457,19 @@ fn accessible_root(hwnd: HWND) -> windows::core::Result<IAccessible> {
     }
 }
 
+/// What the window `hwnd` itself says is at a screen point inside it, whatever
+/// covers it: an object and the id of its child meant, 0 for itself. `None`
+/// when that is nothing but the window.
+pub(crate) fn hit_in_window(hwnd: HWND, x: i32, y: i32) -> Option<(IAccessible, i32)> {
+    let window = accessible_root(hwnd).ok()?;
+    let hit = unsafe { window.accHitTest(x, y) }.ok()?;
+    if let Some(object) = dispatch_from_variant(&hit) {
+        return Some((object.cast().ok()?, 0));
+    }
+    let child = i32::try_from(&hit).ok().filter(|child| *child != 0)?;
+    Some((window, child))
+}
+
 pub(crate) fn matches_point(node: &crate::state::ElementNode, x: i32, y: i32) -> bool {
     fn hit_test(node: &crate::state::ElementNode, x: i32, y: i32) -> windows::core::Result<bool> {
         let Some(reference) = &node.ia2_target else {

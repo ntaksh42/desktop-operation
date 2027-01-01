@@ -2366,11 +2366,11 @@ fn set_value_native(
         ValueEdit::Append => format!("{before}{text}"),
         ValueEdit::Prepend => format!("{text}{before}"),
     };
-    field.edit_text(text, edit)?;
+    let fitted = field.edit_text(text, edit)?;
     let mut now = String::new();
     let confirmed = poll_until(VERIFY_TIMEOUT, || {
         now = field.full_text().unwrap_or_default();
-        same_text(&now, &wanted)
+        same_text(&now, &wanted) || fitted && same_entry(&now, &wanted, text)
     });
     Ok(if confirmed {
         WrittenValue::Confirmed(now)
@@ -2506,8 +2506,9 @@ pub fn set_value(
             format!("{text}{before}")
         })
     };
+    let mut fitted = false;
     match (native, &wanted) {
-        (Some(field), _) => field.edit_text(text, edit)?,
+        (Some(field), _) => fitted = field.edit_text(text, edit)?,
         (None, Some(wanted)) => {
             if let Err(error) = unsafe { value.SetValue(&BSTR::from(wanted.as_str())) } {
                 // A XAML combo box with a text field refuses a value: the
@@ -2537,7 +2538,7 @@ pub fn set_value(
     let confirmed = poll_until(VERIFY_TIMEOUT, || {
         read().is_ok_and(|read| {
             now = read;
-            same_text(&now, &wanted)
+            same_text(&now, &wanted) || fitted && same_entry(&now, &wanted, text)
         })
     });
     Ok(if confirmed {
@@ -2840,6 +2841,17 @@ fn same_text(now: &str, wanted: &str) -> bool {
     let normal = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
     let (now, wanted) = (normal(now), normal(wanted));
     now == wanted || now.strip_suffix('\n') == Some(wanted.as_str())
+}
+
+/// Whether a field that fits what is typed into a pattern ("___-____") holds
+/// all of `wanted`: its letters and digits and no others, and every character
+/// of the `text` typed, in order. What the pattern adds in between is let
+/// through.
+fn same_entry(now: &str, wanted: &str, text: &str) -> bool {
+    let entered =
+        |text: &str| -> Vec<char> { text.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let mut shown = now.chars();
+    entered(now) == entered(wanted) && text.chars().all(|c| shown.any(|s| s == c))
 }
 
 /// What [`scroll`] did.
@@ -3202,6 +3214,17 @@ unsafe fn describe(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pattern_may_add_to_what_was_typed_but_not_drop_any_of_it() {
+        assert!(same_entry("123-4567", "123-4567", "123-4567"));
+        assert!(same_entry("123-4567", "1234567", "1234567"));
+        assert!(same_entry("123-____", "123", "123"));
+        assert!(same_entry("123-4567", "123-____4567", "4567"));
+        assert!(!same_entry("___-____", "123-4567", "123-4567"));
+        assert!(!same_entry("123-4567", "123-45678", "123-45678"));
+        assert!(!same_entry("5", "-5", "-5"));
+    }
+
     #[test]
     fn an_opened_combo_box_list_names_its_items() {
         let performed = Performed {

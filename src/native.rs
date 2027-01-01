@@ -8,8 +8,8 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomationElement};
 use windows::Win32::UI::Controls::{
-    COMBOBOXINFO, EM_REPLACESEL, EM_SETSEL, GetComboBoxInfo, TCM_GETCURSEL, TCM_SETCURFOCUS,
-    TCM_SETCURSEL, TCS_BUTTONS,
+    COMBOBOXINFO, EM_GETLIMITTEXT, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL, GetComboBoxInfo,
+    TCM_GETCURSEL, TCM_SETCURFOCUS, TCM_SETCURSEL, TCS_BUTTONS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -22,8 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GCL_STYLE,
-    GetClassLongPtrW, GetClientRect, GetWindowThreadProcessId, WM_CONTEXTMENU, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_SETFOCUS,
+    GetClassLongPtrW, GetClientRect, GetWindowThreadProcessId, WM_CHAR, WM_CLEAR, WM_CONTEXTMENU,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_SETFOCUS,
 };
 use windows::core::PCWSTR;
 
@@ -332,7 +332,14 @@ impl Control {
     /// modified flag: the application then closes the document without offering
     /// to save it. Replacing the selection marks the text modified, notifies
     /// the application, respects the field's length limit and can be undone.
-    pub fn edit_text(self, text: &str, edit: ValueEdit) -> Result<(), String> {
+    ///
+    /// Says whether the text was given one character at a time, to a field that
+    /// fits each into a pattern (see [`Self::keeps_own_text`]).
+    pub fn edit_text(self, text: &str, edit: ValueEdit) -> Result<bool, String> {
+        if self.keeps_own_text() {
+            self.type_characters(text, edit)?;
+            return Ok(true);
+        }
         let text = if self.style() & ES_MULTILINE != 0 {
             text.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
@@ -347,6 +354,50 @@ impl Control {
         };
         self.send(EM_SETSEL, start, end)?;
         self.send(EM_REPLACESEL, 1, text.as_ptr() as isize)?;
+        Ok(false)
+    }
+
+    /// Whether the application keeps what this field holds itself and only
+    /// shows it in the edit control, as a field for a phone number or a postal
+    /// code does that fits each character typed into a pattern. Text put into
+    /// the control is then shown and read back, but the application never has
+    /// it.
+    ///
+    /// Such a field takes no length limit from outside, since its pattern sets
+    /// the length. Any other edit control does; its own limit is put back.
+    fn keeps_own_text(self) -> bool {
+        if self.kind != Kind::Edit || self.style() & ES_MULTILINE != 0 {
+            return false;
+        }
+        let limit = || self.send(EM_GETLIMITTEXT, 0, 0);
+        let Ok(before) = limit() else { return false };
+        // A limit of 0 stands for the longest possible.
+        if before <= 1 || self.send(EM_SETLIMITTEXT, before as usize - 1, 0).is_err() {
+            return false;
+        }
+        let ignored = limit().is_ok_and(|now| now == before);
+        if !ignored {
+            let _ = self.send(EM_SETLIMITTEXT, before as usize, 0);
+        }
+        ignored
+    }
+
+    /// Gives the field `text` as typing does, one character after the other.
+    fn type_characters(self, text: &str, edit: ValueEdit) -> Result<(), String> {
+        let caret = match edit {
+            ValueEdit::Replace => {
+                self.send(EM_SETSEL, 0, -1)?;
+                self.send(WM_CLEAR, 0, 0)?;
+                0
+            }
+            ValueEdit::Prepend => 0,
+            // The places left to fill in come after the last one filled.
+            ValueEdit::Append => after_last_entry(&self.text().unwrap_or_default()),
+        };
+        self.send(EM_SETSEL, caret, caret as isize)?;
+        for unit in text.encode_utf16().filter(|unit| *unit >= 0x20) {
+            self.send(WM_CHAR, unit as usize, 1)?;
+        }
         Ok(())
     }
 
@@ -798,7 +849,7 @@ pub(crate) fn is_within(window: HWND, inside: HWND) -> bool {
 /// them when `enter`.
 pub(crate) fn post_typing(window: HWND, text: &str, enter: bool) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
     let post = |message: u32, wparam: usize, lparam: isize, first: bool| {
         unsafe { PostMessageW(Some(window), message, WPARAM(wparam), LPARAM(lparam)) }.map_err(
             |error| {
@@ -944,6 +995,16 @@ pub(crate) fn deepest_window_at(window: HWND, x: i32, y: i32) -> HWND {
         current = child;
     }
     current
+}
+
+/// Where the text after the last letter or digit of `text` begins, in UTF-16
+/// units.
+fn after_last_entry(text: &str) -> usize {
+    text.char_indices()
+        .rfind(|(_, c)| c.is_alphanumeric())
+        .map_or(0, |(at, c)| {
+            text[..at + c.len_utf8()].encode_utf16().count()
+        })
 }
 
 fn wide(text: &str) -> Vec<u16> {

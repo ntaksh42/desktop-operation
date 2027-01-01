@@ -937,6 +937,16 @@ pub(crate) fn walk_window_by_level(
         cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
         // Each element is asked for its children, so it needs a live reference.
         cache.SetAutomationElementMode(AutomationElementMode_Full)?;
+        let whole = build_cache_request(automation, mode)?;
+        let glance = automation.CreateCacheRequest()?;
+        glance.SetTreeFilter(&automation.RawViewCondition()?)?;
+        for property in [
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_NativeWindowHandlePropertyId,
+        ] {
+            glance.AddProperty(property)?;
+        }
         let root = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
         let root_raw = read_element(&root, mode);
         let root_runtime_id = root_raw.runtime_id.clone();
@@ -945,9 +955,12 @@ pub(crate) fn walk_window_by_level(
         let pid = crate::window::process_id(hwnd.0 as isize);
         let walker = automation.RawViewWalker()?;
         let walk = Level {
+            automation,
             everything: &everything,
             shown: &shown,
             cache: &cache,
+            glance: &glance,
+            whole: &whole,
             walker: &walker,
             mode,
             include_text,
@@ -1012,12 +1025,77 @@ const ITEM_CONTAINER_TYPES: &[i32] = &[
     UIA_TableControlTypeId.0,
 ];
 
+/// How far down the rows of a table reach in what it shows.
+struct Filling {
+    frame: RECT,
+    /// Where its horizontal scroll bar, or else its frame, begins.
+    end: i32,
+    reached: i32,
+    /// Whether every child seen comes below the ones before it. The children
+    /// of some tables are columns or single cells, side by side, and one of
+    /// them being the last tells nothing about the next.
+    stacked: bool,
+}
+
+impl Filling {
+    /// The border of a table, and the line between two rows.
+    const SLACK: i32 = 4;
+
+    fn of(frame: RECT) -> Self {
+        Self {
+            frame,
+            end: frame.bottom,
+            reached: frame.top,
+            stacked: true,
+        }
+    }
+
+    /// Takes in a child on screen; `window` says it is one of its own, such as
+    /// a scroll bar or the field a cell is edited in, and no row.
+    fn add(&mut self, rect: RECT, window: bool) {
+        if !window {
+            // One that takes up all there is can be the first of many columns.
+            let whole = rect.top <= self.frame.top + Self::SLACK && rect.bottom >= self.end;
+            self.stacked &= !whole && rect.top >= self.reached - Self::SLACK;
+            self.reached = self.reached.max(rect.bottom);
+        } else if rect.bottom >= self.frame.bottom - Self::SLACK
+            && rect.right - rect.left > rect.bottom - rect.top
+            && rect.top > self.frame.top
+        {
+            self.end = self.end.min(rect.top);
+        }
+    }
+
+    /// Where the row after the ones seen is, near the side rows begin at.
+    fn next_place(&self) -> (i32, i32) {
+        (
+            self.frame.left + 2 * Self::SLACK,
+            self.reached + Self::SLACK / 2,
+        )
+    }
+
+    /// Whether `rect` is above or below what the table shows.
+    fn is_outside(&self, rect: RECT) -> bool {
+        rect.bottom > rect.top && (rect.top >= self.end || rect.bottom <= self.frame.top)
+    }
+
+    /// Whether there is no room for another row below the ones seen.
+    fn is_full(&self) -> bool {
+        self.stacked && self.reached >= self.end - Self::SLACK
+    }
+}
+
 /// One walk of [`walk_window_by_level`].
 struct Level<'a> {
+    automation: &'a IUIAutomation,
     everything: &'a IUIAutomationCondition,
     /// Only the elements on screen, for the items of a list, tree or table.
     shown: &'a IUIAutomationCondition,
     cache: &'a IUIAutomationCacheRequest,
+    /// Only what tells whether and where an element is on screen.
+    glance: &'a IUIAutomationCacheRequest,
+    /// What `cache` asks for, of an element and all that is inside it.
+    whole: &'a IUIAutomationCacheRequest,
     walker: &'a IUIAutomationTreeWalker,
     mode: ReadMode,
     include_text: bool,
@@ -1192,6 +1270,169 @@ impl Level<'_> {
         }
     }
 
+    /// Whether `element` is a table to read by
+    /// [`Self::collect_rows_from_the_top`]: one that is a window of its own. Its
+    /// own windows, such as the scroll bars, are listed before its rows; a
+    /// table without a window can list them after.
+    unsafe fn holds_rows_from_the_top(&self, element: &IUIAutomationElement) -> bool {
+        unsafe {
+            element.CachedControlType().is_ok_and(is_table)
+                && element
+                    .CachedNativeWindowHandle()
+                    .is_ok_and(|window| !window.0.is_null())
+        }
+    }
+
+    /// Reads the children in view of a table, asking for one after the other
+    /// from the top. Where rows out of view begin, the ones in view are asked
+    /// for by their place instead. A table that does not tell what is where is
+    /// gone through to the row that reaches the end of what it shows.
+    ///
+    /// Asking for all children on screen at once makes the application go
+    /// through every row the table has, and one that keeps thousands of them
+    /// spends seconds on rows nobody can see.
+    unsafe fn collect_rows_from_the_top(
+        &self,
+        table: &IUIAutomationElement,
+        parent_index: Option<usize>,
+    ) -> bool {
+        unsafe {
+            let frame = table.CachedBoundingRectangle().unwrap_or_default();
+            let mut filling = Filling::of(frame);
+            let mut by_place = true;
+            // Down to where the rows were read by their place, when only some
+            // of them could be.
+            let mut placed = frame.top;
+            let mut next = self
+                .walker
+                .GetFirstChildElementBuildCache(table, self.glance)
+                .ok();
+            while let Some(child) = next {
+                if std::time::Instant::now() >= self.deadline {
+                    return false;
+                }
+                // Some applications say of every row that it is on screen.
+                let rect = child.CachedBoundingRectangle().unwrap_or_default();
+                let out_of_view = child
+                    .CachedIsOffscreen()
+                    .is_ok_and(|offscreen| offscreen.as_bool())
+                    || filling.is_outside(rect);
+                if out_of_view {
+                    if filling.is_full() {
+                        break;
+                    }
+                    if filling.stacked && std::mem::take(&mut by_place) {
+                        match self.collect_rows_by_place(table, &mut filling, parent_index) {
+                            Some(true) => break,
+                            Some(false) => return false,
+                            None => placed = filling.reached,
+                        }
+                    }
+                } else if is_a_window(&child) || rect.bottom > placed {
+                    let window = is_a_window(&child);
+                    filling.add(rect, window);
+                    if !self.collect_table_child(&child, window, parent_index) {
+                        return false;
+                    }
+                }
+                next = self
+                    .walker
+                    .GetNextSiblingElementBuildCache(&child, self.glance)
+                    .ok();
+            }
+            *lock(&self.progress.asking) = None;
+            true
+        }
+    }
+
+    /// Reads the rows from where `filling` has reached down to the end of what
+    /// the table shows, each asked for by its place. Says whether that was done
+    /// before the deadline; `None` when the table gave no row for a place.
+    unsafe fn collect_rows_by_place(
+        &self,
+        table: &IUIAutomationElement,
+        filling: &mut Filling,
+        parent_index: Option<usize>,
+    ) -> Option<bool> {
+        unsafe {
+            let window = table.CachedNativeWindowHandle().ok()?;
+            while !filling.is_full() {
+                if std::time::Instant::now() >= self.deadline {
+                    return Some(false);
+                }
+                let (x, y) = filling.next_place();
+                let row = table_row_at(self.automation, self.walker, window, x, y)?;
+                let row = row.BuildUpdatedCache(self.glance).ok()?;
+                let rect = row.CachedBoundingRectangle().ok()?;
+                if rect.bottom <= y || rect.top < filling.reached - Filling::SLACK {
+                    return None;
+                }
+                filling.add(rect, false);
+                if !self.collect_table_child(&row, false, parent_index) {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+    }
+
+    /// Adds a table's `child` in view and what is inside it. A row is read with
+    /// its cells in one request: asked one cell at a time, some applications
+    /// look through all rows of the table for each.
+    unsafe fn collect_table_child(
+        &self,
+        child: &IUIAutomationElement,
+        window: bool,
+        parent_index: Option<usize>,
+    ) -> bool {
+        unsafe {
+            if !window
+                && let Ok(row) = child.BuildUpdatedCache(self.whole)
+                && let Ok(cells) = row.GetCachedChildren()
+            {
+                self.collect_cached(&row, Some(&cells), parent_index);
+                return true;
+            }
+            match child.BuildUpdatedCache(self.cache) {
+                Ok(child) => self.collect_child(&child, parent_index),
+                // It went away since it was seen.
+                Err(_) => true,
+            }
+        }
+    }
+
+    /// Adds `element` and what is inside it, all of it read already.
+    unsafe fn collect_cached(
+        &self,
+        element: &IUIAutomationElement,
+        children: Option<&IUIAutomationElementArray>,
+        parent_index: Option<usize>,
+    ) {
+        unsafe {
+            let mut raw = read_element(element, self.mode);
+            if raw.is_offscreen
+                && (raw.rect.right <= raw.rect.left || raw.rect.bottom <= raw.rect.top)
+            {
+                return;
+            }
+            let child_parent = if is_listed(element, raw.control_type, self.include_text) {
+                raw.parent_index = parent_index;
+                let mut elements = lock(&self.progress.elements);
+                elements.push(raw);
+                Some(elements.len() - 1)
+            } else {
+                parent_index
+            };
+            let Some(children) = children else { return };
+            for index in 0..children.Length().unwrap_or(0) {
+                if let Ok(child) = children.GetElement(index) {
+                    let inside = child.GetCachedChildren().ok();
+                    self.collect_cached(&child, inside.as_ref(), child_parent);
+                }
+            }
+        }
+    }
+
     /// [`Self::collect_children`] of an element that is asked for them.
     fn collect_answered(
         &self,
@@ -1219,6 +1460,9 @@ impl Level<'_> {
             // not, and the ones out of view are not shown to the caller.
             // Asking for those on screen only spares reading the rest.
             let holds_items = ITEM_CONTAINER_TYPES.contains(&control_type);
+            if self.holds_rows_from_the_top(element) {
+                return self.collect_rows_from_the_top(element, parent_index);
+            }
             let condition = if holds_items {
                 self.shown
             } else {
@@ -1328,13 +1572,10 @@ pub(crate) fn find_matching_element(
             // The child window the control was seen in is mostly a small part
             // of the tree. A runtime id names one element, so what is found
             // there is what the whole tree would give.
-            let (x, y) = identity.center;
-            let child = crate::native::deepest_window_at(hwnd, x, y);
-            if child != hwnd
-                && let Ok(part) = automation.ElementFromHandle(child)
-                && let Ok(element) = part.FindFirst(TreeScope_Subtree, &condition)
-            {
-                return Ok(element);
+            for (part, scope, _) in parts_at(automation, hwnd, identity.center) {
+                if let Ok(element) = part.FindFirst(scope, &condition) {
+                    return Ok(element);
+                }
             }
             root.FindFirst(TreeScope_Subtree, &condition)
         };
@@ -1358,7 +1599,12 @@ pub(crate) fn find_matching_element(
             }
         }
 
-        let mut candidates = look_alikes(automation, &root, identity)?;
+        if identity.unique
+            && let Some(element) = look_alike_in_place(automation, hwnd, identity)
+        {
+            return Ok(element);
+        }
+        let mut candidates = look_alikes(automation, &root, TreeScope_Subtree, identity)?;
         if candidates.len() == 1 && identity.unique {
             return Ok(candidates.remove(0));
         }
@@ -1384,6 +1630,192 @@ pub(crate) fn find_matching_element(
             }
         ))
     }
+}
+
+/// The parts of the window `hwnd` at a screen point, the innermost first, each
+/// with how far down to look in it and whether it is a row of a table: the
+/// child windows there, but of a table only the row there, and of a window
+/// that holds others only what is in it directly.
+///
+/// Looking through the whole window makes an application with a long table go
+/// through every cell of it, and it answers nothing until it is done.
+unsafe fn parts_at(
+    automation: &IUIAutomation,
+    hwnd: HWND,
+    (x, y): (i32, i32),
+) -> Vec<(IUIAutomationElement, TreeScope, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetParent, GetWindow};
+    let mut parts = Vec::new();
+    unsafe {
+        let mut window = crate::native::deepest_window_at(hwnd, x, y);
+        while window != hwnd && !window.0.is_null() {
+            if let Ok(part) = automation.ElementFromHandle(window) {
+                if part.CurrentControlType().is_ok_and(is_table) {
+                    if let Some(row) = table_child_at(automation, &part, x, y) {
+                        parts.push((row, TreeScope_Subtree, true));
+                    }
+                    parts.push((part, TreeScope_Element, false));
+                } else if GetWindow(window, GW_CHILD).is_ok() {
+                    let near = TreeScope(TreeScope_Element.0 | TreeScope_Children.0);
+                    parts.push((part, near, false));
+                } else {
+                    parts.push((part, TreeScope_Subtree, false));
+                }
+            }
+            let Ok(parent) = GetParent(window) else { break };
+            window = parent;
+        }
+    }
+    parts
+}
+
+/// The one element with `identity`'s type, automation id and name there where
+/// the Snapshot saw it.
+unsafe fn look_alike_in_place(
+    automation: &IUIAutomation,
+    hwnd: HWND,
+    identity: &crate::state::ElementNode,
+) -> Option<IUIAutomationElement> {
+    unsafe {
+        for (part, scope, row) in parts_at(automation, hwnd, identity.center) {
+            let mut found = look_alikes(automation, &part, scope, identity).ok()?;
+            found.retain(|element| at_place(element, identity.bounding_box));
+            if found.len() == 1 && (!row || is_same_row(automation, &part, identity)) {
+                return found.pop();
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// Whether the `row` of a table is still the one the Snapshot saw at its place:
+/// a table scrolled since can show a cell of the same name there, in a row
+/// whose other cells are named differently.
+unsafe fn is_same_row(
+    automation: &IUIAutomation,
+    row: &IUIAutomationElement,
+    identity: &crate::state::ElementNode,
+) -> bool {
+    let Some(before) = crate::state::kept_state_of(identity.owner_handle) else {
+        return false;
+    };
+    let live = || -> WinResult<Vec<(String, RECT)>> {
+        unsafe {
+            let cache = automation.CreateCacheRequest()?;
+            cache.AddProperty(UIA_NamePropertyId)?;
+            cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+            let cells = row.FindAllBuildCache(
+                TreeScope_Subtree,
+                &automation.CreateTrueCondition()?,
+                &cache,
+            )?;
+            (0..cells.Length()?)
+                .map(|index| {
+                    let cell = cells.GetElement(index)?;
+                    Ok((
+                        cell.CachedName()?.to_string(),
+                        cell.CachedBoundingRectangle()?,
+                    ))
+                })
+                .collect()
+        }
+    };
+    let (Ok(live), Ok(row)) = (live(), unsafe { row.CurrentBoundingRectangle() }) else {
+        return false;
+    };
+    before
+        .nodes()
+        .filter(|node| {
+            let (x, y) = node.center;
+            node.owner_handle == identity.owner_handle
+                && (row.left..row.right).contains(&x)
+                && (row.top..row.bottom).contains(&y)
+        })
+        .all(|node| {
+            live.iter().any(|(name, rect)| {
+                *name == node.name
+                    && (rect.left, rect.top, rect.right, rect.bottom) == node.bounding_box
+            })
+        })
+}
+
+/// The row of `table` that covers the screen point.
+unsafe fn table_child_at(
+    automation: &IUIAutomation,
+    table: &IUIAutomationElement,
+    x: i32,
+    y: i32,
+) -> Option<IUIAutomationElement> {
+    /// Rows scrolled away at the top are passed one by one.
+    const PATIENCE: Duration = Duration::from_millis(700);
+    unsafe {
+        let walker = automation.RawViewWalker().ok()?;
+        if let Ok(window) = table.CurrentNativeWindowHandle()
+            && let Some(row) = table_row_at(automation, &walker, window, x, y)
+        {
+            return Some(row);
+        }
+        let deadline = std::time::Instant::now() + PATIENCE;
+        let mut child = walker.GetFirstChildElement(table).ok()?;
+        while std::time::Instant::now() < deadline {
+            if covers(&child, x, y) {
+                return Some(child);
+            }
+            child = walker.GetNextSiblingElement(&child).ok()?;
+        }
+        None
+    }
+}
+
+/// The child of the table that is the window `table` at a screen point, as the
+/// table itself tells, whatever covers it on screen.
+unsafe fn table_row_at(
+    automation: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    table: HWND,
+    x: i32,
+    y: i32,
+) -> Option<IUIAutomationElement> {
+    /// A row can hold its cells in groups.
+    const LEVELS: usize = 4;
+    unsafe {
+        let (accessible, child) = crate::ia2::hit_in_window(table, x, y)?;
+        let mut element = automation.ElementFromIAccessible(&accessible, child).ok()?;
+        for _ in 0..LEVELS {
+            if is_a_window(&element) {
+                return None;
+            }
+            let parent = walker.GetParentElement(&element).ok()?;
+            if parent.CurrentNativeWindowHandle().ok() == Some(table) {
+                return covers(&element, x, y).then_some(element);
+            }
+            element = parent;
+        }
+        None
+    }
+}
+
+unsafe fn covers(element: &IUIAutomationElement, x: i32, y: i32) -> bool {
+    unsafe { element.CurrentBoundingRectangle() }.is_ok_and(|rect| {
+        (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+    })
+}
+
+/// Whether `element` is a window of its own.
+unsafe fn is_a_window(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        element
+            .CachedNativeWindowHandle()
+            .or_else(|_| element.CurrentNativeWindowHandle())
+    }
+    .is_ok_and(|window| !window.0.is_null())
+}
+
+fn is_table(kind: UIA_CONTROLTYPE_ID) -> bool {
+    [UIA_TableControlTypeId, UIA_DataGridControlTypeId].contains(&kind)
 }
 
 /// Whether `element` takes up any room on the screen.
@@ -1430,10 +1862,12 @@ unsafe fn live_name(
         .unwrap_or(name)
 }
 
-/// The elements under `root` with `identity`'s type, automation id and name.
+/// The elements in `scope` of `root` with `identity`'s type, automation id and
+/// name.
 unsafe fn look_alikes(
     automation: &IUIAutomation,
     root: &IUIAutomationElement,
+    scope: TreeScope,
     identity: &crate::state::ElementNode,
 ) -> Result<Vec<IUIAutomationElement>, String> {
     if identity.automation_id.trim().is_empty() && identity.name.trim().is_empty() {
@@ -1453,7 +1887,7 @@ unsafe fn look_alikes(
                     &same(UIA_NamePropertyId, &identity.name)?,
                 )?
             };
-            let found = root.FindAll(TreeScope_Subtree, &condition)?;
+            let found = root.FindAll(scope, &condition)?;
             let mut matches = Vec::new();
             for index in 0..found.Length()? {
                 let element = found.GetElement(index)?;
@@ -1890,5 +2324,51 @@ mod clickable_point_tests {
             UIA_ButtonControlTypeId.0,
             &rect(300, 0)
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(top: i32, bottom: i32) -> RECT {
+        RECT {
+            left: 0,
+            top,
+            right: 200,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_table_is_full_once_its_rows_reach_its_end_or_its_scroll_bar() {
+        let mut filling = Filling::of(rect(0, 100));
+        filling.add(rect(0, 40), false);
+        // Rows held at the top, with others scrolled away below them.
+        assert!(!filling.is_full());
+        filling.add(rect(40, 82), false);
+        assert!(!filling.is_full());
+        filling.add(rect(83, 99), true);
+        assert!(filling.is_full());
+        assert!(filling.is_outside(rect(83, 104)) && filling.is_outside(rect(-20, 0)));
+        assert!(!filling.is_outside(rect(70, 91)));
+
+        // Columns, or the cells of the last row, side by side.
+        let mut filling = Filling::of(rect(0, 100));
+        filling.add(rect(0, 100), false);
+        assert!(!filling.is_full());
+        let mut filling = Filling::of(rect(0, 100));
+        filling.add(rect(0, 80), false);
+        filling.add(rect(80, 100), false);
+        filling.add(rect(80, 100), false);
+        assert!(!filling.is_full());
+
+        // The field a cell is edited in is no end, and no row either.
+        let mut filling = Filling::of(rect(0, 100));
+        filling.add(rect(40, 60), true);
+        filling.add(rect(20, 40), false);
+        assert!(!filling.is_full());
+        filling.add(rect(80, 98), false);
+        assert!(filling.is_full());
     }
 }

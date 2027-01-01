@@ -1158,3 +1158,94 @@ fn a_busy_window_does_not_hide_what_the_progress_window_shows() {
     );
     assert!(ok, "{text}");
 }
+
+/// How long a table is makes no difference to reading what it shows, and to
+/// using it and the controls around it.
+fn a_long_table_is_read_and_used(scene: &str) {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let mut app = FormApp::launch(scene);
+    let read = json!({"window": app.title, "timeout_ms": 2000});
+    // Filling the table keeps the application busy for a while, and the first
+    // read sets up its accessibility support.
+    let (ok, text, _) = session.call(
+        "WaitFor",
+        json!({"condition": "element_exists", "text": "Below the table",
+               "window_name": app.title, "timeout": 20}),
+    );
+    assert!(ok, "{text}");
+    session.call("Snapshot", read.clone());
+    let started = Instant::now();
+    let (ok, text, _) = session.call("Snapshot", read.clone());
+    let took = started.elapsed();
+    assert!(ok && !text.contains("incomplete"), "{text}");
+    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    assert!(text.contains("value=\"name 1\""), "{text}");
+    assert!(text.contains("value=\"note 5\""), "{text}");
+    assert!(!text.contains("name 100\""), "{text}");
+    let place = id_of(&text, "value=\"place 3\"");
+    let (ok, text, _) = session.call(
+        "Type",
+        json!({"label": place, "text": "moved", "clear": true}),
+    );
+    assert!(ok, "{text}");
+    app.says("cell 2 2 moved");
+    let (ok, text, _) = session.call(
+        "InvokeElement",
+        json!({"window": app.title, "find": "Below the table", "action": "check"}),
+    );
+    assert!(ok, "{text}");
+    app.says("below Checked");
+
+    app.ask("middle");
+    app.says("in the middle");
+    let (ok, text, _) = session.call("Snapshot", json!({"window": app.title, "timeout_ms": 8000}));
+    assert!(ok && text.contains("value=\"name 1001\""), "{text}");
+    assert!(text.contains("Below the table"), "{text}");
+    assert!(!text.contains("value=\"name 1\""), "{text}");
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_long_table_without_automation_ids_is_read_and_used() {
+    a_long_table_is_read_and_used("table");
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_long_table_that_calls_every_row_visible_is_read_and_used() {
+    a_long_table_is_read_and_used("spokentable");
+}
+
+/// A field that keeps its text itself is given characters, as typing does, so
+/// that what is reported to be in it is what the application has.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_field_with_a_pattern_holds_what_the_answer_says() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let mut app = FormApp::launch("pattern");
+    let title = app.title.clone();
+    let mut enter = |name: &str, text: &str, clear: bool| {
+        let (ok, answer, result) = session.call(
+            "Type",
+            json!({"window": title, "find": name, "role": "edit", "text": text, "clear": clear}),
+        );
+        assert!(ok, "{answer}");
+        result["structuredContent"]["disposition"] == json!("delivered_verified")
+    };
+    assert!(enter("Code", "123-4567", true));
+    app.ask("code");
+    app.says("code 123-4567");
+    assert!(enter("Code", "765", true));
+    assert!(enter("Code", "4321", false));
+    app.ask("code");
+    app.says("code 765-4321");
+    // Letters do not fit the pattern.
+    assert!(!enter("Code", "abc", true));
+    // A limit is only looked at, not changed.
+    assert!(enter("Short", "12345", true));
+    assert!(!enter("Short", "123456", true));
+    app.ask("short");
+    app.says("short 12345");
+}
