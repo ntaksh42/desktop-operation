@@ -830,10 +830,12 @@ pub(crate) fn is_within(window: HWND, inside: HWND) -> bool {
     window == inside || unsafe { IsChild(inside, window) }.as_bool()
 }
 
-/// Types `text` into `window` by posting it the characters, and Enter after
-/// them when `enter`.
+/// Types `text` into `window` by posting characters, turning newlines into
+/// `VK_RETURN` and tabs into `VK_TAB`, and Enter after them when `enter`.
 pub(crate) fn post_typing(window: HWND, text: &str, enter: bool) -> Result<(), String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN, VK_TAB,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
     let post = |message: u32, wparam: usize, lparam: isize, first: bool| {
         unsafe { PostMessageW(Some(window), message, WPARAM(wparam), LPARAM(lparam)) }.map_err(
@@ -843,22 +845,43 @@ pub(crate) fn post_typing(window: HWND, text: &str, enter: bool) -> Result<(), S
             },
         )
     };
+    let post_key = |vk: u16, first: bool| {
+        // The application's own message loop turns the key into its character,
+        // as it does for a person's key.
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as isize;
+        post(WM_KEYDOWN, vk as usize, 1 | scan << 16, first)?;
+        post(
+            WM_KEYUP,
+            vk as usize,
+            1 | scan << 16 | 1 << 30 | 1 << 31,
+            false,
+        )
+    };
     let mut first = true;
-    for unit in text.encode_utf16() {
-        post(WM_CHAR, unit as usize, 1, first)?;
+    let mut chars = text.chars().peekable();
+    let mut utf16 = [0u16; 2];
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                post_key(VK_RETURN.0, first)?;
+            }
+            '\n' => post_key(VK_RETURN.0, first)?,
+            '\t' => post_key(VK_TAB.0, first)?,
+            other => {
+                for unit in other.encode_utf16(&mut utf16) {
+                    post(WM_CHAR, *unit as usize, 1, first)?;
+                    first = false;
+                }
+                continue;
+            }
+        }
         first = false;
     }
     if enter {
-        // The application's own message loop turns the key into its character,
-        // as it does for a person's key.
-        let scan = unsafe { MapVirtualKeyW(VK_RETURN.0 as u32, MAPVK_VK_TO_VSC) } as isize;
-        post(WM_KEYDOWN, VK_RETURN.0 as usize, 1 | scan << 16, first)?;
-        post(
-            WM_KEYUP,
-            VK_RETURN.0 as usize,
-            1 | scan << 16 | 1 << 30 | 1 << 31,
-            false,
-        )?;
+        post_key(VK_RETURN.0, first)?;
     }
     crate::delivery::landed();
     Ok(())
