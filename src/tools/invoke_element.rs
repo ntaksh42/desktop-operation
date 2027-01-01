@@ -606,7 +606,7 @@ struct Step {
     action: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<&'static str>,
-    /// When a double-click was posted that nothing was seen of yet.
+    /// When a click was posted that nothing was seen of yet.
     #[serde(skip)]
     posted: Option<Instant>,
 }
@@ -682,7 +682,7 @@ fn in_submenu(
     false
 }
 
-/// The popups of the process `pid` shown now.
+/// The popups of the process `pid` shown now, the topmost first.
 fn shown_popups(pid: u32) -> Vec<isize> {
     window::all_top_level()
         .into_iter()
@@ -692,6 +692,17 @@ fn shown_popups(pid: u32) -> Vec<isize> {
                 && window::is_captionless_popup(handle)
         })
         .collect()
+}
+
+/// The windows of process `pid` on screen, in an order that does not change
+/// with the one in front.
+fn shown_windows(pid: u32) -> Vec<isize> {
+    let mut shown: Vec<isize> = window::all_top_level()
+        .into_iter()
+        .filter(|&handle| window::is_shown(handle) && window::process_id(handle) == pid)
+        .collect();
+    shown.sort_unstable();
+    shown
 }
 
 /// Whether `popup` is what `parent` opened: it came up since, or goes by the
@@ -1066,6 +1077,9 @@ pub struct Acted {
     /// The window acted on, its picture before, and the area of the element
     /// whose own repainting does not count as the action taking effect.
     picture_before: Option<(isize, Picture, Option<ScreenRect>)>,
+    started: Instant,
+    /// The window after a press, and when that was posted.
+    picture_after: Option<(Instant, Picture)>,
     /// Whether that picture was seen to change by more than a little.
     picture_changed: bool,
     /// The row or item double-clicked, when that was the action.
@@ -1366,6 +1380,15 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         if measure && action != ElementAction::DoubleClick {
             picture_before = Picture::of(owner, None).map(|picture| (owner, picture, None));
         }
+        // What a lone press does is watched for while the window is read, by
+        // its picture (see `report_press`).
+        let watches_on =
+            elements.len() == 1 && action != ElementAction::DoubleClick && picture_before.is_some();
+        let how = How {
+            action,
+            fallback_to_click,
+            watches_on,
+        };
         // A double-click first selects its row, which repaints it and what
         // shows the selection whether or not the double-click does anything:
         // the picture is taken once the row is selected, with where the row
@@ -1382,7 +1405,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             && window_title.is_none()
             && index + 1 == elements.len())
         .then(|| shown_popups(window::process_id(owner)));
-        let mut outcome = invoke_reported(&element, action, fallback_to_click, &mut before_post);
+        let mut outcome = invoke_reported(&element, how, &mut before_post);
         if quick
             && let Err(error) = &outcome
             && Delivery::of_error(error) == Delivery::No
@@ -1390,7 +1413,7 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
             quick = false;
             elements = resolve(&[named()?])?;
             element = elements[0].clone();
-            outcome = invoke_reported(&element, action, fallback_to_click, &mut before_post);
+            outcome = invoke_reported(&element, how, &mut before_post);
         }
         let element = &element;
         match outcome {
@@ -1467,6 +1490,8 @@ fn carry_out(params: InvokeElementParams) -> Result<Acted, String> {
         controls: Vec::new(),
         opened_controls: Vec::new(),
         picture_before,
+        started,
+        picture_after: None,
         picture_changed: false,
         double_clicked: elements
             .pop()
@@ -1643,7 +1668,15 @@ impl Acted {
                     continue;
                 }
                 let read = read.take_if(|_| *window == owner && window::process_id(owner) == pid);
-                let mut report = text_change_report(*window, self.before.as_ref(), patience, read);
+                let pressed = self
+                    .steps
+                    .last()
+                    .and_then(|step| step.posted)
+                    .filter(|_| *window == owner && self.double_clicked.is_none());
+                let mut report = match pressed {
+                    Some(posted) => self.report_press((owner, pid), posted, patience),
+                    None => text_change_report(*window, self.before.as_ref(), patience, read),
+                };
                 // The window can close while it is being read.
                 if report.text == WINDOW_CLOSED {
                     report.text = self.closed_message(*window);
@@ -1701,7 +1734,9 @@ impl Acted {
             }
         }
         // Many applications open a window after the action returned.
-        if let Some(last) = self.steps.last().filter(|step| !step.confirmed) {
+        if let Some(last) = self.steps.last()
+            && (!last.confirmed || self.double_clicked.is_none())
+        {
             await_late_window(last.posted, owner, || !self.opened().is_empty());
         }
         let opened = self.opened();
@@ -1861,6 +1896,97 @@ impl Acted {
         }
     }
 
+    /// What the window `owner` of process `pid` shows after a press posted at
+    /// `posted`.
+    ///
+    /// The window is read as soon as it looks different, or once the press had
+    /// its time to show anything. What it shows or opens from then until that
+    /// time is up is told by its picture and the application's windows; the
+    /// window is then read once more, as the read says nothing of it.
+    fn report_press(
+        &mut self,
+        (owner, pid): (isize, u32),
+        posted: Instant,
+        patience: Duration,
+    ) -> WindowReport {
+        let left = || semantic::POSTED_CLICK_SETTLE.saturating_sub(posted.elapsed());
+        let moved_on =
+            || !window::is_shown(owner) || !window::is_enabled(owner) || !self.opened().is_empty();
+        // A window busy for a moment gives no picture of itself.
+        let picture = || {
+            let mut picture = None;
+            poll_until(PICTURE_PATIENCE, || {
+                picture = Picture::of(owner, None);
+                picture.is_some() || !window::is_shown(owner)
+            });
+            picture
+        };
+        let before = self.picture_before.as_ref().map(|(_, picture, _)| picture);
+        let windows_before = shown_windows(pid);
+        let mut seen;
+        loop {
+            seen = (Picture::of(owner, None), shown_windows(pid));
+            let changed = seen
+                .0
+                .as_ref()
+                .zip(before)
+                .is_some_and(|(now, before)| now.small_change(before).is_some());
+            if changed || seen.1 != windows_before || moved_on() || left().is_zero() {
+                break;
+            }
+            std::thread::sleep(PICTURE_INTERVAL.min(left()));
+        }
+        if seen.0.is_none() {
+            seen = (picture(), shown_windows(pid));
+        }
+        let reading = Instant::now();
+        let mut report = text_change_report(owner, self.before.as_ref(), patience, None);
+        let read_time = reading.elapsed();
+        poll_until(left(), moved_on);
+        if window::is_shown(owner) && !window::is_enabled(owner) && self.opened().is_empty() {
+            // A window disabled for a dialog shows the dialog a moment later.
+            let patience = PRESS_READ_LIMIT.saturating_sub(self.started.elapsed());
+            let settled = poll_until(patience.min(semantic::DIALOG_SETTLE), || {
+                window::is_enabled(owner) || !self.opened().is_empty()
+            });
+            if !settled {
+                let dialog = window::owned_dialog_of(owner).map(|dialog| dialog.title);
+                self.messages
+                    .push(semantic::describe_blocked(dialog.as_deref()));
+                if let Some(last) = self.steps.last_mut() {
+                    last.confirmed = true;
+                }
+            }
+        }
+        // One that hid itself may open the next window in its place.
+        if !window::is_shown(owner) {
+            return WindowReport::text(WINDOW_CLOSED);
+        }
+        // The time for a window to open is up, so nothing else waits for one.
+        if let Some(last) = self.steps.last_mut() {
+            last.posted = None;
+        }
+        // Told without reading it.
+        if !window::is_enabled(owner) {
+            return text_change_report(owner, self.before.as_ref(), patience, None);
+        }
+        let after = picture();
+        let same = shown_windows(pid) == seen.1
+            && after
+                .as_ref()
+                .zip(seen.0.as_ref())
+                .is_some_and(|(now, then)| now.small_change(then).is_none());
+        if same {
+            self.picture_after = after.map(|picture| (posted, picture));
+        } else if self.started.elapsed() + read_time < PRESS_READ_LIMIT {
+            report = text_change_report(owner, self.before.as_ref(), patience, None);
+        } else {
+            report.text += " The window may have changed while it was read; Snapshot it for what \
+                            it shows now.";
+        }
+        report
+    }
+
     /// When nothing yet confirms the action, says whether the picture of the
     /// window acted on changed: many controls draw what they show themselves,
     /// and new text alone can come from elsewhere.
@@ -1877,13 +2003,20 @@ impl Acted {
         }
         // An application can draw its answer some time after it took the
         // action: nothing at all having changed yet says nothing. One busy
-        // with that gives no picture for a moment either.
+        // with that gives no picture for a moment either. The time a press
+        // was watched for while the window was read counts.
         let started = Instant::now();
-        let mut after = Picture::of(owner, own_area);
+        let (mut after, until) = match self.picture_after.take() {
+            Some((posted, picture)) => (
+                Some(picture),
+                posted + semantic::POSTED_CLICK_SETTLE + PICTURE_PATIENCE,
+            ),
+            None => (Picture::of(owner, own_area), started + PICTURE_PATIENCE),
+        };
         while after
             .as_ref()
             .is_none_or(|after| after.small_change(&before).is_none())
-            && started.elapsed() < PICTURE_PATIENCE
+            && Instant::now() < until
         {
             std::thread::sleep(PICTURE_INTERVAL);
             after = Picture::of(owner, own_area).or(after);
@@ -2578,16 +2711,16 @@ fn new_controls<'a>(
 }
 
 /// Gives the application the rest of the time it has to show a window for a
-/// double-click posted at `posted` to the window `owner`. Whatever else was
-/// looked at since counts towards it.
+/// click posted at `posted` to the window `owner`, also when that hid itself.
+/// Whatever else was looked at since counts towards it.
 fn await_late_window(posted: Option<Instant>, owner: isize, opened: impl Fn() -> bool) {
     let Some(posted) = posted else {
         return;
     };
     let left = semantic::POSTED_CLICK_SETTLE.saturating_sub(posted.elapsed());
-    let gone_on = || opened() || !window::is_shown(owner) || !window::is_enabled(owner);
+    let gone_on = || opened() || !window::exists(owner) || !window::is_enabled(owner);
     // A window disabled for a dialog shows the dialog a moment later.
-    if poll_until(left, gone_on) && window::is_shown(owner) && !opened() {
+    if poll_until(left, gone_on) && window::exists(owner) && !opened() {
         poll_until(semantic::DIALOG_SETTLE, || {
             opened() || window::is_enabled(owner)
         });
@@ -2618,6 +2751,9 @@ const PICTURE_CHANGE_SHARE: f64 = 0.005;
 /// How long an unchanged picture is watched for a late repaint.
 const PICTURE_PATIENCE: Duration = Duration::from_millis(250);
 const PICTURE_INTERVAL: Duration = Duration::from_millis(50);
+/// How long into a call that presses its window is still waited for and read
+/// again: the call has to answer within `deadline::BASE_LIMIT`.
+const PRESS_READ_LIMIT: Duration = Duration::from_millis(1700);
 /// Most colour difference within a cell that is taken for no change.
 const PICTURE_TOLERANCE: u32 = 6;
 
@@ -3011,8 +3147,7 @@ fn describe_new_text(new_text: &[String]) -> String {
 /// sending nothing once the call was answered so.
 fn invoke_reported(
     element: &ElementNode,
-    action: ElementAction,
-    fallback_to_click: bool,
+    how: How,
     before_post: &mut dyn FnMut(ScreenRect),
 ) -> Result<(String, Step), String> {
     if !crate::deadline::may_send() {
@@ -3021,7 +3156,7 @@ fn invoke_reported(
             element.element_id
         ));
     }
-    let outcome = invoke_one(element, action, fallback_to_click, before_post);
+    let outcome = invoke_one(element, how, before_post);
     let sent = match &outcome {
         Ok((_, step)) => step.sent,
         Err(error) => Delivery::of_error(error),
@@ -3034,16 +3169,29 @@ fn invoke_reported(
     outcome
 }
 
+/// How to act on an element.
+#[derive(Clone, Copy)]
+struct How {
+    action: ElementAction,
+    /// Whether a click may stand in for the action.
+    fallback_to_click: bool,
+    /// Whether the caller watches on for what a press does.
+    watches_on: bool,
+}
+
 /// Acts on one element.
 fn invoke_one(
     element: &ElementNode,
-    action: ElementAction,
-    fallback_to_click: bool,
+    How {
+        action,
+        fallback_to_click,
+        watches_on,
+    }: How,
     before_post: &mut dyn FnMut(ScreenRect),
 ) -> Result<(String, Step), String> {
     let has_action = SupportedAction::highest_priority(&element.supported_actions).is_some();
     if has_action || action != ElementAction::Auto || !fallback_to_click {
-        let performed = semantic::perform_measured(element, action, before_post)?;
+        let performed = semantic::perform_measured(element, action, watches_on, before_post)?;
         crate::delivery::performed(&performed);
         return Ok((
             format!(

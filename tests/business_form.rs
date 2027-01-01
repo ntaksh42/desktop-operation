@@ -439,6 +439,106 @@ fn a_small_late_drawing_is_waited_for() {
     assert!(ok && answer.contains("picture changed"), "{answer}");
 }
 
+/// The median of `times`, of which there is an odd number.
+fn median(mut times: Vec<Duration>) -> Duration {
+    times.sort();
+    times[times.len() / 2]
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_press_is_read_while_its_window_is_watched_for() {
+    let _desktop = desktop_lock();
+    let app = FormApp::launch("presses");
+    let mut session = Session::start();
+    let (mut reads, mut presses) = (Vec::new(), Vec::new());
+    for round in 1..=7 {
+        let started = Instant::now();
+        let (_, snapshot, _) = session.call("Snapshot", json!({"window": app.title}));
+        reads.push(started.elapsed());
+        let now = id_of(&snapshot, "button \"Now\"");
+        let started = Instant::now();
+        let (ok, text, _) = session.call("InvokeElement", json!({"element_id": now}));
+        presses.push(started.elapsed());
+        assert!(ok && text.contains(&format!("pressed {round}")), "{text}");
+    }
+    // One after the other they take the time to watch and that to read.
+    let (read, press) = (median(reads), median(presses));
+    println!("read {read:?}, press {press:?}");
+    assert!(
+        press < Duration::from_millis(300) + read,
+        "read {read:?}, press {press:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_press_tells_what_the_window_came_to_show() {
+    let _desktop = desktop_lock();
+    let app = FormApp::launch("presses");
+    let mut session = Session::start();
+    let (_, snapshot, _) = session.call("Snapshot", json!({"window": app.title}));
+    let steps = id_of(&snapshot, "button \"Steps\"");
+    let (ok, text, _) = session.call("InvokeElement", json!({"element_id": steps}));
+    assert!(ok && text.contains("finished"), "{text}");
+    assert!(!text.contains("working"), "{text}");
+
+    let (_, snapshot, _) = session.call("Snapshot", json!({"window": app.title}));
+    let ask = id_of(&snapshot, "button \"Ask\"");
+    let (ok, text, _) = session.call("InvokeElement", json!({"element_id": ask}));
+    assert!(ok && text.contains("Keep the changes?"), "{text}");
+    let close = id_of(&text, "button \"OK\"");
+    session.call("InvokeElement", json!({"element_id": close}));
+}
+
+/// A window that hides to make way for the next one is not all there is to
+/// tell of the press.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_press_tells_the_window_that_follows_one_that_hides() {
+    let _desktop = desktop_lock();
+    let app = FormApp::launch("presses");
+    let mut session = Session::start();
+    let (_, snapshot, _) = session.call("Snapshot", json!({"window": app.title}));
+    let next = id_of(&snapshot, "button \"Next\"");
+    let (ok, text, _) = session.call("InvokeElement", json!({"element_id": next}));
+    assert!(ok && text.contains("Next window"), "{text}");
+}
+
+/// Applications disable their window while they work, at times without any
+/// dialog: the press is answered in time, and says so.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn a_press_that_disables_its_window_is_answered_in_time() {
+    let _desktop = desktop_lock();
+    let app = FormApp::launch("presses");
+    let mut session = Session::start();
+    for button in ["Hold", "Hold later"] {
+        let (_, snapshot, _) = session.call("Snapshot", json!({"window": app.title}));
+        let hold = id_of(&snapshot, &format!("button \"{button}\""));
+        let (ok, text, _) = session.call("InvokeElement", json!({"element_id": hold}));
+        assert!(ok && text.contains("stopped taking input"), "{text}");
+        assert!(text.contains("delivered_verified"), "{text}");
+        app.says("free");
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn parts_that_are_no_windows_are_listed() {
+    let _desktop = desktop_lock();
+    let app = FormApp::launch("links");
+    let mut session = Session::start();
+    let (_, snapshot, _) = session.call("Snapshot", json!({"window": app.title}));
+    assert_eq!(snapshot.matches("hyperlink ").count(), 2, "{snapshot}");
+    let notes = id_of(&snapshot, "value=\"line 1");
+    assert!(
+        snapshot.contains(&format!("parent={notes},")),
+        "no scroll bar buttons in:\n{snapshot}"
+    );
+    line_of(&snapshot, "button \"More choices\"");
+}
+
 /// A window also repaints when only its focus or selection moved: that alone
 /// must not be reported as the double-click having been taken.
 #[test]

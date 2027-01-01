@@ -1012,6 +1012,44 @@ const ITEM_CONTAINER_TYPES: &[i32] = &[
     UIA_TableControlTypeId.0,
 ];
 
+/// Whether `element` is a standard button or field without children, told
+/// without asking UI Automation for them: that costs several times as much,
+/// also when there are none.
+unsafe fn is_plain_leaf(element: &IUIAutomationElement, control_type: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_CHILD, GWL_STYLE, GetWindow, GetWindowLongW, WS_HSCROLL, WS_VSCROLL,
+    };
+    const PLAIN: &[i32] = &[
+        UIA_ButtonControlTypeId.0,
+        UIA_CheckBoxControlTypeId.0,
+        UIA_RadioButtonControlTypeId.0,
+        UIA_EditControlTypeId.0,
+    ];
+    if !PLAIN.contains(&control_type) {
+        return false;
+    }
+    let Ok(window) = (unsafe { element.CachedNativeWindowHandle() }) else {
+        return false;
+    };
+    if window.0.is_null() || unsafe { GetWindow(window, GW_CHILD) }.is_ok() {
+        return false;
+    }
+    // The scroll bars of a field are its children without being windows, and
+    // so are the parts that controls built on these draw and name themselves.
+    let style = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32;
+    style & (WS_HSCROLL.0 | WS_VSCROLL.0) == 0
+        && is_plain_class(&crate::win32_tree::class_name(window))
+        && crate::ia2::has_no_children(window)
+}
+
+/// Whether `class` is the standard button or field. Toolkits that build on
+/// them keep their name as a part.
+fn is_plain_class(class: &str) -> bool {
+    class
+        .split('.')
+        .any(|part| part.eq_ignore_ascii_case("BUTTON") || part.eq_ignore_ascii_case("EDIT"))
+}
+
 /// One walk of [`walk_window_by_level`].
 struct Level<'a> {
     everything: &'a IUIAutomationCondition,
@@ -1202,6 +1240,10 @@ impl Level<'_> {
     ) -> bool {
         unsafe {
             *lock(&self.progress.asking) = Some(runtime_id);
+            if is_plain_leaf(element, control_type) {
+                *lock(&self.progress.asking) = None;
+                return true;
+            }
             if let Some((others, rows)) = self.list_view_children(element) {
                 *lock(&self.progress.asking) = None;
                 for child in &others {
@@ -1878,6 +1920,27 @@ mod clickable_point_tests {
             UIA_ButtonControlTypeId.0,
             &rect(199, 199)
         ));
+    }
+
+    #[test]
+    fn only_standard_buttons_and_fields_are_taken_to_have_no_children() {
+        for class in [
+            "Button",
+            "Edit",
+            "WindowsForms10.EDIT.app.0.141b42a_r8_ad1",
+            "WindowsForms10.BUTTON.app.0.141b42a_r8_ad1",
+        ] {
+            assert!(is_plain_class(class), "{class}");
+        }
+        for class in [
+            "Static",
+            "WindowsForms10.STATIC.app.0.141b42a_r8_ad1",
+            "RichEdit20W",
+            "WindowsForms10.Window.8.app.0.141b42a_r8_ad1",
+            "ButtonBar",
+        ] {
+            assert!(!is_plain_class(class), "{class}");
+        }
     }
 
     #[test]
