@@ -905,6 +905,7 @@ mod tests {
             is_scrollable: false,
             scroll_position: Default::default(),
             value: String::new(),
+            placeholder: String::new(),
             states: Vec::new(),
             native_window: None,
             list_view: None,

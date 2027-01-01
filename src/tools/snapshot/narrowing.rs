@@ -230,7 +230,11 @@ impl Narrowing {
         let Some(text) = self.find.as_ref() else {
             return Some(FindMatch::Name);
         };
-        if display_name(&node.name).to_lowercase().contains(text) {
+        if display_name(&node.name).to_lowercase().contains(text)
+            || display_name(&node.placeholder)
+                .to_lowercase()
+                .contains(text)
+        {
             Some(FindMatch::Name)
         } else if automation_id_matches(&node.automation_id, text) {
             Some(FindMatch::AutomationId)

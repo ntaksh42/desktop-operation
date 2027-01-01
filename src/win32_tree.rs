@@ -148,6 +148,7 @@ pub(crate) fn document_tabs(window: HWND, listed: &[RawElement]) -> Vec<RawEleme
                 is_scrollable: false,
                 scroll_position: Default::default(),
                 value: String::new(),
+                placeholder: String::new(),
                 states: if active == Some(document) {
                     vec!["selected"]
                 } else {
@@ -224,6 +225,7 @@ fn close_button(window: HWND) -> Option<RawElement> {
         is_scrollable: false,
         scroll_position: Default::default(),
         value: String::new(),
+        placeholder: String::new(),
         states: Vec::new(),
         native_window: Some(window.0 as isize),
         list_view: None,
@@ -485,6 +487,41 @@ pub(crate) struct Win32Read {
 /// answers for, and the shadow under a menu or list.
 const DRAWN_FOR_ANOTHER: [&str; 2] = ["ComboLBox", "SysShadow"];
 
+const EM_GETCUEBANNER: u32 = 0x1502;
+const CUE_BANNER_CHARS: usize = 256;
+
+/// Reads the standard Win32 cue banner (placeholder text) from an edit
+/// control using a remote buffer. Returns empty when unsupported or blank.
+pub(crate) fn cue_banner(edit: HWND) -> String {
+    let Some(remote) = crate::remote_buffer::RemoteBuffer::open(edit, CUE_BANNER_CHARS * 2) else {
+        return String::new();
+    };
+    if remote.is_unanswered() {
+        return String::new();
+    }
+    let zeros = [0u8; 4];
+    if remote.write(&zeros).is_none() {
+        return String::new();
+    }
+    let answered = remote.ask_wparam(edit, EM_GETCUEBANNER, CUE_BANNER_CHARS as isize);
+    if answered.unwrap_or(0) == 0 {
+        return String::new();
+    }
+    let mut bytes = vec![0u8; CUE_BANNER_CHARS * 2];
+    if remote.read(0, &mut bytes).is_none() {
+        return String::new();
+    }
+    let wide: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .take_while(|&unit| unit != 0)
+        .collect();
+    shorten(&String::from_utf16_lossy(&wide))
+}
+
 pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> {
     let allow_empty = allow_empty || DRAWN_FOR_ANOTHER.contains(&class_name(window).as_str());
     let mut children: Vec<HWND> = Vec::new();
@@ -595,6 +632,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
                     is_scrollable: false,
                     scroll_position: Default::default(),
                     value: String::new(),
+                    placeholder: String::new(),
                     states,
                     native_window: None,
                     list_view: None,
@@ -642,6 +680,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         let mut actions = Vec::new();
         let mut states = Vec::new();
         let mut value = String::new();
+        let mut placeholder = String::new();
         let (control_type, name) = match role {
             Role::Label => {
                 let label = strip_mnemonic(&text);
@@ -688,6 +727,9 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
                         text.clone()
                     };
                     value = shorten(&text);
+                    if role == Role::Edit && value.is_empty() {
+                        placeholder = cue_banner(child);
+                    }
                 }
                 if role == Role::Edit && style & ES_READONLY != 0 {
                     states.push("read-only");
@@ -737,6 +779,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
             is_scrollable: false,
             scroll_position: Default::default(),
             value,
+            placeholder,
             states,
             native_window: Some(child.0 as isize),
             list_view: None,
@@ -762,6 +805,7 @@ pub(crate) fn walk_window(window: HWND, allow_empty: bool) -> Option<Win32Read> 
         is_scrollable: false,
         scroll_position: Default::default(),
         value: String::new(),
+        placeholder: String::new(),
         states: Vec::new(),
         native_window: Some(window.0 as isize),
         list_view: None,
@@ -856,6 +900,7 @@ fn slider(window: HWND, parent_index: Option<usize>, name: String) -> RawElement
             vec!["value unavailable"]
         },
         value: value.unwrap_or_default(),
+        placeholder: String::new(),
         native_window: Some(window.0 as isize),
         list_view: None,
     }
@@ -892,6 +937,7 @@ fn push_list_view(
         is_scrollable: false,
         scroll_position: Default::default(),
         value: String::new(),
+        placeholder: String::new(),
         states: Vec::new(),
         native_window: Some(handle),
         list_view: None,
@@ -924,6 +970,7 @@ fn push_list_view(
             is_scrollable: false,
             scroll_position: Default::default(),
             value: shorten(&rest),
+            placeholder: String::new(),
             states,
             native_window: Some(handle),
             list_view: Some(handle),
@@ -981,6 +1028,7 @@ fn push_items(
         is_scrollable: false,
         scroll_position: Default::default(),
         value: String::new(),
+        placeholder: String::new(),
         states: Vec::new(),
         native_window: Some(handle),
         list_view: None,
@@ -1138,6 +1186,7 @@ fn push_tree_view(
         is_scrollable: false,
         scroll_position: Default::default(),
         value: String::new(),
+        placeholder: String::new(),
         states: Vec::new(),
         native_window: Some(handle),
         list_view: None,

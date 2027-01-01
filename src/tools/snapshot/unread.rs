@@ -408,6 +408,7 @@ mod tests {
             scroll_position: state::ScrollPosition::default(),
             clickable_point: None,
             value: String::new(),
+            placeholder: String::new(),
             states: Vec::new(),
             native_window: None,
             list_view: None,

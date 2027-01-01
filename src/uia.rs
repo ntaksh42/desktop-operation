@@ -58,6 +58,9 @@ pub struct RawElement {
     /// holds, which its `Name` (the field's label) does not say. Empty for a
     /// password field.
     pub value: String,
+    /// Hint text shown when an input field is empty (`EM_GETCUEBANNER` or
+    /// `HelpText`).
+    pub placeholder: String,
     /// What the control is set to: `checked`, `selected`, `expanded` and so on.
     pub states: Vec<&'static str>,
     /// The control's own window, when it was read through window messages
@@ -419,6 +422,7 @@ pub(crate) fn build_cache_request(
                 UIA_ToggleToggleStatePropertyId,
                 UIA_SelectionItemIsSelectedPropertyId,
                 UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                UIA_HelpTextPropertyId,
             ] {
                 cache.AddProperty(property)?;
             }
@@ -574,6 +578,37 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
             None
         };
 
+        let value = if read_value {
+            cached_value(element)
+        } else {
+            String::new()
+        };
+        let placeholder = if mode == ReadMode::Snapshot
+            && read_value
+            && control_type == UIA_EditControlTypeId.0
+        {
+            let help = element
+                .CachedHelpText()
+                .ok()
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            let help = help.trim();
+            if !help.is_empty() {
+                help.chars().take(MAX_VALUE_CHARS).collect()
+            } else if value.is_empty() {
+                element
+                    .CurrentNativeWindowHandle()
+                    .ok()
+                    .filter(|hwnd| !hwnd.0.is_null())
+                    .map(crate::win32_tree::cue_banner)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         RawElement {
             parent_index: None,
             runtime_id,
@@ -589,11 +624,8 @@ unsafe fn read_element(element: &IUIAutomationElement, mode: ReadMode) -> RawEle
             is_scrollable,
             scroll_position,
             clickable_point,
-            value: if read_value {
-                cached_value(element)
-            } else {
-                String::new()
-            },
+            value,
+            placeholder,
             states,
             native_window: None,
             list_view: None,

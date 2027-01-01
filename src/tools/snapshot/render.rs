@@ -82,6 +82,16 @@ pub(super) fn setting_with_value(node: &state::ElementNode, full: bool) -> Strin
     } else {
         text += &shown_value(&node.name, &node.value);
     }
+    let placeholder = one_line(node.placeholder.trim());
+    if !placeholder.is_empty() && display_name(&placeholder) != display_name(&node.name) {
+        let shown: String = placeholder.chars().take(MAX_SHOWN_VALUE_CHARS).collect();
+        let more = if shown.len() < placeholder.len() {
+            "…"
+        } else {
+            ""
+        };
+        text += &format!(", placeholder=\"{shown}{more}\"");
+    }
     text
 }
 
