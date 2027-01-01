@@ -336,6 +336,16 @@ elseif ($Scene -eq 'canvas') {
     $canvas = Add-Control Panel 'canvas' (20, 20, 400, 300)
     $canvas.BackColor = 'White'
     $canvas.Add_MouseDown({ & $say 'canvas' })
+    $canvas.Add_MouseWheel({ & $say 'wheel' })
+    $canvasEditor = New-Object System.Windows.Forms.TextBox
+    $canvasEditor.Visible = $false
+    $canvas.Controls.Add($canvasEditor)
+    $canvas.Add_MouseDown({
+            $canvasEditor.SetBounds($_.X - 10, $_.Y - 10, 120, 24)
+            $canvasEditor.Visible = $true
+            $canvasEditor.Focus()
+        })
+    $canvasEditor.Add_TextChanged({ & $say "canvas text $($canvasEditor.Text)" })
     $press = Add-Control Button 'press' (20, 340, 100, 30)
     $press.Text = 'Palette'
     $press.Add_Click({

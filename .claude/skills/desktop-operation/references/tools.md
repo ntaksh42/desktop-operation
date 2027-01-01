@@ -250,6 +250,7 @@ Passing from_loc/duration with drag=false is an error.
 |---|---|---|---|
 | locs | [[x,y,text],...]? | | at least one of locs/labels; may combine (`locs` run first, then `labels`) |
 | labels | [[id,text],...]? | | |
+| window | string? | | window title containing `locs` (for background input on custom-drawn surfaces without a Snapshot) |
 
 Applies Type with clear=true to each field in order. Fields known to take no text are found before the first is written, and then nothing is written. When a later field fails, the answer says which ones were written.
 

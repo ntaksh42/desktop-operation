@@ -145,7 +145,7 @@ fn type_and_scroll_advertise_and_validate_named_targets() {
         }
 
         for (mut arguments, expected_text) in [
-            (json!({"window": "Editor"}), "pass find or role with it"),
+            (json!({"window": "Editor"}), "pass find/role or loc with it"),
             (
                 json!({"find": "Editor", "loc": [1, 2]}),
                 "Pass loc/label or find/role",

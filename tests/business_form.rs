@@ -914,6 +914,49 @@ fn a_point_is_pressed_in_the_window_named_for_it() {
     assert!(answer.contains("outside the window"), "{answer}");
 }
 
+/// Custom-drawn areas accept background Scroll, Type and MultiEdit with
+/// window + loc, and refuse points outside the named window.
+#[test]
+#[ignore = "requires an interactive Windows desktop session; run with --ignored"]
+fn scroll_type_and_multi_edit_accept_window_and_loc_on_a_canvas() {
+    let _desktop = desktop_lock();
+    let mut session = Session::start();
+    let app = FormApp::launch("canvas");
+    let at = json!([300, 350]);
+
+    let (ok, answer, _) = session.call(
+        "Scroll",
+        json!({"window": app.title, "loc": at, "direction": "down", "wheel_times": 1}),
+    );
+    assert!(ok, "{answer}");
+    app.says("wheel");
+
+    let (ok, outside, _) = session.call(
+        "Scroll",
+        json!({"window": app.title, "loc": [10, 10], "direction": "down"}),
+    );
+    assert!(!ok && outside.contains("outside the window"), "{outside}");
+
+    let (ok, answer, _) = session.call(
+        "Type",
+        json!({"window": app.title, "loc": at, "text": "hi"}),
+    );
+    assert!(ok, "{answer}");
+    app.says("canvas text hi");
+
+    let (ok, outside, _) = session.call(
+        "Type",
+        json!({"window": app.title, "loc": [10, 10], "text": "no"}),
+    );
+    assert!(!ok && outside.contains("outside the window"), "{outside}");
+
+    let (ok, outside, _) = session.call(
+        "MultiEdit",
+        json!({"window": app.title, "locs": [[10, 10, "no"]]}),
+    );
+    assert!(!ok && outside.contains("outside the window"), "{outside}");
+}
+
 /// A dialog that comes a moment after a double-click is part of its answer.
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run with --ignored"]

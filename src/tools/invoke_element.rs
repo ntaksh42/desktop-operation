@@ -165,8 +165,9 @@ pub struct NamedTarget {
     pub find: Option<String>,
     /// Control type, such as edit or list. Can be used with or without find.
     pub role: Option<String>,
-    /// Fuzzy window title for find or role. Defaults to the window of the
-    /// latest Snapshot.
+    /// Fuzzy window title for find or role, or the window loc is in (for
+    /// background input on custom-drawn surfaces without a Snapshot). Defaults
+    /// to the window of the latest Snapshot.
     pub window: Option<String>,
 }
 
@@ -180,7 +181,12 @@ impl NamedTarget {
         if by_name && (has_location || label.is_some()) {
             return Err("Pass loc/label or find/role, not both".to_string());
         }
-        validate_named_window(self.window.as_deref(), by_name)?;
+        if self.window.is_some() && !by_name && (!has_location || label.is_some()) {
+            return Err(
+                "window picks where find and role look, or which window loc is in; pass find/role or loc with it"
+                    .to_string(),
+            );
+        }
         if !by_name {
             return Ok(label);
         }

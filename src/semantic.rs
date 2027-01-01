@@ -3068,6 +3068,10 @@ pub(crate) fn node_in_window_at(
 /// Begins the error for a point where a Snapshot has no control.
 const NOTHING_RECORDED: &str = "The last Snapshot recorded no control";
 
+pub(crate) fn is_nothing_recorded(error: &str) -> bool {
+    error.starts_with(NOTHING_RECORDED)
+}
+
 /// Whether a recorded element still covers the point.
 fn is_at(node: &ElementNode, x: i32, y: i32) -> bool {
     client()
